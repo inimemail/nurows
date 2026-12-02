@@ -24,17 +24,40 @@ export function parseIpUsageInput(input) {
     const key = address || token;
     if (entries.has(key)) { duplicates++; continue; }
     if (entries.size >= 5000) throw new Error('单次最多查询 5000 个 IP，请分批查询');
-    entries.set(key, { address: key, status: address ? 'unused' : 'invalid', references: new Map(), pools: new Map() });
+    entries.set(key, usageEntry(key, Boolean(address)));
   }
   return { entries, duplicates };
 }
 
-// Index only requested addresses. Neither remote DNS nor probe jobs are involved.
+const usageEntry = (address, valid = true) => ({ address, status: valid ? 'unused' : 'invalid', references: new Map(), pools: new Map() });
+
+export function availableIpAddresses(state, addresses, protectedIps, now) {
+  const entries = new Map();
+  for (const address of addresses) entries.set(address, { status: 'unused' });
+  markIpUsage(state, entries, protectedIps, now, false);
+  const available = new Set();
+  for (const [address, entry] of entries) if (entry.status === 'unused') available.add(address);
+  return available;
+}
+
 export function lookupIpUsage(state, input, protectedIps = { ids: new Set(), addresses: new Set() }, now = Date.now()) {
   const { entries, duplicates } = typeof input === 'string' ? parseIpUsageInput(input) : input;
+  markIpUsage(state, entries, protectedIps, now, true);
+  const summary = { total: entries.size, used: 0, reserved: 0, unused: 0, invalid: 0, duplicates };
+  const results = [...entries.values()].map(entry => {
+    summary[entry.status]++;
+    return { ...entry, references: [...entry.references.values()], pools: [...entry.pools.values()] };
+  });
+  return { results, summary, checkedAt: new Date(now).toISOString() };
+}
+
+// Index only requested addresses. Neither remote DNS nor probe jobs are involved.
+function markIpUsage(state, entries, protectedIps, now, details) {
   const assetsById = new Map((state.ipAssets || []).map(asset => [asset.id, asset]));
-  const matches = new Map([...entries].filter(([, entry]) => entry.status !== 'invalid'));
+  const matches = new Map();
   const entryFor = address => {
+    const direct = entries.get(address);
+    if (direct && direct.status !== 'invalid') return direct;
     if (matches.has(address)) return matches.get(address);
     const entry = entries.get(canonicalIp(address));
     if (entry) matches.set(address, entry);
@@ -44,11 +67,13 @@ export function lookupIpUsage(state, input, protectedIps = { ids: new Set(), add
     for (const address of addresses || []) {
       const entry = entryFor(address);
       if (!entry) continue;
-      const key = `${type}:${item.id}`;
-      const previous = entry.references.get(key);
-      if (!previous || kind === 'used' || previous.kind !== 'used') {
-        entry.references.set(key, { type, id: item.id, name: item.name || item.targetName || item.domain || '未命名任务',
-          domain: item.domain || '', enabled: item.enabled !== false, kind, detail });
+      if (details) {
+        const key = `${type}:${item.id}`;
+        const previous = entry.references.get(key);
+        if (!previous || kind === 'used' || previous.kind !== 'used') {
+          entry.references.set(key, { type, id: item.id, name: item.name || item.targetName || item.domain || '未命名任务',
+            domain: item.domain || '', enabled: item.enabled !== false, kind, detail });
+        }
       }
       if (kind === 'used' || entry.status !== 'used') entry.status = kind;
     }
@@ -75,7 +100,7 @@ export function lookupIpUsage(state, input, protectedIps = { ids: new Set(), add
     reference([assetsById.get(lease.assetId)?.address], activeIncidents.get(lease.incidentId) || { id: lease.incidentId || lease.id, name: 'IP 分配任务' }, 'incident', 'reserved', 'IP 分配锁定');
   }
   const addPool = (entry, pool) => { if (entry && pool) entry.pools.set(pool.id, { id: pool.id, name: pool.name || '未命名备用池', enabled: pool.enabled !== false }); };
-  for (const pool of state.ipPools || []) {
+  for (const pool of details ? state.ipPools || [] : []) {
     for (const id of pool.assetIds || []) addPool(entryFor(assetsById.get(id)?.address), pool);
   }
   // Use the same protection set as asset deletion as a conservative fallback.
@@ -87,10 +112,4 @@ export function lookupIpUsage(state, input, protectedIps = { ids: new Set(), add
     const entry = entryFor(assetsById.get(id)?.address);
     if (entry?.status === 'unused') entry.status = 'reserved';
   }
-  const summary = { total: entries.size, used: 0, reserved: 0, unused: 0, invalid: 0, duplicates };
-  const results = [...entries.values()].map(entry => {
-    summary[entry.status]++;
-    return { ...entry, references: [...entry.references.values()], pools: [...entry.pools.values()] };
-  });
-  return { results, summary, checkedAt: new Date(now).toISOString() };
 }

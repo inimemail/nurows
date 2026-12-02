@@ -35,6 +35,30 @@ function fixture(guards) {
     report: (reports, probeId = 'p1') => invoke('POST /probe/report', probeId, { results: reports }) };
 }
 
+test('authenticated target reports hand a complete network failure to cloud only after commit', () => {
+  const f = fixture([]);
+  const target = { ...config, id: 'monitor', address: 'service.example.com', probeIds: ['p1', 'p2'], observations: {} };
+  f.state().probeTargets.push(target);
+  const failures = [];
+  f.deps.onCloudTargetFailures = targets => {
+    const [confirmed] = targets;
+    assert.equal(f.state().probeTargets[0].health, 'down');
+    failures.push(confirmed);
+  };
+  const now = Date.now();
+  const raw = { ...evidence(false), targetId: target.id, networkFailure: true, error: '3 rounds x 3 attempts failed: ping failed',
+    sampleStartedAt: now - 17000, sampleFinishedAt: now };
+  f.report([raw], 'p1');
+  assert.equal(failures.length, 0);
+  f.report([raw], 'p2');
+  assert.equal(failures.length, 1);
+  assert.ok(Object.values(failures[0].observations).every(observation => observation.networkFailure && observation.sampleFinishedAt === now));
+  f.report([{ ...evidence(true), targetId: target.id, sampleStartedAt: now, sampleFinishedAt: now + 1 }], 'p2');
+  f.report([raw], 'p2');
+  assert.equal(failures.length, 1);
+  assert.equal(f.state().probeTargets[0].observations.p2.ok, true);
+});
+
 test('shared evidence expires at producer/consumer intervals and duplicate reports cannot renew it', () => {
   let now = 100000;
   const health = createSharedIpHealth({ now: () => now });

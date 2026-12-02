@@ -34,7 +34,7 @@ const RESOURCE_MAP = {
   'telegram-bots': 'telegramBots'
 };
 
-const ACTIVE_INCIDENT_STATES = new Set([
+export const ACTIVE_INCIDENT_STATES = new Set([
   'observing', 'pending_approval', 'queued', 'waiting_for_ip', 'allocating', 'automating', 'dns_updating', 'verifying', 'stabilizing', 'rolling_back'
 ]);
 const RUNNING_INCIDENT_STATES = new Set(['allocating', 'automating', 'dns_updating', 'verifying', 'stabilizing', 'rolling_back']);
@@ -313,7 +313,8 @@ export function registerProbePublicRoutes(app, deps) {
     // DNS guard cycles are latency-sensitive: start them before ordinary
     // targets so a busy probe cannot make a two-IP guard wait behind a queue.
     const allChecks = [...guardChecks, ...dynamicProbeTargets(auth.state.dynamicGuards, auth.probe.id),
-      ...targets, ...(supportsPoolHealthCheck(auth.probe.agentVersion) ? poolHealthTargets(auth.state.ipPools, auth.probe.id) : [])];
+      ...targets, ...(deps.cloudProbeTargets?.(auth.probe.id) || []),
+      ...(supportsPoolHealthCheck(auth.probe.agentVersion) ? poolHealthTargets(auth.state.ipPools, auth.probe.id) : [])];
     const checks = deps.sharedIpHealth?.deduplicate(allChecks, auth.probe.id) || allChecks;
     const version = configVersion(checks);
     const unchanged = cleanText(req.query?.version, 100) === version;
@@ -357,10 +358,18 @@ export function registerProbePublicRoutes(app, deps) {
   app.post('/probe/report', (req, res) => {
     const auth = authenticateProbe(req, deps.readState(['probes']));
     if (!auth) return res.status(401).json({ error: '探针凭证无效' });
-    const reports = Array.isArray(req.body.results) ? req.body.results.slice(0, 2000) : [];
+    const submitted = Array.isArray(req.body.results) ? req.body.results.slice(0, 2000) : [];
+    const isCloud = report => typeof report?.targetId === 'string' && report.targetId.startsWith('cloud-');
+    const cloudReports = deps.onCloudProbeReports ? submitted.filter(isCloud) : [];
+    const reports = cloudReports.length ? submitted.filter(report => !isCloud(report)) : submitted;
+    if (cloudReports.length && !reports.length) {
+      deps.onCloudProbeReports(auth.probe.id, cloudReports);
+      return res.json({ ok: true, accepted: cloudReports.length, incidents: [] });
+    }
     const createdIncidentIds = [];
     const retryIncidentIds = [];
     const notifyIncidentIds = [];
+    const failedTargets = new Map();
     let acceptedGuardReport = false;
     let acceptedTargetReport = false;
     let acceptedDynamicReport = false;
@@ -407,8 +416,13 @@ export function registerProbePublicRoutes(app, deps) {
           touchedGuards.add(guard);
           continue;
         }
-        acceptedTargetReport = true;
         target.observations ||= {};
+        const prior = target.observations[auth.probe.id];
+        const hasSample = Number.isSafeInteger(raw.sampleStartedAt) && Number.isSafeInteger(raw.sampleFinishedAt)
+          && raw.sampleStartedAt <= raw.sampleFinishedAt && raw.sampleFinishedAt <= Date.now() + 5000;
+        const marker = cleanText(raw.checkMarker, 100);
+        if (hasSample && prior?.checkMarker === marker && raw.sampleFinishedAt <= prior.sampleFinishedAt) continue;
+        acceptedTargetReport = true;
         const ok = Boolean(raw.ok);
         const checkedAt = nowIso();
         const checkRounds = clampNumber(target.checkRounds, 1, MAX_TARGET_CHECK_ROUNDS, DEFAULT_TARGET_CHECK_ROUNDS);
@@ -426,12 +440,17 @@ export function registerProbePublicRoutes(app, deps) {
           successfulAttempt: clampNumber(raw.successfulAttempt, 0, attemptsPerRound, 0),
           resolvedAddresses: cleanTexts(raw.resolvedAddresses, 20),
           successfulAddress: cleanText(raw.successfulAddress, 80),
-          checkMarker: cleanText(raw.checkMarker, 100)
+          checkMarker: marker,
+          ...(hasSample ? { sampleStartedAt: raw.sampleStartedAt, sampleFinishedAt: raw.sampleFinishedAt } : {}),
+          ...(hasSample && raw.networkFailure === true && raw.ok === false && !raw.cancelled && raw.rounds === checkRounds
+            && raw.attemptsPerRound === attemptsPerRound && raw.roundsCompleted === checkRounds && raw.attempts === checkRounds * attemptsPerRound
+            && Array.isArray(raw.resolvedAddresses) && raw.resolvedAddresses.length === 1 ? { networkFailure: true } : {})
         };
         target.updatedAt = nowIso();
         const transition = evaluateTargetHealth(target, draft.probes, enabledProbeIds);
         target.health = transition.health;
         target.lastCheckAt = checkedAt;
+        if (deps.onCloudTargetFailures && target.enabled !== false && transition.failed) failedTargets.set(target.id, target);
         const stabilizationResult = settleStabilizingIncidentForTarget(draft, target);
         if (stabilizationResult.action === 'retry') retryIncidentIds.push(stabilizationResult.incidentId);
         if (['succeeded', 'timed_out'].includes(stabilizationResult.action)) notifyIncidentIds.push(stabilizationResult.incidentId);
@@ -460,6 +479,11 @@ export function registerProbePublicRoutes(app, deps) {
       return draft;
     });
     sharedHealth?.commit();
+    if (cloudReports.length) deps.onCloudProbeReports(auth.probe.id, cloudReports);
+    if (failedTargets.size) {
+      try { deps.onCloudTargetFailures(failedTargets.values(), state.probes); }
+      catch (error) { deps.logCloudTargetFailure?.(error); }
+    }
     deps.notifyProbePresence?.(presenceEvents);
     for (const incidentId of createdIncidentIds) deps.onIncidentCreated?.(incidentId);
     for (const incidentId of [...new Set(retryIncidentIds)]) deps.onIncidentCreated?.(incidentId);
@@ -470,13 +494,18 @@ export function registerProbePublicRoutes(app, deps) {
     if (acceptedGuardReport) deps.onDnsGuardReport?.(state);
     if (acceptedDynamicReport) deps.onDynamicGuardReport?.();
     if (acceptedTargetReport) deps.onProbeReport?.(state);
-    res.json({ ok: true, accepted: reports.length, incidents: createdIncidentIds });
+    res.json({ ok: true, accepted: submitted.length, incidents: createdIncidentIds });
   });
 
   app.post('/probe/pool-report', (req, res) => {
     const auth = authenticateProbe(req, deps.readState(['probes']));
     if (!auth) return res.status(401).json({ error: '探针凭证无效' });
-    const reports = Array.isArray(req.body.results) ? req.body.results.slice(0, 2000) : [];
+    const submitted = Array.isArray(req.body.results) ? req.body.results.slice(0, 2000) : [];
+    const isCloud = report => typeof report?.targetId === 'string' && report.targetId.startsWith('cloud-');
+    const cloudReports = deps.onCloudProbeReports ? submitted.filter(isCloud) : [];
+    const reports = cloudReports.length ? submitted.filter(report => !isCloud(report)) : submitted;
+    if (cloudReports.length) deps.onCloudProbeReports(auth.probe.id, cloudReports);
+    if (cloudReports.length && !reports.length) return res.json({ ok: true });
     let presenceEvents = [];
     (deps.updatePoolHealthState || deps.updateState)((draft) => {
       const probe = draft.probes.find(item => item.id === auth.probe.id);
@@ -3400,7 +3429,7 @@ function ensureResourceReferences(state, key, item, deps) {
   }
 }
 
-function protectedIpAssets(state, deps = {}) {
+export function protectedIpAssets(state, deps = {}) {
   const ids = new Set(), addresses = new Set(), now = Date.now();
   const activeIncidents = new Set((state.incidents || [])
     .filter((item) => item.executionId || ['allocating', 'automating', 'dns_updating', 'verifying', 'stabilizing', 'rolling_back'].includes(item.status))
@@ -4929,7 +4958,7 @@ function validateHost(value, allowPrivate = false) {
   return host;
 }
 function validateIpLiteral(value) { return /^((25[0-5]|2[0-4]\d|1?\d?\d)(\.|$)){4}$/.test(value) || /^[a-f0-9:]+$/i.test(value); }
-function isForbiddenProbeIp(value, allowPrivate) {
+export function isForbiddenProbeIp(value, allowPrivate) {
   if (value.includes(':')) return /^(?:::|::1|fe[89ab][a-f0-9]:|ff|0*:0*:0*:0*:0*:ffff:127\.)/i.test(value) || (!allowPrivate && /^(?:fc|fd)/i.test(value));
   const parts = value.split('.').map(Number);
   const [a, b] = parts;

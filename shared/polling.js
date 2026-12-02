@@ -13,7 +13,10 @@ export function startPolling(task, interval, { onError = () => {}, timeout = 150
       if (!controller.signal.aborted && !request.signal.aborted) onError(error);
     } finally {
       running=false;
-      if (!controller.signal.aborted && !visibilityDocument?.hidden) timer = setTimeout(poll, resumeRequested ? 0 : Math.max(0, interval - (Date.now() - started)));
+      if (!controller.signal.aborted && !visibilityDocument?.hidden) {
+        const delay = typeof interval === 'function' ? interval() : interval;
+        timer = setTimeout(poll, resumeRequested ? 0 : Math.max(0, delay - (Date.now() - started)));
+      }
       resumeRequested=false;
     }
   };

@@ -13,12 +13,23 @@ SPEC.loader.exec_module(PROBE)
 
 
 class ProbeCheckWindowTests(unittest.TestCase):
-    def test_pool_ping_command_errors_are_not_network_failure_evidence(self):
+    def test_ping_command_errors_are_not_network_failure_evidence(self):
         with mock.patch.object(PROBE.subprocess, "run", return_value=mock.Mock(returncode=2)):
             with self.assertRaisesRegex(RuntimeError, "ping command error"):
                 PROBE.check_address({"poolCheckId": "pool", "checkType": "ping"}, "8.8.8.8", 1)
-            with self.assertRaisesRegex(RuntimeError, "ping failed"):
+            with self.assertRaisesRegex(RuntimeError, "ping command error"):
                 PROBE.check_address({"checkType": "ping"}, "8.8.8.8", 1)
+
+    def test_only_exhausted_network_attempts_can_be_reused_as_ip_failure(self):
+        target = {"id": "target", "address": "8.8.8.8", "checkType": "ping", "checkRounds": 1, "attemptsPerRound": 2}
+        with mock.patch.object(PROBE, "validate_target_address", return_value={"8.8.8.8"}), \
+                mock.patch.object(PROBE, "check_attempt", return_value=(False, "ping failed", "")) as attempt:
+            result = PROBE.check_target(target)
+            self.assertTrue(result["networkFailure"])
+            self.assertEqual(result["error"], "1 rounds x 2 attempts failed: ping failed")
+            self.assertLessEqual(result["sampleStartedAt"], result["sampleFinishedAt"])
+            attempt.side_effect = [(False, "ping command error (exit 2)", ""), (False, "ping failed", "")]
+            self.assertFalse(PROBE.check_target(target)["networkFailure"])
 
     def test_pool_cancellation_stops_attempts_without_reporting_failure(self):
         cancelled = threading.Event()

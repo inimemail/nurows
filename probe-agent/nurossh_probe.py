@@ -14,7 +14,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlparse
 
 CONFIG_PATH = os.environ.get("NUROSSH_PROBE_CONFIG", "/etc/nurossh-probe/config.json")
-VERSION = "1.4.10"
+VERSION = "1.4.11"
 DEFAULT_CHECK_ROUNDS = 3
 DEFAULT_ATTEMPTS_PER_ROUND = 3
 MAX_CHECK_ROUNDS = 10
@@ -71,15 +71,13 @@ def check_address(target, address, timeout):
         family = ipaddress.ip_address(address).version
         family_flag = "-6" if family == 6 and not is_windows else ("-4" if family == 4 and not is_windows else None)
         command = ["ping"] + ([family_flag] if family_flag else []) + [count_flag, "1", timeout_flag, timeout_value, address]
-        completed = subprocess.run(
-            command,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=timeout,
-            check=False
-        )
+        try:
+            completed = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                       timeout=timeout, check=False)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("ping failed") from None
         if completed.returncode != 0:
-            if target.get("poolCheckId") and completed.returncode != 1:
+            if completed.returncode != 1:
                 raise RuntimeError(f"ping command error (exit {completed.returncode})")
             raise RuntimeError("ping failed")
         return
@@ -106,6 +104,7 @@ def check_attempt(target, addresses, timeout):
 
 def check_target(target):
     started = time.monotonic()
+    started_at = int(time.time() * 1000)
     cancel_event = target.get("_cancel_event")
     cancelled = {"targetId": target["id"], "cancelled": True}
     try:
@@ -125,6 +124,7 @@ def check_target(target):
     addresses = None
     resolved_addresses = set()
     last_error = "check failed"
+    network_failure = True
     for round_index in range(1, check_rounds + 1):
         if cancel_event is not None and cancel_event.is_set():
             return cancelled
@@ -159,11 +159,16 @@ def check_target(target):
                         "successfulRound": round_index, "successfulAttempt": attempt_index,
                         "resolvedAddresses": sorted(resolved_addresses),
                         "successfulAddress": successful_address,
+                        "sampleStartedAt": started_at,
+                        "sampleFinishedAt": int(time.time() * 1000),
                         "checkMarker": str(target.get("checkNowAt", ""))
                     }
                 last_error = error
             except Exception as error:
                 last_error = str(error) or error.__class__.__name__
+            network_failure = network_failure and last_error.lower() in (
+                "ping failed", "timed out", "[errno 110] connection timed out", "[errno 111] connection refused"
+            )
         rounds_completed = round_index
         if round_index < check_rounds:
             if cancel_event is not None:
@@ -180,6 +185,9 @@ def check_target(target):
         "successfulRound": 0, "successfulAttempt": 0,
         "resolvedAddresses": sorted(resolved_addresses),
         "successfulAddress": "",
+        "networkFailure": network_failure and len(resolved_addresses) == 1,
+        "sampleStartedAt": started_at,
+        "sampleFinishedAt": int(time.time() * 1000),
         "checkMarker": str(target.get("checkNowAt", ""))
     }
 

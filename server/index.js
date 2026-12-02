@@ -17,6 +17,9 @@ import { createEpayService, registerEpayRoutes } from './epay.js';
 import { createTgHostingService, registerTgHostingRoutes } from './tg-hosting.js';
 import { registerConfigBulkDeleteRoutes } from './config-bulk-delete.js';
 import { registerServerExportRoutes } from './server-export.js';
+import { createCloudService } from './cloud/service.js';
+import { canonicalCloudIp } from './cloud/probes.js';
+import { registerCloudRoutes } from './cloud/routes.js';
 import { automationJobFailure } from './automation-failure.js';
 import { tokenizeServerImportRow } from '../shared/server-export.js';
 import { runLocalWebhook, runSshWebhook } from './webhook-runtime.js';
@@ -53,6 +56,8 @@ import {
   requestWaitingDnsGuardChecks,
   requestWaitingDnsGuardProbeChecks,
   requestWaitingIncidentRechecks,
+  protectedIpAssets,
+  isForbiddenProbeIp,
   runDueDnsGuards,
   processReadyDnsGuards,
   invalidateChangedDnsGuardSource,
@@ -332,6 +337,97 @@ webhookService = createWebhookService({
 const epayService = createEpayService({ db: getSqliteDb(), encrypt: encryptSecret, decrypt: decryptSecret,
   bots: () => cachedState.telegramBots || [], send: renewalDeps.send });
 const tgHostingService = createTgHostingService({ db: getSqliteDb(), key: getAppSecretKey(), restoreMarker: path.join(DATA_DIR, '.tg-hosting-restored.json') });
+const cloudService = createCloudService({
+  db: getSqliteDb(), readState, encrypt: encryptSecret, decrypt: decryptSecret,
+  readTarget: id => cachedState.probeTargets.find(target => target.id === id),
+  currentProtection: state => {
+    const result = protectedIpAssets(state, orchestrationDeps);
+    const connected = new Set([...terminalSessions.values()].filter(runtime => !runtime.closed).map(runtime => runtime.serverId));
+    if (connected.size) {
+      for (const item of cachedState.servers) if (connected.has(item.id)) result.addresses.add(item.host);
+    }
+    return result;
+  },
+  publicIp: address => !isForbiddenProbeIp(address, false),
+  suspendPoolAddresses: (addresses, instanceId) => {
+    const selected = new Set(addresses.map(canonicalCloudIp).filter(Boolean));
+    if (!selected.size || !(cachedState.ipAssets || []).some(asset => selected.has(canonicalCloudIp(asset.address)) && asset.enabled !== false)) return;
+    updateState(draft => {
+      for (const asset of draft.ipAssets) {
+        if (asset.enabled !== false && selected.has(canonicalCloudIp(asset.address))) {
+          Object.assign(asset, { enabled: false, health: 'unhealthy', cloudSuspendedBy: instanceId, updatedAt: new Date().toISOString() });
+        }
+      }
+      return draft;
+    });
+  },
+  withdraw: (poolId, assetId) => {
+    if (!cachedState.ipPools.some(pool => pool.id === poolId && pool.assetIds.includes(assetId))) return;
+    updateState(draft => {
+      const pool = draft.ipPools.find(item => item.id === poolId);
+      if (pool) {
+        pool.assetIds = pool.assetIds.filter(id => id !== assetId);
+        pool.updatedAt = new Date().toISOString();
+      }
+      return draft;
+    });
+  },
+  registerSsh: ({ name, host, username, password }) => {
+    const matches = item => canonicalCloudIp(item.host) === host && item.username === username && item.port === 22;
+    const existing = cachedState.servers.find(matches);
+    if (existing) return { server: sanitizeServerForClient(existing) };
+    const item = prepareServerForStorage({ name, host, username, password, port: 22 });
+    updateState(draft => { draft.servers.push(item); return draft; });
+    return { server: sanitizeServerForClient(item) };
+  },
+  publish: (poolId, address, vm) => {
+    let assetId;
+    updateState(draft => {
+      const pool = draft.ipPools.find(item => item.id === poolId && item.enabled !== false);
+      if (!pool?.probeIds?.length) throw new Error('备用池或探针已变更');
+      let asset = draft.ipAssets.find(item => canonicalCloudIp(item.address) === address);
+      if (asset?.enabled === false && asset.cloudSuspendedBy !== vm.id) throw new Error('对应 IP 资产已经停用');
+      if (!pool.assetIds.includes(asset?.id) && pool.assetIds.length >= 5000) throw new Error('备用池已满');
+      if (!asset) {
+        const result = importIpAssets(draft, [address], { region: vm.region, health: 'healthy', note: '自动补机 ' + vm.name }, 'cloud-replenishment');
+        asset = draft.ipAssets.find(item => item.id === result.assetIds[0]);
+      }
+      assetId = asset.id;
+      delete asset.cloudSuspendedBy;
+      Object.assign(asset, { enabled: true, health: 'healthy', updatedAt: new Date().toISOString() });
+      pool.assetIds = [...new Set([...pool.assetIds, asset.id])];
+      pool.updatedAt = asset.updatedAt;
+      return draft;
+    });
+    try { orchestrationDeps.onIpAvailabilityChanged({ poolIds: [poolId] }); }
+    catch { console.error('自动补机备用池通知失败'); }
+    return assetId;
+  },
+  initialize: async (taskId, vm, address) => {
+    const state = readState(['automationTasks', 'proxies']);
+    const task = state.automationTasks.find(item => item.id === taskId && item.enabled !== false);
+    if (!task) throw new Error('初始化任务不存在或已停用');
+    const target = vm.privateKeyEnc ? { ...task, username: vm.spec.username, privateKeyEnc: vm.privateKeyEnc }
+      : vm.passwordEnc ? { ...task, username: vm.spec.username, passwordEnc: vm.passwordEnc } : task;
+    const job = startAutomationTaskWithContext(target, [address], state, undefined, {
+      CLOUD_INSTANCE: vm.name, CLOUD_IP: address, CLOUD_REGION: vm.region, CLOUD_PROVIDER: vm.provider
+    });
+    await waitForAutomationJob(job.id);
+  },
+  notify: async event => {
+    const { telegramBots, ipPools } = readState(['telegramBots', 'ipPools']);
+    const detail = [event.ruleName, event.accountName, event.region, event.name].filter(Boolean).join(' · ');
+    const pool = ipPools.find(item => item.id === event.poolId);
+    const message = telegramNotice('☁️ 自动补机', [detail, event.message, pool ? '备用池 · ' + pool.name : '', event.addresses.join('、')]);
+    const recipients = telegramBots.filter(bot => event.botIds.includes(bot.id) && bot.enabled !== false && bot.tokenEnc)
+      .flatMap(bot => [...new Set(bot.userIds || [])].map(chatId => [bot, chatId]));
+    if (!recipients.length) throw new Error('通知没有可用的接收人');
+    const results = await Promise.allSettled(recipients.map(([bot, chatId]) =>
+      sendTelegramNotice(decryptSecret(bot.tokenEnc), chatId, message, null, { signal: AbortSignal.timeout(10000) })));
+    if (results.some(item => item.status === 'rejected' || item.value?.ok === false)) throw new Error('通知发送失败');
+  },
+  log: message => console.error(message)
+});
 
 app.use(express.json({ limit: '2mb' }));
 app.use((req, res, next) => {
@@ -363,6 +459,10 @@ registerWebhookRoutes(app, webhookService, { publicOnly: true });
 registerPoolPublicRoutes(app, orchestrationDeps);
 registerProbePublicRoutes(app, {
   ...orchestrationDeps,
+  cloudProbeTargets: cloudService.targets,
+  onCloudProbeReports: cloudService.reports,
+  onCloudTargetFailures: cloudService.observeTargetFailures,
+  logCloudTargetFailure: () => console.error('自动补机同步检查目标结果失败'),
   onIncidentCreated: (incidentId) => runIncidentWorkflow(incidentId, orchestrationDeps),
   onProbeReport: (state) => retryWaitingIpIncidents(orchestrationDeps, null, state),
   onDnsGuardReport: (state) => processReadyDnsGuards(orchestrationDeps, state).catch(() => {}),
@@ -556,6 +656,10 @@ app.delete('/api/history', (req, res) => {
 });
 
 registerOrchestrationRoutes(app, orchestrationDeps);
+registerCloudRoutes(app, cloudService, {
+  verifyPassword: req => verifyPrivatePassword(req, 'cloud-instance-password'),
+  sessionValid: req => getSessionFromRequest(req) === req.auth
+});
 registerConfigBulkDeleteRoutes(app, { updateState, jobs: () => commandJobs.values(), webhookTasks: () => webhookService.store.taskSummaries(),
   webhookRuns: () => webhookService.store.activeSummaries(), sanitizeState: sanitizeStateForClient, onTelegramChanged: restartTelegramPolling });
 registerDynamicGuardRoutes(app, { ...orchestrationDeps, updateDynamicGuardState, readDynamicGuardHistory, readDynamicGuardStatus, webhookTasks: () => webhookService.choices(), webhookActive: (id) => webhookService.store.active(id) }, dynamicGuardService);
@@ -1294,6 +1398,8 @@ wss.on('connection', (ws, req) => {
 });
 
 server.listen(PORT, HOST, () => {
+  const tickCloud = () => cloudService.tick().catch(() => console.error('自动补机调度失败'));
+  setInterval(tickCloud, 5000).unref();
   cleanupHistoryRecords();
   restartTelegramPolling();
   renewalService.tick();
@@ -2441,7 +2547,7 @@ function getWorkspaceForUser(state, auth = null) {
     };
   }
   return {
-    tab: ['commands', 'webhooks', 'automation', 'proxies', 'probes', 'pools', 'dns', 'renewals', 'telegram', 'notes', 'authenticator', 'epay', 'tgHosting'].includes(source.tab) ? source.tab : 'servers',
+    tab: ['commands', 'webhooks', 'automation', 'proxies', 'probes', 'pools', 'cloud', 'dns', 'renewals', 'telegram', 'notes', 'authenticator', 'epay', 'tgHosting'].includes(source.tab) ? source.tab : 'servers',
     search: typeof source.search === 'string' ? source.search : '',
     selectedServerId: typeof source.selectedServerId === 'string' ? source.selectedServerId : '',
     selectedCommandId: typeof source.selectedCommandId === 'string' ? source.selectedCommandId : '',
@@ -2502,7 +2608,7 @@ function getWorkspaceForUser(state, auth = null) {
 
 function normalizeWorkspaceInput(input = {}) {
   return {
-    tab: ['commands', 'webhooks', 'automation', 'proxies', 'probes', 'pools', 'dns', 'renewals', 'telegram', 'notes', 'authenticator', 'epay', 'tgHosting'].includes(input.tab) ? input.tab : 'servers',
+    tab: ['commands', 'webhooks', 'automation', 'proxies', 'probes', 'pools', 'cloud', 'dns', 'renewals', 'telegram', 'notes', 'authenticator', 'epay', 'tgHosting'].includes(input.tab) ? input.tab : 'servers',
     search: typeof input.search === 'string' ? input.search : '',
     selectedServerId: typeof input.selectedServerId === 'string' ? input.selectedServerId : '',
     selectedCommandId: typeof input.selectedCommandId === 'string' ? input.selectedCommandId : '',
@@ -2684,7 +2790,8 @@ function startAutomationTaskWithContext(task, hosts, state, encryptionKeyHex, co
   const password = getStoredSecretValue(task, encryptionKeyHex);
   const temporaryServers = hosts.map((host) => ({
     id: uuidv4(), name: host, host, port: task.port, username: task.username,
-    passwordEnc: encryptSecret(password), proxyId: task.proxyId, connectTimeout: task.connectTimeout
+    passwordEnc: encryptSecret(password), proxyId: task.proxyId, connectTimeout: task.connectTimeout,
+    ...(task.privateKeyEnc ? { privateKeyEnc: task.privateKeyEnc } : {})
   }));
   const command = task.steps
     .flatMap((step) => {
@@ -4681,6 +4788,7 @@ function buildConnectOptions(serverItem, password) {
     port: serverItem.port,
     username: serverItem.username,
     password,
+    ...(serverItem.privateKeyEnc ? { privateKey: decryptSecret(serverItem.privateKeyEnc) } : {}),
     readyTimeout: Math.min(120000, Math.max(3000, Number(serverItem.connectTimeout) * 1000 || 15000)),
     keepaliveInterval: SSH_KEEPALIVE_INTERVAL_MS,
     keepaliveCountMax: SSH_KEEPALIVE_COUNT_MAX,

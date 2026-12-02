@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { lookupIpUsage, parseIpUsageInput, IP_USAGE_KEYS } from '../server/ip-usage-lookup.js';
+import { availableIpAddresses, lookupIpUsage, parseIpUsageInput, IP_USAGE_KEYS } from '../server/ip-usage-lookup.js';
 import { registerOrchestrationRoutes, orchestrationDefaults } from '../server/orchestration.js';
 
 test('shared IPs list all domains, including disabled guards; sources and history are not active use', () => {
@@ -42,6 +42,7 @@ test('current DNS binding takes priority over reservations, and pools never impl
   assert.equal(result.results[0].references.length, 1);
   assert.equal(result.results[0].references[0].kind, 'used');
   assert.deepEqual(result.results[3].pools.map(pool => pool.name), ['池一', '池二']);
+  assert.deepEqual(availableIpAddresses(state, result.results.map(item => item.address), { ids: new Set(), addresses: new Set() }, Date.now()), new Set(['192.0.2.4']));
 });
 
 test('one domain appears once per IP even when current, candidate, and pending values overlap', () => {

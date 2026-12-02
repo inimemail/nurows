@@ -6,7 +6,7 @@ import { openAuthenticatedWebSocket } from '../shared/websocket-client.js';
 import { workspaceSearchPlaceholder } from '../shared/workspace-search.js';
 import { filterPickerServers } from '../shared/server-picker-search.js';
 import { workspaceResultPreviews, mergeCommandDelta } from '../shared/command-output.js';
-import { BookOpen, CalendarClock, Webhook, ShieldCheck, Wallet, MessagesSquare } from 'lucide-react';
+import { BookOpen, CalendarClock, Webhook, ShieldCheck, Wallet, MessagesSquare, Cloud } from 'lucide-react';
 import { HISTORY_LABELS } from './HistoryRecords.jsx';
 import Dialog from './Dialog.jsx';
 import ServerGroupExportDialog from './ServerGroupExportDialog.jsx';
@@ -17,6 +17,7 @@ import SettingsDialog, { HistoryBrowser } from './SettingsDialog.jsx';
 import { readWorkspaceLocation, saveWorkspaceLocation } from './workspace-location.js';
 const OrchestrationWorkspace = lazy(() => import('./OrchestrationWorkspace.jsx'));
 const RenewalWorkspace = lazy(() => import('./RenewalWorkspace.jsx'));
+const CloudWorkspace = lazy(() => import('./CloudWorkspace.jsx'));
 const NotesWorkspace = lazy(() => import('./NotesWorkspace.jsx'));
 const WebhookWorkspace = lazy(() => import('./WebhookWorkspace.jsx'));
 const AuthenticatorWorkspace = lazy(() => import('./AuthenticatorWorkspace.jsx'));
@@ -93,6 +94,7 @@ const TABS = [
   { key: 'proxies', label: '代理网络', icon: ProxyIcon },
   { key: 'probes', label: '探针管理', icon: ProbeIcon },
   { key: 'pools', label: '备用 IP 池', icon: PoolIcon },
+  { key: 'cloud', label: '自动补机', icon: Cloud },
   { key: 'dns', label: '解析管理', icon: DnsIcon },
   { key: 'renewals', label: '续费管理', icon: CalendarClock },
   { key: 'telegram', label: 'Telegram', icon: TelegramIcon },
@@ -356,7 +358,7 @@ function readStoredActiveTerminalId() {
 
 function normalizeWorkspacePayload(workspace = {}) {
   return {
-    tab: ['commands', 'webhooks', 'automation', 'proxies', 'probes', 'pools', 'dns', 'renewals', 'telegram', 'notes', 'authenticator', 'epay', 'tgHosting'].includes(workspace.tab) ? workspace.tab : 'servers',
+    tab: ['commands', 'webhooks', 'automation', 'proxies', 'probes', 'pools', 'cloud', 'dns', 'renewals', 'telegram', 'notes', 'authenticator', 'epay', 'tgHosting'].includes(workspace.tab) ? workspace.tab : 'servers',
     search: typeof workspace.search === 'string' ? workspace.search : '',
     selectedServerId: typeof workspace.selectedServerId === 'string' ? workspace.selectedServerId : '',
     selectedCommandId: typeof workspace.selectedCommandId === 'string' ? workspace.selectedCommandId : '',
@@ -2520,7 +2522,7 @@ export default function App() {
         </div>
       </header>
 
-      <div className={'console-body ' + (workspaceFullscreenActive ? 'console-body-terminal-fullscreen' : '') + (tab === 'automation' ? ' automation-layout' : '') + (['webhooks', 'probes', 'pools', 'dns', 'renewals', 'telegram', 'notes', 'authenticator', 'epay', 'tgHosting'].includes(tab) ? ' orchestration-layout' : '')}>
+      <div className={'console-body ' + (workspaceFullscreenActive ? 'console-body-terminal-fullscreen' : '') + (tab === 'automation' ? ' automation-layout' : '') + (['webhooks', 'probes', 'pools', 'cloud', 'dns', 'renewals', 'telegram', 'notes', 'authenticator', 'epay', 'tgHosting'].includes(tab) ? ' orchestration-layout' : '')}>
         {!workspaceFullscreenActive ? (
           <button
             className={'mobile-drawer-scrim ' + (assetDrawerOpen ? 'open' : '')}
@@ -2529,7 +2531,7 @@ export default function App() {
             onClick={() => setAssetDrawerOpen(false)}
           />
         ) : null}
-        <aside className={'surface side-panel ' + (assetDrawerOpen ? 'open' : '') + ' ' + (workspaceFullscreenActive ? 'side-panel-hidden' : '') + (tab === 'automation' ? ' automation-aside' : '') + (['webhooks', 'probes', 'pools', 'dns', 'renewals', 'telegram', 'notes', 'authenticator', 'epay', 'tgHosting'].includes(tab) ? ' orchestration-aside' : '')}>
+        <aside className={'surface side-panel ' + (assetDrawerOpen ? 'open' : '') + ' ' + (workspaceFullscreenActive ? 'side-panel-hidden' : '') + (tab === 'automation' ? ' automation-aside' : '') + (['webhooks', 'probes', 'pools', 'cloud', 'dns', 'renewals', 'telegram', 'notes', 'authenticator', 'epay', 'tgHosting'].includes(tab) ? ' orchestration-aside' : '')}>
             <div className="side-head">
             <div>
               <strong>{tab === 'servers' ? '资产树' : tab === 'commands' ? '命令模板' : tab === 'automation' ? '自动化任务' : tab === 'webhooks' ? 'Webhook 任务' : tab === 'probes' ? '探针管理' : tab === 'pools' ? '备用 IP 池' : tab === 'dns' ? '解析管理' : tab === 'epay' ? '易支付' : '代理列表'}</strong>
@@ -2738,13 +2740,22 @@ export default function App() {
           ) : null}
         </aside>
 
-          <main className={'main-column ' + (workspaceFullscreenActive ? 'main-column-terminal-fullscreen' : '') + (['webhooks', 'probes', 'pools', 'dns', 'renewals', 'telegram', 'notes', 'authenticator', 'epay', 'tgHosting'].includes(tab) ? ' orchestration-main' : '')}>
+          <main className={'main-column ' + (workspaceFullscreenActive ? 'main-column-terminal-fullscreen' : '') + (['webhooks', 'probes', 'pools', 'cloud', 'dns', 'renewals', 'telegram', 'notes', 'authenticator', 'epay', 'tgHosting'].includes(tab) ? ' orchestration-main' : '')}>
           {tab === 'webhooks' ? <Suspense fallback={<div className="ops-empty">正在加载 Webhook 任务…</div>}><WebhookWorkspace api={api} toast={toast} Dialog={Dialog} cache={webhookCache} search={search} onSearchScopeChange={setWorkspaceSearchScope} /></Suspense> : null}
           {['probes', 'pools', 'dns', 'telegram'].includes(tab) ? (
             <Suspense fallback={<div className="ops-empty">正在加载工作区…</div>}>
               <OrchestrationWorkspace tab={tab} state={state} stateReady={stateLoaded} dynamicGuardCache={dynamicGuardCache} search={search} onSearchChange={value => changeNavigation(tab, value)} initialSection={initialSection} onSectionChange={changeOrchestrationSection} onSearchScopeChange={setWorkspaceSearchScope} api={api} onState={setState} toast={toast} Dialog={Dialog} onHistoryCleanup={requestHistoryCleanup} onOpenHistory={setHistoryScope} historyRevision={historyRevision} historyClearing={busy.clearHistory} />
             </Suspense>
           ) : null}
+          {tab === 'cloud' ? <Suspense fallback={<div className="ops-empty">正在加载自动补机…</div>}>
+            <CloudWorkspace api={api} toast={toast} Dialog={Dialog} username={auth.username} search={search} initialSection={initialSection}
+              onSearchScopeChange={setWorkspaceSearchScope} onSectionChange={section => saveWorkspaceLocation(auth.username, 'cloud', { section })}
+              onConnect={server => {
+                setState(current => current.servers.some(item => item.id === server.id) ? current : { ...current, servers: [...current.servers, server] });
+                changeNavigation('servers', '');
+                openTerminal(server);
+              }} />
+          </Suspense> : null}
           {tab === 'renewals' ? (
             <Suspense fallback={<div className="ops-empty">正在加载续费管理…</div>}>
               <RenewalWorkspace state={state} search={search} onSearchScopeChange={setWorkspaceSearchScope} api={api} onState={setState} toast={toast} Dialog={Dialog} />

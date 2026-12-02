@@ -1,0 +1,302 @@
+import assert from 'node:assert/strict';
+import { generateKeyPairSync } from 'node:crypto';
+import test from 'node:test';
+import { EC2Client } from '@aws-sdk/client-ec2';
+import { CloudError, createCloudProvider } from '../server/cloud/providers.js';
+
+const response = (value, status = 200) => new Response(value === undefined ? null : JSON.stringify(value), { status });
+const fixtureKey = 'ssh-ed25519 AAAA fixture';
+
+test('incomplete cloud inventory fails closed and HTTP throttling retains its classification', async () => {
+  for (const [provider, payload] of [
+    ['linode', { data: [{ id: 1, region: 'sg-sin-2' }] }],
+    ['digitalocean', { unexpected: [] }]
+  ]) {
+    const adapter = createCloudProvider(provider, { token: 'fixture' }, '', async () => response(payload));
+    await assert.rejects(adapter.list, { kind: 'uncertain' });
+  }
+  const malformed = createCloudProvider('linode', { token: 'fixture' }, '', async () => new Response('<html>retry</html>'));
+  await assert.rejects(malformed.list, { kind: 'uncertain' });
+  assert.equal(new CloudError(429, 'Rate limit exceeded').kind, 'limited');
+  const limited = createCloudProvider('linode', {}, '', async () => new Response('{}', {
+    status: 429, headers: { 'Retry-After': '120' }
+  }));
+  await assert.rejects(limited.test, { kind: 'limited', retryAfterMs: 120000 });
+  assert.equal(new CloudError(503, 'InstanceNotFound').kind, 'uncertain');
+  assert.equal(new CloudError(400, 'Account limit reached').kind, 'quota');
+});
+
+test('Linode adapter sends region, image and password, follows instance pages and handles lifecycle actions', async () => {
+  const calls = [];
+  const provider = createCloudProvider('linode', { token: 'fixture' }, '', async (url, request) => {
+    calls.push([new URL(url), request]);
+    if (request.method === 'POST' && url.endsWith('/instances')) return response({ id: 10, label: 'nr-a', type: 'g6-nanode-1', region: 'sg-sin-2', status: 'provisioning' });
+    if (request.method === 'GET' && url.includes('?')) return response({ data: [{ id: url.endsWith('=1') ? 10 : 11, label: 'nr-a', region: 'sg-sin-2', ipv6: '2001:4860::1/128' }], pages: 2 });
+    return response({});
+  });
+  const item = await provider.create({ region: 'sg-sin-2', size: 'g6-nanode-1', image: 'linode/debian12', sshKey: fixtureKey }, 'nr-a', 'fixture-password');
+  assert.equal(item.remoteId, '10');
+  const body = JSON.parse(calls[0][1].body);
+  assert.equal(body.root_pass, 'fixture-password');
+  assert.deepEqual(body.authorized_keys, [fixtureKey]);
+  assert.equal(Object.hasOwn(body, 'ipv6'), false);
+  assert.equal(calls[0][0].origin, 'https://api.linode.com');
+  assert.equal(calls[0][1].redirect, 'error');
+  assert.deepEqual((await provider.list()).map(item => [item.remoteId, item.addresses[0]]), [['10', '2001:4860::1'], ['11', '2001:4860::1']]);
+  await provider.action(item, 'stop');
+  assert.equal(calls.at(-1)[0].pathname, '/v4/linode/instances/10/shutdown');
+});
+
+test('DO adapter creates IPv6 droplets and omits private addresses from inventory', async () => {
+  const calls = [];
+  const droplet = { id: 10, name: 'nr-do', size_slug: 's-1vcpu-1gb', status: 'active', region: { slug: 'sgp1' },
+    networks: { v4: [{ type: 'private', ip_address: '10.0.0.1' }, { type: 'public', ip_address: '178.128.12.20' }],
+      v6: [{ type: 'public', ip_address: '2001:4860::2' }] } };
+  const provider = createCloudProvider('digitalocean', { token: 'fixture' }, '', async (url, request) => {
+    calls.push([url, request]);
+    return response({ droplet });
+  });
+  const item = await provider.create({ region: 'sgp1', size: 's-1vcpu-1gb', image: 'debian-12-x64', ipv6: true, sshKey: fixtureKey }, 'nr-do');
+  assert.deepEqual(item.addresses, ['178.128.12.20', '2001:4860::2']);
+  assert.equal(JSON.parse(calls[0][1].body).ipv6, true);
+  await provider.create({ region: 'sgp1', size: 's-1vcpu-1gb', image: 'debian-12-x64' }, 'nr-do-v4');
+  assert.equal(JSON.parse(calls.at(-1)[1].body).ipv6, false);
+  await provider.action(item, 'reboot');
+  assert.equal(JSON.parse(calls.at(-1)[1].body).type, 'reboot');
+  await provider.action(item, 'delete');
+  assert.equal(calls.at(-1)[1].method, 'DELETE');
+});
+
+test('Azure adapter creates only named resources and uses managed deletion options', async () => {
+  const calls = [];
+  const credentials = { tenantId: 'tenant', clientId: 'client', clientSecret: 'fixture', subscriptionId: 'subscription', resourceGroup: 'rg' };
+  const provider = createCloudProvider('azure', credentials, '', async (url, request) => {
+    calls.push([new URL(url), request]);
+    if (url.startsWith('https://login.microsoftonline.com/')) return response({ access_token: 'azure-access', expires_in: 3600 });
+    return response({ name: 'nr-azure', location: 'southeastasia', properties: { provisioningState: 'Succeeded' } });
+  });
+  const item = await provider.create({ region: 'southeastasia', size: 'Standard_B1s', image: 'Debian:debian-12:12:latest',
+    network: '/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/virtualNetworks/vnet/subnets/subnet',
+    username: 'testuser', sshKey: fixtureKey }, 'nr-azure', '');
+  assert.equal(item.remoteId, 'nr-azure');
+  const [oauth, ip, nic, vm] = calls;
+  assert.equal(oauth[0].host, 'login.microsoftonline.com');
+  assert.match(ip[0].pathname, /publicIPAddresses\/nr-azure-ip4$/);
+  assert.match(nic[0].pathname, /networkInterfaces\/nr-azure$/);
+  assert.equal(JSON.parse(nic[1].body).properties.ipConfigurations[0].properties.publicIPAddress.properties.deleteOption, 'Delete');
+  const body = JSON.parse(vm[1].body);
+  assert.equal(body.properties.osProfile.linuxConfiguration.disablePasswordAuthentication, true);
+  assert.equal(body.properties.storageProfile.osDisk.deleteOption, 'Delete');
+  await provider.action(item, 'stop');
+  assert.match(calls.at(-1)[0].pathname, /virtualMachines\/nr-azure\/deallocate$/);
+});
+
+test('Azure validates its dual-stack subnet before creating and attaching Standard public IPs', async () => {
+  const subnet = '/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/virtualNetworks/vnet/subnets/subnet';
+  const writes = [];
+  let dualStack = false;
+  const provider = createCloudProvider('azure', { tenantId: 'tenant', clientId: 'client', clientSecret: 'fixture', subscriptionId: 'subscription', resourceGroup: 'rg' }, '', async (url, request) => {
+    if (url.startsWith('https://login.microsoftonline.com/')) return response({ access_token: 'fixture' });
+    if (request.method === 'GET' && new URL(url).pathname === subnet) return response({ properties: {
+      addressPrefixes: dualStack ? ['10.0.0.0/24', 'fd00::/64'] : ['10.0.0.0/24']
+    } });
+    if (request.method === 'PUT') writes.push(JSON.parse(request.body));
+    return response({ properties: { provisioningState: 'Succeeded' } });
+  });
+  const spec = { region: 'southeastasia', size: 'Standard_B1s', image: 'Debian:debian-12:12:latest',
+    network: subnet, username: 'fixture', sshKey: fixtureKey, ipv6: true };
+  await assert.rejects(() => provider.create(spec, 'nr-azure', ''), { kind: 'ipv6_subnet' });
+  assert.deepEqual(writes, []);
+  dualStack = true;
+  await provider.create(spec, 'nr-azure', '');
+  assert.deepEqual(writes.slice(0, 2).map(row => [row.sku.name, row.properties.publicIPAddressVersion]), [
+    ['Standard', 'IPv4'], ['Standard', 'IPv6']
+  ]);
+  assert.deepEqual(writes[2].properties.ipConfigurations.map(row => row.properties.privateIPAddressVersion), ['IPv4', 'IPv6']);
+});
+
+test('GCP adapter signs OAuth, creates with the operation request ID and waits for delete', async () => {
+  const calls = [];
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });
+  const provider = createCloudProvider('gcp', { serviceAccount: { project_id: 'demo-project', client_email: 'test@example.invalid', private_key: privateKey } }, '', async (url, request) => {
+    calls.push([new URL(url), request]);
+    if (url.endsWith('/token')) return response({ access_token: 'test-access' });
+    return response({ status: 'DONE' });
+  });
+  const id = '9b24587c-a856-46af-9aa3-df9fbc654eb1';
+  const item = await provider.create({ region: 'asia-east1-b', size: 'e2-micro', image: 'projects/debian-cloud/global/images/family/debian-12',
+    username: 'fixture', sshKey: fixtureKey }, 'nr-gcp', '', id);
+  assert.equal(calls[0][0].host, 'oauth2.googleapis.com');
+  assert.equal(calls[0][1].body.get('assertion').split('.').length, 3);
+  assert.equal(calls[1][0].searchParams.get('requestId'), id);
+  assert.equal(JSON.parse(calls[1][1].body).disks[0].autoDelete, true);
+  await provider.action(item, 'delete');
+  assert.equal(calls[2][1].method, 'DELETE');
+});
+
+test('GCP requires an external dual-stack subnet on the selected VPC before submitting a dual-stack VM', async () => {
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });
+  const writes = [];
+  const subnet = { name: 'dual', stackType: 'IPV4_IPV6', ipv6AccessType: 'INTERNAL',
+    network: 'https://www.googleapis.com/compute/v1/projects/demo-project/global/networks/default' };
+  const provider = createCloudProvider('gcp', { serviceAccount: { project_id: 'demo-project', client_email: 'test@example.invalid', private_key: privateKey } }, '', async (url, request) => {
+    if (url.endsWith('/token')) return response({ access_token: 'fixture' });
+    if (url.endsWith('/subnetworks')) return response({ items: [subnet] });
+    if (request.method === 'POST') writes.push(JSON.parse(request.body));
+    return response({ status: 'DONE' });
+  });
+  const spec = { region: 'asia-east1-b', size: 'e2-micro', image: 'projects/debian-cloud/global/images/family/debian-12',
+    username: 'fixture', sshKey: fixtureKey, ipv6: true };
+  await assert.rejects(() => provider.create(spec, 'nr-gcp', '', 'request-id'), { kind: 'ipv6_subnet' });
+  assert.deepEqual(writes, []);
+  subnet.ipv6AccessType = 'EXTERNAL';
+  await provider.create(spec, 'nr-gcp', '', 'request-id');
+  const [nic] = writes[0].networkInterfaces;
+  assert.equal(nic.stackType, 'IPV4_IPV6');
+  assert.match(nic.subnetwork, /regions\/asia-east1\/subnetworks\/dual$/);
+  assert.deepEqual(nic.ipv6AccessConfigs, [{ name: 'External IPv6', type: 'DIRECT_IPV6', networkTier: 'PREMIUM' }]);
+});
+
+test('AWS adapter uses EC2 idempotency tokens and keeps region tied to each instance', async t => {
+  const sent = [];
+  let ipv6AddressAttribute = 'public';
+  t.mock.method(EC2Client.prototype, 'send', async function (command) {
+    sent.push([command.constructor.name, await this.config.region(), command.input]);
+    if (command.constructor.name === 'DescribeSubnetsCommand') return { Subnets: [{
+      CidrBlock: '10.0.0.0/24', Ipv6CidrBlockAssociationSet: [{ Ipv6AddressAttribute: ipv6AddressAttribute, Ipv6CidrBlockState: { State: 'associated' } }]
+    }] };
+    if (command.constructor.name === 'RunInstancesCommand') return { Instances: [{ InstanceId: 'i-test', State: { Name: 'pending' } }] };
+    if (command.constructor.name === 'DescribeInstancesCommand') return { Reservations: [{ Instances: [{
+      InstanceId: 'i-test', State: { Name: 'running' }, RootDeviceType: 'ebs', PublicIpAddress: '192.0.2.1',
+      NetworkInterfaces: [{ Association: { PublicIp: '192.0.2.1' }, PrivateIpAddresses: [{ Association: { PublicIp: '192.0.2.2' } }],
+        Ipv6Addresses: [{ Ipv6Address: '2001:db8::2' }] }]
+    }] }] };
+    return {};
+  });
+  const provider = createCloudProvider('aws', { accessKeyId: 'test', secretAccessKey: 'fixture' }, 'us-east-1');
+  t.after(() => provider.dispose());
+  const instance = await provider.create({ region: 'ap-southeast-1', image: 'ami-1234', size: 't3.micro', keyName: 'fixture',
+    network: 'subnet-1', firewall: 'sg-1', ipv6: true }, 'nr-ec2', '', 'request-id');
+  assert.equal(instance.remoteId, 'i-test');
+  assert.deepEqual(sent[0], ['DescribeSubnetsCommand', 'ap-southeast-1', { SubnetIds: ['subnet-1'] }]);
+  assert.equal(sent[1][2].ClientToken, 'request-id');
+  assert.equal(sent[1][2].NetworkInterfaces[0].Ipv6AddressCount, 1);
+  await provider.action(instance, 'delete');
+  assert.deepEqual(sent[2], ['TerminateInstancesCommand', 'ap-southeast-1', { InstanceIds: ['i-test'] }]);
+  assert.deepEqual((await provider.get(instance)).addresses, ['192.0.2.1', '192.0.2.2', '2001:db8::2']);
+  assert.equal((await provider.findCreated({ id: 'request-id', region: instance.region })).remoteId, 'i-test');
+  assert.deepEqual(sent.at(-1)[2].Filters, [{ Name: 'client-token', Values: ['request-id'] }]);
+  await assert.rejects(() => provider.rotate({ ...instance, addresses: ['192.0.2.1'] }, () => {
+    throw new CloudError(400, 'operation_address_busy');
+  }), { kind: 'address_busy' });
+  assert.equal(sent.at(-1)[0], 'DescribeAddressesCommand');
+  assert.ok(!sent.some(([command]) => command === 'StopInstancesCommand'));
+  const spec = { region: 'ap-southeast-1', image: 'ami-1234', size: 't3.micro', network: 'subnet-1' };
+  await provider.create(spec, 'nr-ec2-default', '', 'default-id');
+  assert.equal(Object.hasOwn(sent.at(-1)[2].NetworkInterfaces[0], 'Ipv6AddressCount'), false);
+  ipv6AddressAttribute = 'private';
+  await assert.rejects(() => provider.create({ ...spec, ipv6: true }, 'nr-ec2-private', '', 'private-id'), { kind: 'ipv6_subnet' });
+  assert.equal(sent.at(-1)[0], 'DescribeSubnetsCommand');
+});
+
+test('Azure resource group VM sync uses instanceView and treats attached-resource misses as uncertain', async () => {
+  const base = '/subscriptions/subscription/resourceGroups/rg/providers/';
+  const nicId = base + 'Microsoft.Network/networkInterfaces/nr-test';
+  const ipId = base + 'Microsoft.Network/publicIPAddresses/nr-test-ip4';
+  const vm = { name: 'nr-test', location: 'southeastasia', properties: {
+    provisioningState: 'Succeeded', networkProfile: { networkInterfaces: [{ id: nicId }] }
+  } };
+  const nic = { id: nicId, properties: { ipConfigurations: [{ properties: { publicIPAddress: { id: ipId } } }] } };
+  let attachedReadable = true;
+  const provider = createCloudProvider('azure', { tenantId: 'tenant', clientId: 'client', clientSecret: 'fixture',
+    subscriptionId: 'subscription', resourceGroup: 'rg' }, '', async url => {
+    const { host, pathname, searchParams } = new URL(url);
+    if (host === 'login.microsoftonline.com') return response({ access_token: 'fixture' });
+    if (pathname.endsWith('/virtualMachines')) {
+      assert.equal(searchParams.has('statusOnly'), false);
+      return response({ value: [vm] });
+    }
+    if (pathname.endsWith('/networkInterfaces')) return response({ value: [nic] });
+    const ip = { id: ipId, properties: { ipAddress: '178.128.12.20' } };
+    if (pathname.endsWith('/publicIPAddresses')) return response({ value: [ip] });
+    if (pathname.endsWith('/instanceView')) return response({ statuses: [{ code: 'PowerState/deallocated' }] });
+    if (pathname.endsWith('/virtualMachines/nr-test')) return response(vm);
+    if (pathname === nicId) return attachedReadable ? response(nic) : response({ error: { code: 'ResourceNotFound' } }, 404);
+    if (pathname === ipId) return response(ip);
+    assert.fail('Unhandled Azure path ' + pathname);
+  });
+  const [instance] = await provider.list();
+  assert.equal(instance.status, 'stopped');
+  assert.deepEqual(instance.addresses, ['178.128.12.20']);
+  assert.equal((await provider.get(instance)).status, 'stopped');
+  attachedReadable = false;
+  await assert.rejects(() => provider.get(instance), { kind: 'uncertain' });
+});
+
+test('Azure records its long-running create URL on the management origin', async () => {
+  const provider = createCloudProvider('azure', { tenantId: 'tenant', clientId: 'client', clientSecret: 'fixture',
+    subscriptionId: 'subscription', resourceGroup: 'rg' }, '', async (url, request) => {
+    if (url.startsWith('https://login.microsoftonline.com/')) return response({ access_token: 'fixture' });
+    if (request.method === 'PUT' && new URL(url).pathname.includes('/virtualMachines/')) {
+      return new Response(null, { status: 202, headers: { 'Azure-AsyncOperation': 'https://management.azure.com/operation/fixture?api-version=2024-07-01' } });
+    }
+    if (url.includes('/operation/fixture')) return response({ status: 'Failed', error: { code: 'SkuNotAvailable' } });
+    return response({ properties: { provisioningState: 'Succeeded' } });
+  });
+  const vm = await provider.create({ region: 'southeastasia', size: 'Standard_B1s', image: 'Debian:debian-12:12:latest',
+    network: '/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/virtualNetworks/vnet/subnets/subnet',
+    username: 'fixture', sshKey: fixtureKey }, 'nr-azure', '');
+  assert.equal(vm.cloudOperation, '/operation/fixture?api-version=2024-07-01');
+  await assert.rejects(() => provider.creationStatus(vm), { kind: 'capacity' });
+  await assert.rejects(() => provider.creationStatus({ cloudOperation: 'https://untrusted.example/' }), { kind: 'uncertain' });
+});
+
+test('Azure follows Location-only create operations until HTTP 202 changes to completion', async () => {
+  let pending = true;
+  const provider = createCloudProvider('azure', { tenantId: 'tenant', clientId: 'client', clientSecret: 'fixture', subscriptionId: 'subscription', resourceGroup: 'rg' }, '', async (url, request) => {
+    if (url.startsWith('https://login.microsoftonline.com/')) return response({ access_token: 'fixture' });
+    if (url.includes('/operation/fixture')) return pending ? response(undefined, 202) : response(undefined, 204);
+    if (request.method === 'PUT' && url.includes('/virtualMachines/')) return new Response(null, {
+      status: 202, headers: { Location: 'https://management.azure.com/operation/fixture' }
+    });
+    return response({ properties: { provisioningState: 'Succeeded' } });
+  });
+  const vm = await provider.create({ region: 'southeastasia', size: 'Standard_B1s', image: 'Debian:debian-12:12:latest',
+    network: '/subscriptions/subscription/resourceGroups/rg/providers/Microsoft.Network/virtualNetworks/vnet/subnets/subnet',
+    username: 'fixture', sshKey: fixtureKey }, 'nr-azure', '');
+  assert.equal(vm.cloudOperation, '/operation/fixture');
+  assert.equal(await provider.creationStatus(vm), false);
+  pending = false;
+  assert.equal(await provider.creationStatus(vm), true);
+});
+
+test('GCP exposes asynchronous insert errors and rejects a partial inventory', async () => {
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });
+  const provider = createCloudProvider('gcp', { serviceAccount: { project_id: 'demo-project', client_email: 'test@example.invalid', private_key: privateKey } }, '', async (url, request) => {
+    if (url.endsWith('/token')) return response({ access_token: 'test-access' });
+    if (request.method === 'POST') return response({ name: 'op-create-id', status: 'RUNNING' });
+    if (url.includes('/operations/')) return response({ status: 'DONE', error: { errors: [{ code: 'ZONE_RESOURCE_POOL_EXHAUSTED' }] } });
+    if (url.includes('/aggregated/instances')) return response({ items: { 'zones/asia-east1-b': { warning: { code: 'ZONE_RESOURCE_POOL_EXHAUSTED' } } } });
+    assert.fail('Unexpected GCP endpoint');
+  });
+  const vm = await provider.create({ region: 'asia-east1-b', size: 'e2-micro', image: 'projects/debian-cloud/global/images/family/debian-12',
+    username: 'fixture', sshKey: fixtureKey }, 'nr-gcp', '', 'request-id');
+  assert.equal(vm.cloudOperation, 'op-create-id');
+  await assert.rejects(() => provider.creationStatus(vm), { kind: 'capacity' });
+  await assert.rejects(() => provider.list(), { kind: 'uncertain' });
+});
+
+test('Linode selector respects region capacity and filters unavailable images', async () => {
+  const provider = createCloudProvider('linode', {}, '', async url => {
+    const path = new URL(url).pathname;
+    if (path.endsWith('/availability')) return response([{ plan: 'g6-nanode-1', available: true }, { plan: 'g6-standard-1', available: false }]);
+    const data = path.endsWith('/regions') ? [{ id: 'sg-sin-2', label: 'Singapore 2' }]
+      : path.endsWith('/types') ? [{ id: 'g6-nanode-1', label: 'Nanode' }, { id: 'g6-standard-1', label: 'Standard' }]
+      : [{ id: 'linode/debian12', status: 'available' }, { id: 'linode/old', deprecated: true },
+        { id: 'private/22', regions: [{ region: 'us-east', status: 'available' }] }];
+    return response({ data, pages: 1 });
+  });
+  const catalog = await provider.catalogs('sg-sin-2');
+  assert.deepEqual(catalog.sizes.map(item => item.id), ['g6-nanode-1']);
+  assert.deepEqual(catalog.images.map(item => item.id), ['linode/debian12']);
+});

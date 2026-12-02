@@ -4,6 +4,7 @@ export const WORKSPACE_SEARCH = {
   epayAccounts: { key: 'epayAccounts', placeholder: '搜索商户名称、网站、商户号', fields: ['name', 'url', 'pid', 'note'] },
   authenticator: { key: 'authenticatorAccounts', placeholder: '搜索服务名称、账号、备注', fields: ['issuer', 'account', 'note'] },
   webhooks: { key: 'webhookTasks', placeholder: '搜索 Webhook 名称、服务器、备注', fields: ['name', 'location', 'note'] },
+  cloud: { key: 'cloud', placeholder: '搜索规则、云账号、实例和地址', fields: ['name'] },
   notes: { key: 'notes', placeholder: '搜索笔记标题、正文、标签', fields: ['title'] },
   renewals: { key: 'renewals', placeholder: '搜索续费名称、IP、域名、备注', fields: ['name', 'address', 'note'] },
   nodes: { key: 'probes', placeholder: '搜索探针名称、地区、运营商', fields: ['name', 'region', 'carrier'] },
@@ -26,7 +27,7 @@ const COMPACT_SEARCH_LABELS = {
   epay: '搜索订单', epayAccounts: '搜索商户',
   authenticator: '搜索验证器',
   webhooks: '搜索 Webhook 任务',
-  notes: '搜索笔记',
+  notes: '搜索笔记', cloud: '搜索自动补机',
   renewals: '搜索续费记录',
   nodes: '搜索探针', targets: '搜索检查目标', guards: '搜索 DNS 守护', dynamic: '搜索动态守护',
   policies: '搜索切换策略', incidents: '搜索故障事件', assets: '搜索 IP 资产', pools: '搜索备用池',
@@ -34,7 +35,7 @@ const COMPACT_SEARCH_LABELS = {
 };
 
 export function workspaceSearchPlaceholder(tab, section, compact = false) {
-  const defaults = { tgHosting: 'tgHosting', epay: 'epay', authenticator: 'authenticator', webhooks: 'webhooks', probes: 'nodes', pools: 'assets', dns: 'accounts', renewals: 'renewals', telegram: 'bots', notes: 'notes' };
+  const defaults = { tgHosting: 'tgHosting', epay: 'epay', authenticator: 'authenticator', webhooks: 'webhooks', probes: 'nodes', pools: 'assets', dns: 'accounts', renewals: 'renewals', telegram: 'bots', notes: 'notes', cloud: 'cloud' };
   if (compact && COMPACT_SEARCH_LABELS[section || defaults[tab]]) return COMPACT_SEARCH_LABELS[section || defaults[tab]];
   return WORKSPACE_SEARCH[section || defaults[tab]]?.placeholder || ({
     servers: '搜索服务器名称、IP', commands: '搜索命令名称', automation: '搜索自动化任务', proxies: '搜索代理名称、地址'

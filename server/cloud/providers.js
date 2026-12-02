@@ -6,7 +6,7 @@ const enc = encodeURIComponent;
 const ARM = 'https://management.azure.com';
 const COMPUTE = 'https://compute.googleapis.com/compute/v1';
 const TOKEN = 'https://oauth2.googleapis.com/token';
-const PROVISIONING = new Set(['provisioning', 'pending', 'staging', 'creating', 'new', 'booting', 'starting', 'updating', 'restarting', 'rebooting', 'stopping', 'repairing']);
+const PROVISIONING = new Set(['provisioning', 'pending', 'staging', 'creating', 'new', 'booting', 'starting', 'updating', 'restarting', 'rebooting', 'stopping', 'deallocating', 'suspending', 'repairing']);
 
 export class CloudError extends Error {
   constructor(status, code = '', retryAfter = '') {
@@ -166,11 +166,11 @@ function linode(credentials, fetchImpl, dispatch) {
       }), images: choices(images.filter(item => !item.deprecated && !['pending', 'creating', 'unavailable'].includes(item.status)
         && (!item.regions?.length || item.regions.some(entry => (entry.region || entry) === region && (!entry.status || entry.status === 'available'))))) };
     },
-    create: async (spec, name, password) => map(await request('/linode/instances', 'POST', {
+    create: async (spec, name, password, _requestId, beforeMutation) => map(await request('/linode/instances', 'POST', {
       label: name, region: spec.region, image: spec.image, type: spec.size, booted: true,
       ...(password ? { root_pass: password } : {}),
       ...(spec.sshKey ? { authorized_keys: [spec.sshKey] } : {}), tags: ['nurossh']
-    })),
+    }, beforeMutation)),
     action: (vm, action, beforeMutation) => request('/linode/instances/' + enc(vm.remoteId)
       + (action === 'delete' ? '' : '/' + ({ start: 'boot', stop: 'shutdown', reboot: 'reboot' })[action]),
       action === 'delete' ? 'DELETE' : 'POST', undefined, beforeMutation)
@@ -207,11 +207,11 @@ function digitalocean(credentials, fetchImpl, dispatch) {
           .map(x => ({ id: x.slug || x.id, label: [x.distribution, x.name].filter(Boolean).join(' ') }))),
         keys: choices(keys, 'fingerprint', 'name') };
     },
-    create: async (spec, name) => map((await request('/droplets', 'POST', {
+    create: async (spec, name, _password, _requestId, beforeMutation) => map((await request('/droplets', 'POST', {
       name, region: spec.region, size: spec.size, image: /^\d+$/.test(spec.image) ? Number(spec.image) : spec.image,
       ipv6: spec.ipv6 === true, ssh_keys: spec.keyName ? [spec.keyName] : [], tags: ['nurossh'],
       ...(spec.sshKey ? { user_data: '#cloud-config\nssh_authorized_keys:\n  - ' + JSON.stringify(spec.sshKey) } : {})
-    })).droplet),
+    }, beforeMutation)).droplet),
     action: (vm, action, beforeMutation) => request('/droplets/' + enc(vm.remoteId) + (action === 'delete' ? '' : '/actions'),
       action === 'delete' ? 'DELETE' : 'POST', action === 'delete' ? undefined : { type: ({ start: 'power_on', stop: 'shutdown', reboot: 'reboot' })[action] },
       beforeMutation)
@@ -287,8 +287,8 @@ function azure(credentials, fetchImpl, dispatch) {
     const ips = await Promise.all(ipIds.map(id => readAttached(networkVersion(id))));
     return map({ ...value, properties: p }, ips.map(ip => ip.properties?.ipAddress));
   }
-  async function putNetwork(path, spec) {
-    let result = await request(path, 'PUT', spec);
+  async function putNetwork(path, spec, beforeMutation) {
+    let result = await request(path, 'PUT', spec, false, beforeMutation);
     const waiting = state => !state || PROVISIONING.has(String(state).toLowerCase());
     for (let i = 0; i < 15 && waiting(result.properties?.provisioningState); i++) {
       await new Promise(resolve => setTimeout(resolve, 1500));
@@ -356,7 +356,7 @@ function azure(credentials, fetchImpl, dispatch) {
         }))),
         firewalls: choices(regionOnly(firewalls), 'id', 'name') };
     },
-    create: async (spec, name, password) => {
+    create: async (spec, name, password, _requestId, beforeMutation) => {
       if (spec.ipv6 && !azureDualStack(await request(networkVersion(spec.network)))) throw new CloudError(400, 'ipv6_subnet');
       const [publisher, offer, sku, version] = spec.image.split(':');
       const tags = { nurossh: name };
@@ -366,7 +366,7 @@ function azure(credentials, fetchImpl, dispatch) {
         const ipName = name + '-ip' + family.at(-1), ipId = netId('Microsoft.Network', 'publicIPAddresses', ipName);
         await putNetwork(ipPath(ipName) + netVersion, {
           location: spec.region, tags, sku: { name: 'Standard' }, properties: { publicIPAllocationMethod: 'Static', publicIPAddressVersion: family }
-        });
+        }, family === 'IPv4' ? beforeMutation : undefined);
         ipIds.push({ id: ipId, family });
       }
       const nicId = netId('Microsoft.Network', 'networkInterfaces', name);
@@ -515,7 +515,7 @@ function gcp(credentials, fetchImpl, dispatch) {
           id: item.name, label: item.name, network: item.network?.split('/').at(-1), publicIpv6: gcpPublicDualStack(item)
         })), images };
     },
-    create: async (spec, name, _password, requestId) => {
+    create: async (spec, name, _password, requestId, beforeMutation) => {
       const network = base.slice(1) + '/global/networks/' + (spec.network || 'default');
       const config = { network, accessConfigs: [{ name: 'External NAT', type: 'ONE_TO_ONE_NAT' }] };
       let subnet = spec.subnet;
@@ -535,7 +535,7 @@ function gcp(credentials, fetchImpl, dispatch) {
         disks: [{ boot: true, autoDelete: true, initializeParams: { sourceImage: spec.image } }],
         networkInterfaces: [config],
         metadata: { items: [{ key: 'ssh-keys', value: spec.username + ':' + spec.sshKey }, { key: 'block-project-ssh-keys', value: 'true' }] }
-      });
+      }, beforeMutation);
       if (op.error?.errors?.length) throw new CloudError(400, op.error.errors[0].code);
       if (!['PENDING', 'RUNNING', 'DONE'].includes(op.status)) throw new CloudError(0);
       return cloudInstance(name, name, spec.region, spec.size, spec.image, 'creating', [], {
@@ -656,7 +656,7 @@ function aws(credentials, defaultRegion, transport, dispatch) {
         keys: named(keys.KeyPairs || [], 'KeyName'),
         firewalls: firewalls.map(item => ({ id: item.GroupId, label: item.GroupName, network: item.VpcId })) };
     },
-    create: async (spec, name, _password, requestId) => {
+    create: async (spec, name, _password, requestId, beforeMutation) => {
       if (spec.ipv6 && spec.network) {
         const { Subnets } = await call(spec.region, 'DescribeSubnets', { SubnetIds: [spec.network] });
         if (!Subnets?.[0]) throw new CloudError(0);
@@ -669,7 +669,7 @@ function aws(credentials, defaultRegion, transport, dispatch) {
         NetworkInterfaces: [{ DeviceIndex: 0, DeleteOnTermination: true, AssociatePublicIpAddress: true,
           ...(spec.network ? { SubnetId: spec.network } : {}), ...(spec.firewall ? { Groups: [spec.firewall] } : {}), ...(spec.ipv6 ? { Ipv6AddressCount: 1 } : {}) }],
         TagSpecifications: [{ ResourceType: 'instance', Tags: [{ Key: 'Name', Value: name }, { Key: 'nurossh', Value: name }] }]
-      });
+      }, beforeMutation);
       if (!result.Instances?.[0]) throw new CloudError(0);
       return map(result.Instances[0], spec.region);
     },

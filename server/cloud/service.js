@@ -1,7 +1,8 @@
 import net from 'node:net';
 import { generateKeyPair, randomBytes, randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
-import { CLOUD_NETWORK, CLOUD_PROVIDERS, DEFAULT_CLOUD_CHECK_INTERVAL, DEFAULT_LINODE_RULE_TARGET, MAX_CLOUD_RULE_ACCOUNTS, MAX_CLOUD_RULE_REGIONS, cloudRepairAction } from '../../shared/cloud-providers.js';
+import { CLOUD_INSTANCE_ACTIONS, CLOUD_NETWORK, CLOUD_PROVIDERS, DEFAULT_CLOUD_CHECK_INTERVAL, DEFAULT_LINODE_RULE_TARGET, MAX_CLOUD_RULE_ACCOUNTS, MAX_CLOUD_RULE_REGIONS,
+  cloudInstanceActionReason, cloudRepairAction } from '../../shared/cloud-providers.js';
 import { availableIpAddresses, lookupIpUsage, IP_USAGE_KEYS } from '../ip-usage-lookup.js';
 import { ACTIVE_INCIDENT_STATES } from '../orchestration.js';
 import { CloudError, createCloudProvider } from './providers.js';
@@ -14,12 +15,12 @@ const SECOND = 1000, MINUTE = 60 * SECOND, DAY = 24 * 60 * MINUTE;
 const WORK = ['creating', 'provisioning', 'initializing', 'verifying', 'ready', 'waiting_release', 'deleting', 'rotating', 'operating'];
 const PENDING = new Set(['creating', 'provisioning', 'initializing', 'verifying', 'rotating', 'uncertain']);
 const TERMINAL = ['deleted', 'failed', 'missing'];
-const ACTIONS = ['start', 'stop', 'reboot', 'delete', 'rotate'];
 const generateSshKey = promisify(generateKeyPair);
 const providerLabel = key => CLOUD_PROVIDERS[key]?.label || key;
 const unique = values => [...new Set(values)];
 const delayError = error => error instanceof CloudError ? error.kind : 'uncertain';
 const publicError = error => error instanceof CloudError ? error.message : '操作未能完成，请检查状态后重试';
+const canRotate = vm => Boolean(CLOUD_NETWORK[vm.provider]?.rotation && vm.status === 'running' && vm.addresses.some(net.isIPv4));
 
 export function createCloudService(deps) {
   const store = createCloudStore(deps.db);
@@ -47,7 +48,7 @@ export function createCloudService(deps) {
     canCancel: vm.phase === 'creating' && !submitted,
     healthReports: check ? Object.keys(check.reports).length : undefined,
     healthProbes: check?.probeIds.length,
-    canRotate: Boolean(CLOUD_NETWORK[vm.provider]?.rotation && vm.status === 'running' && vm.addresses.some(net.isIPv4))
+    operationPending: Boolean(operation), canRotate: canRotate(vm)
   });
 
   function event(phase, message, { account, rule, vm, notify = false, dedupe = '', botIds } = {}) {
@@ -307,13 +308,14 @@ export function createCloudService(deps) {
     const available = addresses.size ? availableIpAddresses(state, addresses, deps.currentProtection(state), now()) : addresses;
     return { state, pools, candidates, available };
   }
-  function preview(rule, inventory = inventoryFor([rule]), accountSnapshots = new Map()) {
+  function preview(rule, inventory = inventoryFor([rule]), accountSnapshots = new Map(), existingToVerify = 0) {
     const { state, pools, candidates, available: free } = inventory;
     const pool = pools.get(rule.poolId);
     const poolAddresses = candidates.get(rule.poolId)?.[rule.family] || [];
     const availableAddresses = new Set([...poolAddresses].filter(address => free.has(address)));
     const jobs = store.ruleInstances(rule.id);
     const pending = jobs.filter(vm => !vm.monitoring && (PENDING.has(vm.phase) || vm.phase === 'deleting' && vm.automaticOperation)).length;
+    const waitingForSynced = jobs.filter(vm => vm.syncedAdoption && !vm.monitoring && ['provisioning', 'verifying'].includes(vm.phase)).length;
     const isMachineTarget = rule.targetMode === 'instances';
     const readyAddresses = new Set(jobs.filter(vm => vm.status === 'running' && (vm.phase === 'ready' || vm.monitoring)
       && availableAddresses.has(vm.lastPooledAddress)).map(vm => vm.lastPooledAddress));
@@ -342,18 +344,18 @@ export function createCloudService(deps) {
         region: profile.region, managed, maxInstances: account?.maxInstances || 0,
         repairAction: cloudRepairAction(account?.provider, rule.family, rule.repair, 0, rule.rotationLimit) };
     });
-    const shortage = Math.max(0, rule.target - available - pending);
+    const shortage = Math.max(0, rule.target - available - pending - existingToVerify);
     const reason = !pool ? '目标备用池已删除' : pool.enabled === false ? '目标备用池已停用' : !probes.length ? '没有符合条件的在线探针'
       : !shortage ? '' : remainingToday <= 0 ? '已达每日创建上限'
       : routes.some(route => route.usable) ? '' : [...accounts.values()].some(account => account?.enabled && (account.proxyMissing || account.phase === 'proxy_error'))
         ? '云账号代理不可用，等待恢复'
       : [...accounts.values()].some(account => account?.phase === 'limited' && account.enabled)
         ? '云账号限流，等待自动重试' : '账号停用、权限失效或已到实例／预算上限';
-    return { revision: rule.revision, poolName: pool?.name || '', target: rule.target, available, pending, shortage, probes, attempts, routes, reason,
+    return { revision: rule.revision, poolName: pool?.name || '', target: rule.target, available, pending, shortage, probes, attempts, routes, reason, existingToVerify, waitingForSynced,
       active: jobs.some(vm => PENDING.has(vm.phase) && vm.phase !== 'uncertain' && !vm.monitoring),
       targetMode: isMachineTarget ? 'instances' : 'inventory',
       reservedMonthly, monthlyBudget: rule.monthlyBudget || 0,
-      starts: reason ? 0 : Math.max(0, Math.min(shortage, rule.parallel - pending, remainingToday)) };
+      starts: reason || existingToVerify || waitingForSynced ? 0 : Math.max(0, Math.min(shortage, rule.parallel - pending, remainingToday)) };
   }
 
   function setRuleEnabled(rule, enabled) {
@@ -362,7 +364,12 @@ export function createCloudService(deps) {
       const plan = preview(rule);
       if (!plan.probes.length) fail('请先绑定可用探针再启用规则');
     }
-    return publicRule(store.save('rules', { ...rule, enabled, phase: enabled ? 'online' : 'disabled', due: 0, updated: now() }));
+    return store.transaction(() => {
+      const saved = store.save('rules', { ...rule, enabled, phase: enabled ? 'online' : 'disabled', due: 0, updated: now() });
+      if (enabled) applySyncedAdoptions(syncedAdoptionsOnEnable(saved), '规则启用后纳入已同步实例，等待探针验收');
+      else resetRuleChecks(rule.id);
+      return publicRule(saved);
+    });
   }
 
   function newInstance(account, spec, region, rule, prefix) {
@@ -413,29 +420,39 @@ export function createCloudService(deps) {
       && poolIds.every(id => id === rule.poolId));
   }
 
-  function adoptInstance(vm, rule, message) {
+  function adoptInstance(vm, rule, message, syncedAdoption = false) {
     const profile = rule.profiles.find(profile => profile.accountId === vm.accountId);
-    return setPhase(vm, 'provisioning', message, now(), { managed: true, held: false, ruleId: rule.id, initialized: true,
+    return setPhase(vm, 'provisioning', message, now(), { managed: true, held: false, ruleId: rule.id, initialized: true, syncedAdoption,
       monthlyPrice: profile.monthlyPrice, spec: vm.spec || { username: profile.spec.username } });
   }
 
   function setPhase(vm, phase, message, due = 0, patch = {}) {
     return store.save('instances', { ...vm, stepErrors: 0, ...patch, phase, message, due, updated: now() });
   }
-  function scheduleAction(vm, kind, automatic = false) {
-    if (!ACTIONS.includes(kind)) fail('不支持此操作');
-    if (!vm.remoteId || ['creating', 'provisioning', 'rotating', 'deleting', 'operating', 'initializing', 'deleted', 'missing'].includes(vm.phase)) fail('实例正处于其他操作中或云端已删除');
-    if (vm.operation || locks.has(vm.accountId) && !automatic) fail('该账号有操作正在执行，请稍后重试', 409);
-    if (kind === 'rotate' && (!CLOUD_NETWORK[vm.provider]?.rotation || !vm.managed || vm.status !== 'running' || !vm.addresses.some(net.isIPv4))) {
-      fail('该实例当前无法更换公网 IPv4');
+
+  function resetRuleChecks(ruleId) {
+    for (const vm of store.list('instances', { ruleId, phases: ['verifying'] })) {
+      store.save('instances', { ...vm, check: null, failures: 0, due: now() });
     }
+  }
+
+  function cancelUnsubmittedCreation(vm, rule, message) {
+    setPhase(vm, 'failed', message, 0, { passwordEnc: null, privateKeyEnc: null });
+    event('held', message, { rule, vm });
+  }
+  function scheduleAction(vm, kind, automatic = false) {
+    if (!CLOUD_INSTANCE_ACTIONS.some(([action]) => action === kind)) fail('不支持此操作');
+    const instance = { ...vm, canRotate: canRotate(vm) };
+    const reason = cloudInstanceActionReason(instance, kind);
+    if (reason) fail(reason, 409);
+    if (locks.has(vm.accountId) && !automatic) fail('该账号有操作正在执行，请稍后重试', 409);
     const account = get('accounts', vm.accountId);
     if (!account.enabled || ['bad_credentials', 'permission'].includes(account.phase)) fail('请先恢复云账号');
     if (vm.held && automatic) fail('实例要求人工保留');
     if (kind !== 'start') {
       const use = stateUse(vm);
-      if (use.used || (automatic && use.pools.some(id => id !== store.get('rules', vm.ruleId)?.poolId))) fail('该实例的地址正在使用或被其他池引用，暂时不能执行', 409);
-      deps.suspendPoolAddresses(vm.addresses, vm.id);
+      if (use.used) fail(cloudInstanceActionReason(instance, kind, true), 409);
+      if (automatic && use.pools.some(id => id !== store.get('rules', vm.ruleId)?.poolId)) fail('该实例地址被其他备用池引用，暂时不能执行', 409);
     }
     const phase = kind === 'delete' ? 'deleting' : kind === 'rotate' ? 'rotating' : 'operating';
     return setPhase(vm, phase, '已排队执行云操作', now() + (automatic && !vm.targetFailure ? 2 * MINUTE : 0), {
@@ -469,6 +486,25 @@ export function createCloudService(deps) {
       region: info.region || vm.region, addresses: unique(info.addresses.map(canonicalCloudIp).filter(ip => ip && deps.publicIp(ip))) };
   }
 
+  function creationStillNeeded(vm, ruleId) {
+    const rule = store.get('rules', ruleId);
+    if (!rule?.enabled) {
+      setPhase(vm, 'creating', '规则已暂停，等待恢复', now() + 30 * SECOND);
+      return false;
+    }
+    const plan = preview(rule);
+    if (plan.waitingForSynced || !plan.probes.length) {
+      const message = plan.waitingForSynced ? '等待已同步实例完成探针验收' : '等待可用探针后补机';
+      setPhase(vm, 'creating', message, now() + 15 * SECOND);
+      return false;
+    }
+    if (plan.available + plan.pending - 1 >= plan.target) {
+      cancelUnsubmittedCreation(vm, rule, '备用机数量已达标，已取消尚未提交的创建');
+      return false;
+    }
+    return true;
+  }
+
   async function create(vm, api, account, rule) {
     if (vm.createCleanup) {
       if (!await api.cleanupCreate(vm)) throw new CloudError(0);
@@ -484,6 +520,7 @@ export function createCloudService(deps) {
       } else setPhase(vm, 'creating', '核对云端创建结果', now() + 20 * SECOND);
       return;
     }
+    if (rule && !creationStillNeeded(vm, rule.id)) return;
     if (['aws', 'gcp', 'digitalocean'].includes(vm.provider) && !vm.spec.sshKey && !vm.spec.keyName) {
       const { publicKey, privateKey } = await generateSshKey('rsa', { modulusLength: 2048 });
       const { n, e } = publicKey.export({ format: 'jwk' });
@@ -499,12 +536,17 @@ export function createCloudService(deps) {
       const sshKey = 'ssh-rsa ' + Buffer.concat([pack(Buffer.from('ssh-rsa')), pack(int(e)), pack(int(n))]).toString('base64') + ' nurossh';
       vm = { ...vm, spec: { ...vm.spec, sshKey }, privateKeyEnc: deps.encrypt(privateKey.export({ format: 'pem', type: 'pkcs1' })) };
     }
-    if (rule && !store.get('rules', rule.id)?.enabled) return;
+    const queued = vm;
+    const deferred = new Error('创建延后');
+    const beforeMutation = rule && (() => {
+      if (!creationStillNeeded(queued, rule.id)) throw deferred;
+    });
     vm = setPhase(vm, 'creating', '已提交创建请求', now() + 20 * SECOND, { submitted: true, submittedAt: now() });
     try {
-      const info = await api.create({ ...vm.spec, region: vm.region }, vm.name, vm.passwordEnc ? deps.decrypt(vm.passwordEnc) : '', vm.id);
+      const info = await api.create({ ...vm.spec, region: vm.region }, vm.name, vm.passwordEnc ? deps.decrypt(vm.passwordEnc) : '', vm.id, beforeMutation);
       setPhase(withRemote(vm, info), 'provisioning', '云端已接收，等待开机', now() + 5 * SECOND);
     } catch (error) {
+      if (error === deferred) return;
       await failCreate(vm, api, account, rule, error);
     }
   }
@@ -607,7 +649,7 @@ export function createCloudService(deps) {
       }
       const interval = (rule.interval ?? DEFAULT_CLOUD_CHECK_INTERVAL) * SECOND;
       const nextCheck = ping ? Math.max(now(), (check.startedAt ?? now()) + interval) : now() + interval;
-      setPhase(vm, 'ready', '探针验收通过', nextCheck, { check: null, monitoring: false, failures: 0, verifiedAt: now() });
+      setPhase(vm, 'ready', '探针验收通过', nextCheck, { check: null, monitoring: false, failures: 0, verifiedAt: now(), syncedAdoption: false });
       return;
     }
     if (!probes.every(id => check.reports[id] === false)) {
@@ -758,6 +800,16 @@ export function createCloudService(deps) {
         setPhase(current, 'held', '云端实例当前未运行，已保留等待人工核对', 0, { operation: null, targetFailure: null });
         return;
       }
+      const stateReason = cloudInstanceActionReason({ ...current, phase: op.priorPhase, operation: null, canRotate: canRotate(current) }, op.kind);
+      if (stateReason) {
+        const phase = current.status === 'running' ? rule ? 'provisioning' : 'running'
+          : current.status === 'stopped' ? 'stopped' : 'uncertain';
+        const message = '云端状态已变化，已取消操作。' + stateReason;
+        if (current.status === 'stopped') deps.suspendPoolAddresses(current.addresses, current.id);
+        setPhase(current, phase, message, phase === 'provisioning' ? now() : 0, { operation: null, targetFailure: null });
+        event('held', message, { account, rule, vm: current });
+        return;
+      }
       const checkedAddress = op.automatic && (vm.targetFailure?.address || op.oldAddresses.find(ip => net.isIP(ip) === rule.family));
       if (op.automatic && (!checkedAddress || !current.addresses.includes(checkedAddress)
         || current.addresses.some(ip => !op.oldAddresses.includes(ip)))) {
@@ -774,7 +826,6 @@ export function createCloudService(deps) {
         setPhase(current, 'allocated', '地址已被占用，已取消本次云操作', 0, { operation: null, targetFailure: null });
         return;
       }
-      if (op.kind !== 'start') deps.suspendPoolAddresses(current.addresses, current.id);
       op = { ...op, missing: false, oldAddresses: current.addresses, sentAt: now() };
       vm = current;
       vm = setPhase(vm, vm.phase, '已向云商提交操作', now() + 8 * SECOND, { operation: { ...op, sent: true } });
@@ -784,14 +835,16 @@ export function createCloudService(deps) {
         const use = stateUse({ ...vm, addresses: guardedAddresses }, latest);
         if (use.used || op.automatic && use.pools.some(id => id !== rule.poolId)
           || vm.targetFailure && targetIncidentActive(vm.targetFailure, latest)) throw new CloudError(400, 'operation_address_busy');
-        if (!op.automatic) return;
-        const currentRule = store.get('rules', rule.id);
-        const probes = currentRule?.enabled ? probeSet(currentRule, latest) : [];
-        if (!currentRule?.enabled || now() - op.started > 5 * MINUTE || op.ruleRevision && currentRule.revision !== op.ruleRevision
-          || !probes.length
-          || vm.targetFailure && (vm.targetFailure.expiresAt <= now() || !targetFailureMatches(vm, currentRule, probes))) {
-          throw new CloudError(400, 'operation_evidence_changed');
+        if (op.automatic) {
+          const currentRule = store.get('rules', rule.id);
+          const probes = currentRule?.enabled ? probeSet(currentRule, latest) : [];
+          if (!currentRule?.enabled || now() - op.started > 5 * MINUTE || op.ruleRevision && currentRule.revision !== op.ruleRevision
+            || !probes.length
+            || vm.targetFailure && (vm.targetFailure.expiresAt <= now() || !targetFailureMatches(vm, currentRule, probes))) {
+            throw new CloudError(400, 'operation_evidence_changed');
+          }
         }
+        deps.suspendPoolAddresses(vm.addresses, vm.id);
       };
       try {
         if (op.kind === 'rotate') await api.rotate(vm, beforeMutation);
@@ -1163,7 +1216,11 @@ export function createCloudService(deps) {
             setPhase(vm, 'deleting', '同步时未找到实例，等待查询确认', now(), { operation: { ...vm.operation, missing: true, started: now() }, stepErrors: 0 });
           }
         }
-        if (candidates.length) adopted = adoptSyncedInstances(candidates, rules, account.maxInstances - managed);
+        if (candidates.length) {
+          const matches = syncedAdoptionPlan(candidates, rules, new Map([[id, account.maxInstances - managed]]), inventoryState());
+          applySyncedAdoptions(matches, '同步后已纳入补机规则，等待探针验收');
+          adopted = matches.length;
+        }
       });
       updateAccountStatus(account, 'online', '云端实例已同步');
       event('success', '已同步 ' + seen.size + ' 台实例' + (adopted ? '，纳入补机 ' + adopted + ' 台' : ''), { account });
@@ -1171,11 +1228,25 @@ export function createCloudService(deps) {
     });
   }
 
-  function adoptSyncedInstances(candidates, rules, slots) {
-    const state = inventoryState();
+  function syncedAdoptionsOnEnable(rule, state = inventoryState()) {
+    const candidates = [];
+    const slots = new Map();
+    for (const { accountId } of rule.profiles) {
+      const account = store.get('accounts', accountId);
+      if (!account?.enabled || ['bad_credentials', 'permission', 'limited', 'proxy_error'].includes(account.phase)
+        || account.proxyId && !deps.getProxy?.(account.proxyId) || locks.has(accountId)) continue;
+      slots.set(accountId, account.maxInstances - accountState(account).managed);
+      candidates.push(...store.syncedCandidates(accountId));
+    }
+    if (!candidates.length) return [];
+    const otherRules = store.list('rules', { phases: ['online'] }).filter(item => item.enabled && item.id !== rule.id);
+    return syncedAdoptionPlan(candidates, [rule, ...otherRules], slots, state, rule.id);
+  }
+
+  function syncedAdoptionPlan(candidates, rules, slots, state, targetRuleId) {
     const enabledPools = new Set(state.ipPools.filter(pool => pool.enabled !== false).map(pool => pool.id));
     const usableRules = rules.filter(rule => enabledPools.has(rule.poolId));
-    if (!usableRules.length) return 0;
+    if (!usableRules.length) return [];
     const addresses = new Set(candidates.flatMap(vm => vm.addresses));
     const free = availableIpAddresses(state, addresses, deps.currentProtection(state), now());
     const assets = new Map(state.ipAssets.map(asset => [asset.id, canonicalCloudIp(asset.address)]));
@@ -1189,24 +1260,41 @@ export function createCloudService(deps) {
       }
     }
     const priceByRule = new Map();
-    let adopted = 0;
+    const queuedByRule = new Map();
+    const adopted = [];
     for (const vm of candidates) {
-      if (!vm.managed && slots <= 0) continue;
+      const remaining = slots.get(vm.accountId);
       if (!vm.addresses.every(ip => free.has(ip))) continue;
       const matches = matchingAdoptions(vm, usableRules, vm.addresses.flatMap(ip => poolsByAddress.get(ip) || []));
       if (matches.length !== 1) continue;
       const [rule] = matches;
-      if (rule.monthlyBudget) {
-        const vmPrice = rule.profiles.find(profile => profile.accountId === vm.accountId).monthlyPrice;
-        const total = priceByRule.get(rule.id) ?? ruleMonthlyCost(rule, store.ruleInstances(rule.id));
-        if (total + vmPrice > rule.monthlyBudget) continue;
-        priceByRule.set(rule.id, total + vmPrice);
+      if (targetRuleId && rule.id !== targetRuleId) continue;
+      const profile = rule.profiles.find(item => item.accountId === vm.accountId);
+      const total = rule.monthlyBudget ? priceByRule.get(rule.id) ?? ruleMonthlyCost(rule, store.ruleInstances(rule.id)) : 0;
+      let projectedCost = total + profile.monthlyPrice;
+      let replaced;
+      const needsSlot = !vm.managed && remaining <= 0;
+      if (needsSlot || rule.monthlyBudget && projectedCost > rule.monthlyBudget) {
+        if (!queuedByRule.has(rule.id)) queuedByRule.set(rule.id, store.unsubmittedCreations(rule.id));
+        const queued = queuedByRule.get(rule.id);
+        const index = queued.findIndex(item => item.accountId === vm.accountId);
+        if (index === -1 || needsSlot && remaining < 0) continue;
+        projectedCost -= queued[index].monthlyPrice || profile.monthlyPrice;
+        if (rule.monthlyBudget && projectedCost > rule.monthlyBudget) continue;
+        [replaced] = queued.splice(index, 1);
       }
-      adoptInstance(vm, rule, '同步后已纳入补机规则，等待探针验收');
-      if (!vm.managed) slots--;
-      adopted++;
+      if (rule.monthlyBudget) priceByRule.set(rule.id, projectedCost);
+      adopted.push({ vm, rule, replaced });
+      slots.set(vm.accountId, remaining + (replaced ? 1 : 0) - (vm.managed ? 0 : 1));
     }
     return adopted;
+  }
+
+  function applySyncedAdoptions(matches, message) {
+    for (const { vm, rule, replaced } of matches) {
+      if (replaced) cancelUnsubmittedCreation(replaced, rule, '已有同步实例可验收，已取消尚未提交的创建');
+      adoptInstance(vm, rule, message, true);
+    }
   }
 
   async function catalog(id, query) {
@@ -1339,9 +1427,17 @@ export function createCloudService(deps) {
         phases: text(query.status, 30) ? [query.status] : [] }, true);
       const inventory = section === 'rules' && result.items.length ? inventoryFor(result.items) : null;
       const accountSnapshots = new Map();
+      let freeAddresses;
+      if (section === 'instances') {
+        const addresses = new Set(result.items.flatMap(vm => vm.addresses));
+        if (addresses.size) {
+          const state = inventoryState();
+          freeAddresses = availableIpAddresses(state, addresses, deps.currentProtection(state), now());
+        }
+      }
       result.items = result.items.map(item => {
         if (section === 'accounts') return publicAccount(item);
-        if (section === 'instances') return publicVm(item);
+        if (section === 'instances') return { ...publicVm(item), addressInUse: item.addresses.some(ip => !freeAddresses?.has(ip)) };
         if (section === 'rules') {
           const plan = preview(item, inventory, accountSnapshots);
           if (query.summary === '1') {
@@ -1360,13 +1456,25 @@ export function createCloudService(deps) {
       return result;
     },
     saveRule(input, id) {
-      const rule = normalizeRule(input, id ? get('rules', id) : null);
-      if (id && rule.profiles.some(profile => locks.has(profile.accountId))) fail('规则涉及的账号正在操作，请稍后保存', 409);
-      store.save('rules', rule);
-      event('success', id ? '已保存规则设置' : '已新增暂停的补机规则', { rule });
+      const previous = id ? get('rules', id) : null;
+      const rule = normalizeRule(input, previous);
+      if (previous && [...previous.profiles, ...rule.profiles].some(profile => locks.has(profile.accountId))) fail('规则涉及的账号正在操作，请稍后保存', 409);
+      store.transaction(() => {
+        store.save('rules', rule);
+        if (previous) {
+          resetRuleChecks(id);
+          for (const vm of store.unsubmittedCreations(id)) cancelUnsubmittedCreation(vm, rule, '补机规则已更新，已取消尚未提交的旧创建');
+        }
+        event('success', id ? '已保存规则设置' : '已新增暂停的补机规则', { rule });
+      });
       return publicRule(rule);
     },
-    preview(id) { return preview(get('rules', id)); },
+    preview(id) {
+      const rule = get('rules', id);
+      const inventory = inventoryFor([rule]);
+      const existingToVerify = rule.enabled ? 0 : syncedAdoptionsOnEnable(rule, inventory.state).length;
+      return preview(rule, inventory, new Map(), existingToVerify);
+    },
     rule(id) { return publicRule(get('rules', id)); },
     enable(id, enabled, revision) {
       const rule = get('rules', id);

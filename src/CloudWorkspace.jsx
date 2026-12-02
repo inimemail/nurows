@@ -1,7 +1,8 @@
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { Activity, ChevronDown, CircleAlert, Cloud, Copy, Database, Eye, EyeOff, History, Layers, Plus, RefreshCw, Server, ShieldCheck, X } from 'lucide-react';
 import { startPolling } from '../shared/polling.js';
-import { CLOUD_NETWORK, CLOUD_PROVIDERS, CLOUD_STATES, DEFAULT_CLOUD_CHECK_INTERVAL, DEFAULT_LINODE_RULE_TARGET, MAX_CLOUD_RULE_ACCOUNTS, MAX_CLOUD_RULE_REGIONS, cloudRepairAction } from '../shared/cloud-providers.js';
+import { CLOUD_INSTANCE_ACTIONS as ACTIONS, CLOUD_NETWORK, CLOUD_PROVIDERS, CLOUD_STATES, DEFAULT_CLOUD_CHECK_INTERVAL, DEFAULT_LINODE_RULE_TARGET,
+  MAX_CLOUD_RULE_ACCOUNTS, MAX_CLOUD_RULE_REGIONS, cloudInstanceActionReason, cloudRepairAction } from '../shared/cloud-providers.js';
 import { copyNoteText } from './note-clipboard.js';
 import { readWorkspaceLocation, saveWorkspaceLocation } from './workspace-location.js';
 import Select from './CloudSelect.jsx';
@@ -20,7 +21,6 @@ const when = date => date ? new Date(date).toLocaleString('zh-CN', { hour12: fal
 const syncedInstances = ({ synced, adopted }) => `已同步 ${synced} 台${adopted === undefined ? '' : ` · 纳入补机 ${adopted} 台`}`;
 const PROVIDERS = Object.entries(CLOUD_PROVIDERS).map(([id, info]) => ({ id, name: info.label }));
 const EMPTY = { accounts: [], pools: [], probes: [], bots: [], tasks: [], rules: [], proxies: [] };
-const ACTIONS = [['start', '开机'], ['stop', '关机'], ['reboot', '重启'], ['rotate', '更换 IPv4'], ['delete', '删除']];
 const newAccount = provider => ({ name: '', provider: provider || 'linode', region: '', proxyId: '', maxInstances: 6, enabled: true, credentials: {}, botIds: [] });
 const newSpec = () => ({ size: '', image: '', network: '', firewall: '', keyName: '', sshKey: '', username: '', ipv6: false, autoPassword: true, password: '' });
 const newProfile = accountId => ({ accountId, regions: [], spec: newSpec() });
@@ -270,8 +270,12 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
           })}>批量测活</button><button className="ghost" disabled={busy || !picked.length || picked.length > 20} onClick={() => run(async () => {
             const response = await request('/accounts/sync', 'POST', { ids: picked.map(row => row.id) });
             setResult({ title: '批量同步实例', rows: response.results.map(entry => ({ label: picked.find(row => row.id === entry.id)?.name, message: entry.message || syncedInstances(entry) })) });
-          })}>同步所选账号</button></> : ACTIONS.filter(([id]) => id !== 'rotate' || rows.some(row => row.canRotate && row.managed))
-            .map(([id, label]) => <button key={id} className={'ghost ' + (id === 'delete' ? 'danger-text-button' : '')} disabled={busy || id === 'rotate' && picked.some(row => !row.canRotate || !row.managed)} onClick={() => askAction(id, picked)}>批量{label}</button>))}
+          })}>同步所选账号</button></> : ACTIONS.filter(([id]) => id !== 'rotate' || picked.some(row => row.canRotate && row.managed))
+            .map(([id, label]) => {
+              const reason = picked.map(row => cloudInstanceActionReason(row, id, row.addressInUse)).find(Boolean);
+              return <button key={id} className={'ghost ' + (id === 'delete' ? 'danger-text-button' : '')} disabled={busy || Boolean(reason)}
+                title={reason ? '部分所选实例无法操作 · ' + reason : undefined} onClick={() => askAction(id, picked)}>批量{label}</button>;
+            }))}
         </div>}
       {rows.length ? <div className="cloud-list">{rows.map(item => {
         const account = choices.accounts.find(entry => entry.id === item.accountId);
@@ -382,7 +386,7 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
         })}>{busy ? '正在启用…' : '确认启用'}</button>}
       </div>}>
       {preview.plan ? <Plan plan={preview.plan} name={preview.item.name} /> : <DialogStatus label="正在计算补机预演…" error={preview.error} onRetry={() => showPreview(preview.item, preview.enable)} />}
-      {preview.enable && preview.plan && <p className="cloud-preview-note">启用后会按规则创建和替换实例，可能产生云资源费用。</p>}
+      {preview.enable && preview.plan && <p className="cloud-preview-note">启用后按规则验收现有实例，并在有缺口时补机。创建新实例可能产生费用。</p>}
       {formError && <p className="auth-error" role="alert">{formError}</p>}
     </Dialog>}
     {confirm && <Dialog title={confirm.title} className="cloud-dialog" onClose={() => { if (!busy) setConfirm(null); }} footer={<div className="dialog-actions">
@@ -447,11 +451,13 @@ function InstanceDetails({ instance, busy, onCopy, onAction, onManage, onCredent
     </section>
     <section className="cloud-instance-controls">
       <h3>实例操作</h3>
+      {protectedAddress && <p className="cloud-instance-action-notice"><ShieldCheck size={15} />公网地址正在使用，关机、重启、换 IP 和删除受到保护。</p>}
       <div className="cloud-actions">
-        {ACTIONS.filter(([id]) => id !== 'rotate' || instance.canRotate && instance.managed).map(([id, name]) => <button type="button" key={id}
-          className={'ghost ' + (id === 'delete' ? 'danger-text-button cloud-instance-delete' : '')}
-          disabled={busy || !instance.remoteId || id !== 'start' && protectedAddress}
-          title={id !== 'start' && protectedAddress ? '公网地址仍在使用' : undefined} onClick={() => onAction(id)}>{name}</button>)}
+        {ACTIONS.filter(([id]) => id !== 'rotate' || instance.canRotate && instance.managed).map(([id, name]) => {
+          const reason = cloudInstanceActionReason(instance, id, protectedAddress);
+          return <button type="button" key={id} className={'ghost ' + (id === 'delete' ? 'danger-text-button cloud-instance-delete' : '')}
+            disabled={busy || Boolean(reason)} title={reason || undefined} onClick={() => onAction(id)}>{name}</button>;
+        })}
         {instance.passwordConfigured && <button type="button" className="ghost" onClick={() => onCredential('password')}>查看实例密码</button>}
         {instance.privateKeyAvailable && <button type="button" className="ghost" onClick={() => onCredential('private-key')}>查看连接私钥</button>}
         {instance.passwordConfigured && instance.status === 'running' && addresses.length > 0 && <button type="button" className="ghost" onClick={onTerminal}>连接网页终端</button>}
@@ -492,6 +498,8 @@ function Plan({ plan, name }) {
       <div className="cloud-plan-meta"><span>{plan.probes.length} 个验收探针</span><span>今日已排队 {plan.attempts} 台</span>
         {plan.monthlyBudget > 0 && <span>估算月费 ${plan.reservedMonthly.toFixed(2)} / ${plan.monthlyBudget.toFixed(2)} USD</span>}</div>
     </section>
+    {plan.existingToVerify > 0 && <p className="cloud-plan-notice"><ShieldCheck size={16} />已有 {plan.existingToVerify} 台已同步实例可纳入，启用后先进行探针验收。</p>}
+    {plan.waitingForSynced > 0 && <p className="cloud-plan-notice"><ShieldCheck size={16} />正在验收 {plan.waitingForSynced} 台已同步实例，验收后按实际缺口补机。</p>}
     {plan.reason && <p className="cloud-plan-notice"><CircleAlert size={16} />{plan.reason}</p>}
     {accounts.size > 0 && <section className="cloud-plan-routes">
       <h3>补机顺序</h3>

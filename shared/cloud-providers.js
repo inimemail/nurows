@@ -16,6 +16,21 @@ export function cloudRepairAction(provider, family, repair, rotations = 0, rotat
   return family === 4 && repair === 'rotate' && CLOUD_NETWORK[provider]?.rotation && rotations < rotationLimit ? 'rotate' : 'delete';
 }
 
+const CLOUD_INSTANCE_BUSY_PHASES = new Set(['creating', 'provisioning', 'initializing', 'operating', 'deleting', 'rotating']);
+export const CLOUD_INSTANCE_ACTIONS = [['start', '开机'], ['stop', '关机'], ['reboot', '重启'], ['rotate', '更换 IPv4'], ['delete', '删除']];
+
+export function cloudInstanceActionReason(instance, action, addressInUse = false) {
+  if (instance.operation || instance.operationPending || CLOUD_INSTANCE_BUSY_PHASES.has(instance.phase) || instance.status === 'provisioning') return '实例正在处理，请等待完成';
+  if (!instance.remoteId || ['deleted', 'missing'].includes(instance.phase)) return '当前没有可操作的云端实例';
+  if (action === 'start' && instance.status === 'running') return '实例已开机';
+  if (action === 'stop' && instance.status === 'stopped') return '实例已关机';
+  if (action === 'reboot' && instance.status !== 'running') return '实例运行中才可重启';
+  if (action === 'rotate' && (instance.status !== 'running' || !instance.managed || !instance.canRotate)) return '实例当前无法更换公网 IPv4';
+  if (action !== 'delete' && !['running', 'stopped'].includes(instance.status)) return '云端电源状态待确认，请同步实例';
+  if (action !== 'start' && addressInUse) return '公网地址仍在使用，操作会影响现有服务';
+  return '';
+}
+
 export const CLOUD_PROVIDERS = {
   linode: { label: 'Linode', credentials: [['token', 'API Token']], region: '区域', example: 'sg-sin-2', size: '机型', image: '镜像 ID', password: true },
   digitalocean: { label: 'DigitalOcean', credentials: [['token', 'API Token']], region: '区域', example: 'sgp1', size: 'Droplet 机型', image: '镜像 ID 或 slug' },

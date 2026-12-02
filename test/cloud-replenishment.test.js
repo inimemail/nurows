@@ -27,7 +27,10 @@ function fixture(t) {
         if (credentials.token === 'invalid') throw new CloudError(401);
         if (outcomes.get('health:' + credentials.token) === 'limited') throw new CloudError(429, '', '60');
       },
-      create: async (spec, name) => {
+      create: async (spec, name, _password, _requestId, beforeMutation) => {
+        const preflight = delays.get('preflight:' + spec.region);
+        if (preflight) await preflight;
+        beforeMutation?.();
         actions.push(['create', spec.region, name]);
         if (delays.has(spec.region)) await delays.get(spec.region);
         const outcome = outcomes.get(spec.region);
@@ -237,8 +240,9 @@ test('sync adopts a matching running instance while preserving DNS references an
   }
   f.state.dnsBindings.push({ id: 'dns', currentValues: ['178.128.12.12'] });
   assert.deepEqual(await f.cloud.syncAccount(f.account.id, ''), { synced: 3, adopted: 0 });
+  assert.equal(f.cloud.preview(f.rule.id).existingToVerify, 1);
   f.enable();
-  assert.deepEqual(await f.cloud.syncAccount(f.account.id, ''), { synced: 3, adopted: 1 });
+  assert.deepEqual(await f.cloud.syncAccount(f.account.id, ''), { synced: 3, adopted: 0 });
   const idle = f.vms().find(vm => vm.remoteId === 'idle');
   const live = f.vms().find(vm => vm.remoteId === 'live');
   assert.equal(idle.ruleId, f.rule.id);
@@ -255,6 +259,78 @@ test('sync adopts a matching running instance while preserving DNS references an
   f.cloud.manage(idle.id, 'detach');
   assert.deepEqual(await f.cloud.syncAccount(f.account.id, ''), { synced: 3, adopted: 0 });
   assert.equal(f.cloud.inspect(idle.id).held, true);
+});
+
+test('enabling after syncing four existing instances verifies them before creating for the remaining shortage', async t => {
+  const f = fixture(t);
+  f.cloud.saveAccount({ ...f.account, maxInstances: 4 }, f.account.id);
+  const profiles = f.rule.profiles.map(profile => ({ ...profile, monthlyPrice: 5 }));
+  f.cloud.saveRule({ ...f.rule, target: 4, profiles, monthlyBudget: 20 }, f.rule.id);
+  for (let n = 1; n <= 4; n++) {
+    const id = 'synced-' + n;
+    f.instances.set(id, { remoteId: id, name: id, region: 'sg-sin-2', status: 'running', addresses: ['178.128.12.' + n] });
+  }
+  assert.deepEqual(await f.cloud.syncAccount(f.account.id), { synced: 4, adopted: 0 });
+  f.cloud.store.save('instances', { id: 'queued-before-sync', provider: 'linode', accountId: f.account.id, ruleId: f.rule.id,
+    phase: 'creating', status: 'unknown', managed: true, due: f.deps.now() - 1, created: f.deps.now() - 1, addresses: [],
+    region: 'sg-sin-2', name: 'queued-before-sync', spec: f.rule.profiles[0].spec });
+  const plan = f.cloud.preview(f.rule.id);
+  assert.equal(plan.existingToVerify, 4);
+  assert.equal(plan.starts, 0);
+  f.enable();
+  await f.advance();
+  for (let n = 1; n < 4; n++) await f.advance(1000);
+  const targets = f.cloud.targets('p1');
+  assert.equal(targets.length, 4);
+  f.cloud.reports('p1', targets.map(target => ({ targetId: target.id, checkMarker: target.checkNowAt,
+    ok: true, attempts: 1, successfulAddress: target.address, resolvedAddresses: [target.address] })));
+  for (let n = 0; n < 4; n++) await f.advance(1000);
+  await f.advance(20000);
+  assert.equal(f.cloud.preview(f.rule.id).available, 4);
+  assert.equal(f.cloud.inspect('queued-before-sync').phase, 'failed');
+  assert.deepEqual(f.actions, []);
+});
+
+test('pausing a rule while a creation waits to reach the provider keeps it unsubmitted', async t => {
+  const f = fixture(t);
+  const preflight = Promise.withResolvers();
+  f.delays.set('preflight:sg-sin-2', preflight.promise);
+  f.enable();
+  const tick = f.advance();
+  const vm = f.vms()[0];
+  assert.equal(f.cloud.store.get('instances', vm.id).submitted, true);
+  f.cloud.enable(f.rule.id, false);
+  preflight.resolve();
+  await tick;
+  assert.equal(f.cloud.store.get('instances', vm.id).submitted, false);
+  assert.deepEqual(f.actions, []);
+  f.enable();
+  await f.advance(31000);
+  assert.deepEqual(f.actions.map(([kind]) => kind), ['create']);
+});
+
+test('pausing a rule discards probe reports from its previous run', async t => {
+  const f = fixture(t);
+  f.enable(); await f.beginVerification();
+  const [old] = f.cloud.targets('p1');
+  f.cloud.enable(f.rule.id, false);
+  assert.deepEqual(f.cloud.targets('p1'), []);
+  f.cloud.reports('p1', [{ targetId: old.id, checkMarker: old.checkNowAt, ok: true, attempts: 1, successfulAddress: old.address }]);
+  f.enable(); await f.advance();
+  const [next] = f.cloud.targets('p1');
+  assert.notEqual(next.id, old.id);
+  assert.equal(f.state.ipAssets.length, 0);
+});
+
+test('saving a changed rule removes old queued creation settings before enabling it again', async t => {
+  const f = fixture(t);
+  f.cloud.store.save('instances', { id: 'old-queued', provider: 'linode', accountId: f.account.id, ruleId: f.rule.id,
+    phase: 'creating', status: 'unknown', managed: true, due: f.deps.now(), created: f.deps.now(), addresses: [],
+    region: 'sg-sin-2', name: 'old-queued', spec: f.rule.profiles[0].spec });
+  f.cloud.saveRule({ ...f.rule, profiles: [{ ...f.rule.profiles[0], regions: ['jp-tyo-3'] }] }, f.rule.id);
+  assert.equal(f.cloud.inspect('old-queued').phase, 'failed');
+  f.enable(); await f.advance();
+  assert.deepEqual(f.actions.map(([kind, region]) => [kind, region]), [['create', 'jp-tyo-3']]);
 });
 
 test('sync leaves the rule choice open when more than one pool matches an instance', async t => {
@@ -378,6 +454,35 @@ test('an explicitly rate-limited delete waits for account recovery before retryi
   assert.equal(f.cloud.list('accounts', {}).items[0].phase, 'online');
   await f.advance();
   assert.equal(f.actions.filter(([kind]) => kind === 'delete').length, 2);
+});
+
+test('manual power actions respect the saved and live state as well as DNS protection', async t => {
+  const f = fixture(t);
+  const remote = { remoteId: 'power-test', name: 'power-test', region: 'sg-sin-2', status: 'running', addresses: ['178.128.12.71'] };
+  f.instances.set(remote.remoteId, remote);
+  await f.cloud.syncAccount(f.account.id);
+  const { id } = f.vms()[0];
+  const action = kind => f.cloud.act([id], kind)[0];
+  assert.match(action('start').message, /已开机/);
+  const reference = { id: 'dns-power', currentValues: [...remote.addresses] };
+  f.state.dnsBindings.push(reference);
+  assert.equal(f.vms()[0].addressInUse, true);
+  for (const kind of ['stop', 'reboot', 'delete']) assert.match(action(kind).message, /公网地址仍在使用/);
+  f.state.dnsBindings.pop();
+  assert.equal(f.vms()[0].addressInUse, false);
+  assert.equal(action('stop').ok, true);
+  assert.equal(f.cloud.inspect(id).operationPending, true);
+  assert.match(action('reboot').message, /正在处理/);
+  remote.status = 'stopped';
+  await f.advance();
+  assert.equal(f.cloud.inspect(id).status, 'stopped');
+  assert.deepEqual(f.actions, []);
+  assert.match(action('stop').message, /已关机/);
+  assert.match(action('reboot').message, /运行中才可重启/);
+  f.state.dnsBindings.push(reference);
+  assert.equal(action('start').ok, true);
+  await f.advance();
+  assert.deepEqual(f.actions, [['start', 'power-test']]);
 });
 
 test('all assigned probes must fail every round and an opposite-family DNS reference still blocks deletion', async t => {

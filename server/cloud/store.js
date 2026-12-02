@@ -82,10 +82,17 @@ export function createCloudStore(db) {
     ruleChoices: () => sql(`SELECT id,json_extract(body,'$.name') AS name,
       json_extract(body,'$.family') AS family FROM cloud_rules ORDER BY created DESC LIMIT 10000`).all(),
     ruleInstances: id => sql(`SELECT phase, account_id AS accountId, json_extract(body,'$.status') AS status,
+      json_extract(body,'$.syncedAdoption') AS syncedAdoption,
       json_extract(body,'$.lastPooledAddress') AS lastPooledAddress, json_extract(body,'$.monitoring') AS monitoring,
       json_extract(body,'$.operation.automatic') AS automaticOperation,
       json_extract(body,'$.monthlyPrice') AS monthlyPrice FROM cloud_instances
       WHERE rule_id=? AND phase NOT IN (${instanceTerminal})`).all(id),
+    syncedCandidates: accountId => sql(`SELECT body FROM cloud_instances WHERE account_id=? AND rule_id='' AND phase='running'
+      AND coalesce(json_extract(body,'$.held'),0)=0 AND json_extract(body,'$.operation') IS NULL
+      AND coalesce(json_extract(body,'$.cloudOperation'),'')='' ORDER BY created,rowid`).all(accountId).map(decode),
+    unsubmittedCreations: ruleId => sql(`SELECT body FROM cloud_instances WHERE rule_id=? AND phase='creating'
+      AND coalesce(json_extract(body,'$.submitted'),0)=0 AND json_extract(body,'$.createCleanup') IS NULL
+      ORDER BY created DESC,rowid DESC`).all(ruleId).map(decode),
     watchedAccount: (now, busy) => {
       const excluded = busy.length ? `AND account.id NOT IN (${busy.map(() => '?').join(',')})` : '';
       return decode(sql(`SELECT account.body FROM cloud_accounts AS account

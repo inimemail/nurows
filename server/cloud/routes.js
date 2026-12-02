@@ -10,6 +10,10 @@ export function registerCloudRoutes(app, cloud, { verifyPassword, sessionValid }
   }
   route('get', '/choices', () => cloud.choices());
   route('get', '/list/:section', req => cloud.list(req.params.section, req.query));
+  route('post', '/events/clear', req => {
+    if (req.body?.confirm !== true) fail('请确认清理运行记录');
+    return cloud.clearEvents(req.body);
+  });
   route('post', '/accounts', req => cloud.saveAccount(req.body));
   route('post', '/accounts/discover', req => cloud.discoverAccount(req.body));
   route('post', '/accounts/import', req => {

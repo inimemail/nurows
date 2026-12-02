@@ -342,6 +342,7 @@ const cloudService = createCloudService({
   getProxy: id => cachedState?.proxies.find(proxy => proxy.id === id),
   connectProxy: (proxy, host, port) => createProxySocket({ ...proxy, password: getStoredSecretValue(proxy) }, host, port, 8000),
   readTarget: id => cachedState.probeTargets.find(target => target.id === id),
+  readTargets: () => cachedState?.probeTargets,
   currentProtection: state => {
     const result = protectedIpAssets(state, orchestrationDeps);
     const connected = new Set([...terminalSessions.values()].filter(runtime => !runtime.closed).map(runtime => runtime.serverId));

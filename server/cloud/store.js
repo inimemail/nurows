@@ -1,6 +1,10 @@
 const tables = { accounts: 'cloud_accounts', rules: 'cloud_rules', instances: 'cloud_instances', events: 'cloud_events' };
 const instanceTerminal = "'deleted','failed','missing'";
 const pooledPhases = "'ready','verifying','allocated','waiting_release'";
+const monitoredPhases = "'ready','verifying','allocated','waiting_release','in_service'";
+const visibleEvent = "coalesce(json_extract(body,'$.cleared'),0)=0";
+const retainedEvent = `(coalesce(json_extract(body,'$.notification'),'')='pending'
+  OR (phase='creating' AND created>=?) OR (created>=? AND coalesce(json_extract(body,'$.dedupe'),'')<>''))`;
 
 export function createCloudStore(db) {
   const statements = new Map();
@@ -30,6 +34,8 @@ export function createCloudStore(db) {
       WHERE phase='verifying' AND json_extract(body,'$.check.id') IS NOT NULL;
     CREATE INDEX IF NOT EXISTS cloud_instances_target_ip ON cloud_instances(json_extract(body,'$.lastPooledAddress'))
       WHERE phase IN (${pooledPhases});
+    CREATE INDEX IF NOT EXISTS cloud_instances_verified_ip ON cloud_instances(json_extract(body,'$.verifiedAddress'))
+      WHERE phase IN (${monitoredPhases});
     CREATE INDEX IF NOT EXISTS cloud_accounts_health_due ON cloud_accounts(due)
       WHERE json_extract(body,'$.enabled')=1;
   `);
@@ -47,8 +53,7 @@ export function createCloudStore(db) {
     );
     return item;
   }
-  function list(kind, filters = {}, paginate = false) {
-    const table = tables[kind];
+  function filterRows(filters) {
     const where = [], args = [];
     for (const [column, value] of Object.entries({ account_id: filters.accountId, rule_id: filters.ruleId, provider: filters.provider })) {
       if (value) { where.push(column + '=?'); args.push(value); }
@@ -58,6 +63,12 @@ export function createCloudStore(db) {
     if (filters.region) { where.push("json_extract(body,'$.region')=?"); args.push(filters.region); }
     if (Number.isFinite(filters.due)) { where.push('due<=?'); args.push(filters.due); }
     if (filters.search) { where.push('instr(search, ?) > 0'); args.push(String(filters.search).trim().slice(0, 150).toLowerCase()); }
+    return { where, args };
+  }
+  function list(kind, filters = {}, paginate = false) {
+    const table = tables[kind];
+    const { where, args } = filterRows(filters);
+    if (kind === 'events' && !filters.includeCleared) where.push(visibleEvent);
     const clause = where.length ? ' WHERE ' + where.join(' AND ') : '';
     if (!paginate) {
       return sql(`SELECT body FROM ${table}${clause} ORDER BY ${filters.due !== undefined ? 'due, created' : 'created DESC'} LIMIT ?`).all(...args, filters.limit || 10000).map(decode);
@@ -72,7 +83,18 @@ export function createCloudStore(db) {
     get: (kind, id) => decode(sql(`SELECT body FROM ${tables[kind]} WHERE id=?`).get(id)),
     delete: (kind, id) => sql(`DELETE FROM ${tables[kind]} WHERE id=?`).run(id),
     transaction: fn => db.transaction(fn)(),
-    prune: cutoff => sql('DELETE FROM cloud_events WHERE created<?').run(cutoff),
+    prune: (cutoff, countFrom, dedupeFrom) => sql(`DELETE FROM cloud_events
+      WHERE (created<? OR NOT (${visibleEvent})) AND NOT ${retainedEvent}`).run(cutoff, countFrom, dedupeFrom),
+    clearEvents(filters, countFrom, dedupeFrom) {
+      const { where, args } = filterRows(filters);
+      where.push(visibleEvent);
+      const scope = where.join(' AND ');
+      return db.transaction(() => {
+        const removed = sql(`DELETE FROM cloud_events WHERE ${scope} AND NOT ${retainedEvent}`).run(...args, countFrom, dedupeFrom);
+        const hidden = sql(`UPDATE cloud_events SET body=json_set(body,'$.cleared',1) WHERE ${scope}`).run(...args);
+        return removed.changes + hidden.changes;
+      })();
+    },
     notifications: now => sql("SELECT body FROM cloud_events WHERE json_extract(body,'$.notification')='pending' AND due<=? ORDER BY due LIMIT 10").all(now).map(decode),
     accountCounts: id => sql(`SELECT count(*) AS total,
       count(*) FILTER (WHERE json_extract(body,'$.managed')=1) AS managed FROM cloud_instances
@@ -109,8 +131,10 @@ export function createCloudStore(db) {
     ownedAddress: (address, except) => Boolean(sql(`SELECT 1 FROM cloud_instances
       WHERE id<>? AND phase IN (${pooledPhases}) AND json_extract(body,'$.lastPooledAddress')=?
       AND coalesce(json_extract(body,'$.assetId'),'')<>'' LIMIT 1`).get(except, address)),
-    pooledInstances: address => sql(`SELECT body FROM cloud_instances
-      WHERE phase IN (${pooledPhases}) AND json_extract(body,'$.lastPooledAddress')=?`).all(address).map(decode),
+    checkedInstances: address => sql(`SELECT body FROM cloud_instances
+      WHERE phase IN (${pooledPhases}) AND json_extract(body,'$.lastPooledAddress')=?
+      UNION SELECT body FROM cloud_instances
+      WHERE phase IN (${monitoredPhases}) AND json_extract(body,'$.verifiedAddress')=?`).all(address, address).map(decode),
     checks: (probeId, now) => sql(`SELECT json_extract(body,'$.check') AS body FROM cloud_instances
       WHERE phase='verifying' AND json_extract(body,'$.check.deadline')>?
       AND EXISTS (SELECT 1 FROM json_each(body,'$.check.probeIds') WHERE value=?)

@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
-import { Activity, ChevronDown, CircleAlert, Cloud, Copy, Database, Eye, EyeOff, History, Layers, Plus, RefreshCw, Server, ShieldCheck, X } from 'lucide-react';
+import { Activity, ChevronDown, CircleAlert, Cloud, Copy, Database, Eye, EyeOff, History, Layers, Plus, RefreshCw, Search, Server, ShieldCheck, X } from 'lucide-react';
 import { startPolling } from '../shared/polling.js';
 import { CLOUD_INSTANCE_ACTIONS as ACTIONS, CLOUD_NETWORK, CLOUD_PROVIDERS, CLOUD_STATES, DEFAULT_CLOUD_CHECK_INTERVAL, DEFAULT_LINODE_RULE_TARGET,
   MAX_CLOUD_RULE_ACCOUNTS, MAX_CLOUD_RULE_REGIONS, cloudInstanceActionReason, cloudRepairAction } from '../shared/cloud-providers.js';
@@ -149,9 +149,21 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
       if (mounted.current) { setBusy(false); if (refresh) reload(); }
     }
   }
-  const ask = (title, content, accept, danger = false) => {
-    setFormError(''); setConfirm({ title, content, accept, danger });
+  const ask = (title, content, accept, danger = false, actionLabel = '确认执行') => {
+    setFormError(''); setConfirm({ title, content, accept, danger, actionLabel });
   };
+  function clearRunHistory() {
+    const search = query.trim();
+    const scope = [provider ? providerName(provider) : '全部云厂商', search && '搜索「' + search + '」'].filter(Boolean).join(' · ');
+    ask('清理运行记录', <>
+      <p>{scope}</p>
+      <p>将清理此范围内所有分页的运行记录。清理后无法恢复。</p>
+    </>, async () => {
+      const { removed } = await request('/events/clear', 'POST', { provider, search, confirm: true });
+      resetPage();
+      toast(removed ? '已清理 ' + removed + ' 条运行记录' : '没有符合条件的运行记录');
+    }, true, '确认清理');
+  }
   function askAction(action, rows) {
     const label = ACTIONS.find(([key]) => key === action)?.[1];
     ask('确认' + label, <><p>涉及 {rows.length} 台虚拟机。操作提交后可在运行记录查看结果。</p>
@@ -260,6 +272,8 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
       <div className="ops-content-head cloud-list-head">
         <div><strong>{title}</strong><span>{data ? '共 ' + data.total + ' 项' : '正在读取…'}</span></div>
         <div className="ops-content-actions cloud-actions">
+          {section === 'events' && <button type="button" className="ghost danger-text-button" disabled={busy || !data?.total || query !== search}
+            onClick={clearRunHistory}>清理记录</button>}
           {section !== 'rules' && <Select label="云厂商" hideLabel value={provider} none="全部云厂商" items={PROVIDERS}
             onChange={value => { setProvider(value); setAccountFilter(''); setRegionFilter(''); resetPage(); }} />}
           {section === 'instances' && <>
@@ -313,7 +327,7 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
               {item.plan.reason ? <small className="cloud-rule-reason"><CircleAlert size={13} aria-hidden="true" />{item.plan.reason}</small>
                 : (item.message || item.regions) && <small>{item.message || item.regions}</small>}
             </div> : <div><strong>{rowName}</strong><span>{secondary}</span>
-              {section === 'instances' && <small>{item.addresses.join(' / ') || '等待公网地址'} {item.held ? '· 已保留' : item.observationOnly ? '· 仅探针监测' : item.ruleId ? '· 自动托管' : item.managed ? '· 手动创建' : '· 云端同步'}
+              {section === 'instances' && <small>{item.addresses.join(' / ') || '等待公网地址'} {item.held ? '· 已保留' : item.ruleId ? '· 自动托管' : item.managed ? '· 手动创建' : '· 云端同步'}
                 {item.addressInUse && ' · 公网 IP 已占用'}</small>}
               {item.message && section !== 'events' && <small>{item.message}</small>}
               {section === 'events' && <small>{[item.name, item.addresses.join(' / '), item.notification && item.notification !== 'skipped' ? 'TG ' + stateName(item.notification) : ''].filter(Boolean).join(' · ')}</small>}
@@ -325,7 +339,6 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
               {cooling ? '预计重试 ' + when(item.due) : '等待自动重试'}
             </small>}
             {section === 'rules' && <div className="cloud-stock"><b>{item.plan.available}/{item.target}</b> {item.plan.targetMode === 'instances' ? '台可用' : '个可分配 IP'}
-              {item.plan.monitored > 0 && ` · 其中 ${item.plan.monitored} 台仅监测`}
               {item.plan.waitingForSynced > 0 && ` · 同步实例待验收 ${item.plan.waitingForSynced}`}
               {item.plan.pending > (item.plan.waitingForSynced || 0) && ` · ${item.enabled ? '待处理' : '暂停待处理'} ${item.plan.pending - (item.plan.waitingForSynced || 0)}`}</div>}
             {section === 'instances' && item.healthProbes ? <small>探针 {item.healthReports}/{item.healthProbes}</small> : null}
@@ -374,7 +387,7 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
         {editor.kind === 'accounts' && <AccountForm value={editor.value} patch={patch} bots={choices.bots} proxies={choices.proxies || []} api={api} onViewToken={openAccountToken} />}
         {editor.kind === 'rules' && <RuleForm value={editor.value} patch={patch} choices={choices} api={api} />}
         {editor.kind === 'instances' && <InstanceForm value={editor.value} patch={patch} accounts={choices.accounts} api={api} />}
-        {editor.kind === 'sync' && <><p>{editor.value.name} · 符合唯一已启用补机规则的空闲实例会自动纳入。</p>{editor.value.provider === 'aws' && <SyncRegion value={editor.value} patch={patch} api={api} />}</>}
+        {editor.kind === 'sync' && <><p>{editor.value.name} · 匹配唯一启用规则的实例会自动纳入。</p>{editor.value.provider === 'aws' && <SyncRegion value={editor.value} patch={patch} api={api} />}</>}
         {editor.kind === 'import' && <>
           <Select label="未指定 provider 时使用" items={Object.entries(CLOUD_PROVIDERS).map(([id, info]) => ({ id, name: info.label }))} value={editor.value.provider} onChange={provider => patch({ provider })} />
           <label className="cloud-field"><span>{['linode', 'digitalocean'].includes(editor.value.provider)
@@ -412,7 +425,7 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
       <button className="ghost" disabled={busy} onClick={() => setConfirm(null)}>取消</button>
       <button className={'primary ' + (confirm.danger ? 'danger-action' : '')} disabled={busy} onClick={() => run(async () => {
         await confirm.accept(); setConfirm(null); setDetails(null);
-      })}>{busy ? '提交中…' : '确认执行'}</button>
+      })}>{busy ? '提交中…' : confirm.actionLabel}</button>
     </div>}>
       <div className="cloud-detail">{confirm.content}{formError && <p className="auth-error" role="alert">{formError}</p>}</div>
     </Dialog>}
@@ -465,12 +478,12 @@ function InstanceDetails({ instance, busy, onCopy, onAction, onManage, onCredent
         {adoptRules.length === 1 && <button type="button" className="ghost" disabled={busy} onClick={() => onManage('adopt', adoptRules[0].id)}>纳入 {adoptRules[0].name}</button>}
         {instance.canCancel && <button type="button" className="ghost" disabled={busy} onClick={() => onManage('cancel')}>取消排队创建</button>}
         {instance.remoteId && <button type="button" className="ghost" disabled={busy || canRelease && protectedAddress} onClick={() => onManage(canRelease ? 'release' : 'hold')}>{canRelease ? '解除保留' : '禁止自动回收'}</button>}
-        {(instance.managed || instance.ruleId) && instance.remoteId && !instance.cloudCreatePending && <button type="button" className="ghost" disabled={busy} onClick={() => onManage('detach')}>{instance.observationOnly ? '移出监测' : '移出托管'}</button>}
+        {(instance.managed || instance.ruleId) && instance.remoteId && !instance.cloudCreatePending && <button type="button" className="ghost" disabled={busy} onClick={() => onManage('detach')}>移出托管</button>}
       </div>
     </section>
     <section className="cloud-instance-controls">
       <h3>实例操作</h3>
-      {protectedAddress && <p className="cloud-instance-action-notice"><ShieldCheck size={15} />公网地址正在使用，关机、重启、换 IP 和删除受到保护。</p>}
+      {protectedAddress && <p className="cloud-instance-action-notice"><ShieldCheck size={15} />公网地址正在使用，手动关机、重启、换 IP 和删除受到保护。</p>}
       {instance.creationUnconfirmed && <p className="cloud-instance-action-notice"><CircleAlert size={15} />后台会继续核对创建结果。需要撤销时可以点击删除。</p>}
       <div className="cloud-actions">
         {ACTIONS.filter(([id]) => id !== 'rotate' || instance.canRotate && instance.managed).map(([id, name]) => {
@@ -520,7 +533,6 @@ function Plan({ plan, name }) {
     </section>
     {plan.existingToVerify > 0 && <p className="cloud-plan-notice"><ShieldCheck size={16} />已有 {plan.existingToVerify} 台已同步实例可纳入，启用后先进行探针验收。</p>}
     {plan.waitingForSynced > 0 && <p className="cloud-plan-notice"><ShieldCheck size={16} />有 {plan.waitingForSynced} 台已同步实例待验收，验收后按实际缺口补机。</p>}
-    {plan.monitored > 0 && <p className="cloud-plan-notice"><ShieldCheck size={16} />{plan.monitored} 台仅参加探针监测，验收通过后计入台数。</p>}
     {plan.syncing && <p className="cloud-plan-notice"><RefreshCw size={16} />等待云账号同步完成，再计算需要创建的实例。</p>}
     {plan.reason && <p className="cloud-plan-notice"><CircleAlert size={16} />{plan.reason}</p>}
     {accounts.size > 0 && <section className="cloud-plan-routes">
@@ -841,7 +853,7 @@ function RuleForm({ value, patch, choices, api }) {
           {canRotate && value.repair === 'rotate' && <Input label="单实例换 IP 上限" type="number" min={0} max={10} value={value.rotationLimit} onChange={rotationLimit => patch({ rotationLimit })} />}
         </div>
       </details>
-      {ping && <p>任一探针 Ping 通即可结束本次检查。全部探针跑完每一轮且都失败时，才会按规则处理。云端防火墙需允许探针的 ICMP。</p>}
+      {ping && <p>优先复用同一公网 IP 的有效检查结果。自行检查时，任一探针 Ping 通即可结束，全部探针跑完每一轮且都失败时按规则修复。</p>}
     </section>
     <details className="cloud-section cloud-form-advanced">
       <summary>通知、初始化和用量限制</summary>
@@ -927,9 +939,19 @@ function BackupRegions({ options, selected, disabled, onChange }) {
   const missing = selected.filter(id => !optionIds.has(id)).map(id => ({ id, disabled: true, detail: '官方目录暂未返回' }));
   const matches = [...options, ...missing].filter(item => [item.label, item.id].some(value => value?.toLowerCase().includes(keyword)));
   return <details ref={disclosure} className="cloud-backup-regions" onToggle={event => setExpanded(event.currentTarget.open)}>
-    <summary><strong>备用区域</strong><span>{allSelected ? `已全选 · ${selected.length} 个` : selected.length ? `已选 ${selected.length} 个` : '选择区域'}<ChevronDown size={15} aria-hidden="true" /></span></summary>
+    <summary>
+      <strong>备用区域</strong>
+      <span className="cloud-backup-summary">
+        <span className={selected.length ? 'selected' : undefined}>{allSelected ? `已全选 ${selected.length} 个` : selected.length ? `已选 ${selected.length} 个` : '选择区域'}</span>
+        <ChevronDown size={15} aria-hidden="true" />
+      </span>
+    </summary>
     {expanded && <div className="cloud-backup-body">
       <div className="cloud-backup-toolbar">
+        <label className="cloud-backup-search">
+          <Search size={16} aria-hidden="true" />
+          <input type="search" aria-label="搜索备用区域" placeholder="搜索区域名称或代码" value={query} onChange={event => setQuery(event.target.value)} />
+        </label>
         <button type="button" className="ghost" disabled={disabled || !available.size || available.size >= MAX_CLOUD_RULE_REGIONS} onClick={() => {
           onChange(allSelected ? [] : [...new Set([...selected.filter(id => available.has(id)), ...available])]);
           disclosure.current.open = false;
@@ -937,15 +959,17 @@ function BackupRegions({ options, selected, disabled, onChange }) {
         }}>
           {allSelected ? '取消全选' : '全选可用区域'}
         </button>
-        <input type="search" aria-label="搜索备用区域" placeholder="搜索区域名称或代码" value={query} onChange={event => setQuery(event.target.value)} />
       </div>
       <div className="cloud-backup-list">
-        {matches.map(option => <label key={option.id} className={option.disabled ? 'unavailable' : ''}>
+        {matches.map(option => <label key={option.id} className={'cloud-backup-option' + (option.disabled ? ' unavailable' : '')}>
           <input type="checkbox" checked={chosen.has(option.id)} disabled={disabled || !chosen.has(option.id) && (option.disabled || selected.length >= MAX_CLOUD_RULE_REGIONS - 1)}
             onChange={event => onChange(event.target.checked ? [...selected, option.id] : selected.filter(id => id !== option.id))} />
-          <span><strong>{option.label || option.id}</strong><small>{[option.label !== option.id && option.label ? option.id : '', option.detail].filter(Boolean).join(' · ')}</small></span>
+          <span>
+            <strong>{option.label || option.id}</strong>
+            {(option.label && option.label !== option.id || option.detail) && <small>{[option.label !== option.id && option.label ? option.id : '', option.detail].filter(Boolean).join(' · ')}</small>}
+          </span>
         </label>)}
-        {!matches.length && <p>{disabled ? '正在读取区域选项…' : '没有匹配的区域'}</p>}
+        {!matches.length && <p className="cloud-backup-empty">{disabled ? '正在读取区域选项…' : keyword ? '没有匹配的区域' : '暂无备用区域'}</p>}
       </div>
       {unavailableCount > 0 && <p role="status">已选区域中有 {unavailableCount} 个暂不可用，可取消选择或单独配置机型。</p>}
     </div>}
@@ -982,7 +1006,7 @@ function RegionSpec({ account, api, region, fields, onChange, inherited, wantsIp
     onChange={next => patch({ [key]: next, ...reset })} />;
   return <>
     <CatalogStatus query={info} />
-    <div className="cloud-form-grid">
+    <div className="cloud-form-grid cloud-region-spec">
       <div className="cloud-size-field">
         {field('机型', 'size', sizes?.map(item => ({ ...item, detail: [priceText(item.price), item.detail].filter(Boolean).join(' · ') })), true, provider === 'aws' ? { image: '' } : {})}
         {selectedPrice && <small>官方机型价 {selectedPrice}</small>}

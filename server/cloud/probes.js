@@ -27,6 +27,69 @@ function targetIdentity(target) {
     target.attemptsPerRound, target.allowPrivate, target.policyId, [...target.probeIds].sort()]);
 }
 
+function compatibleTarget(target, config) {
+  return target?.enabled !== false && target?.checkType === config.checkType
+    && target.timeout >= config.timeout && target.checkRounds >= config.checkRounds
+    && target.attemptsPerRound >= config.attemptsPerRound && (config.checkType !== 'tcp' || target.port === config.port);
+}
+
+export function indexCloudCheckTargets(targets) {
+  const byAddress = new Map();
+  for (const target of targets) {
+    if (target.enabled === false) continue;
+    const directAddress = canonicalCloudIp(target.address);
+    const addresses = directAddress ? [directAddress] : new Set(Object.values(target.observations || {})
+      .map(sample => sample.resolvedAddresses?.length === 1 ? canonicalCloudIp(sample.resolvedAddresses[0]) : '')
+      .filter(Boolean));
+    for (const address of addresses) {
+      if (!byAddress.has(address)) byAddress.set(address, []);
+      byAddress.get(address).push(target);
+    }
+  }
+  return byAddress;
+}
+
+export function sharedCloudTargetCheck(targets, address, probes, probeIds, config, now, after) {
+  if (!targets?.length) return null;
+  const onlineProbes = new Set(probes.filter(probe => poolProbeOnline(probe, now)).map(probe => probe.id));
+  let healthy, failure, pendingUntil = 0;
+  for (const target of targets) {
+    if (!compatibleTarget(target, config)) continue;
+    const matchingProbes = probeIds.filter(id => onlineProbes.has(id) && target.probeIds.includes(id));
+    if (!matchingProbes.length) continue;
+    const interval = Math.max(5, target.interval || 30) * 1000;
+    const checkWindow = Math.max(15000, (target.timeout * target.checkRounds + target.checkRounds - 1) * 1000);
+    const freshness = interval + checkWindow + 10000;
+    const latestMarkerTime = Date.parse(target.checkNowAt || target.createdAt || '');
+    let activity = canonicalCloudIp(target.address) === address && latestMarkerTime <= now ? latestMarkerTime : 0;
+    const successes = [];
+    for (const id of matchingProbes) {
+      const sample = target.observations?.[id];
+      if (!sample || sample.checkMarker !== (target.checkNowAt || '')
+        || sample.resolvedAddresses?.length !== 1 || canonicalCloudIp(sample.resolvedAddresses[0]) !== address) continue;
+      const finish = sample.sampleFinishedAt;
+      const start = sample.sampleStartedAt;
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(finish) || start > finish || finish > now + 5000
+        || now - finish >= freshness) continue;
+      activity = Math.max(activity || 0, finish);
+      if (sample.ok === true && start >= after && canonicalCloudIp(sample.successfulAddress) === address
+        && validIpHealthEvidence(address, target, sample)) successes.push(finish);
+    }
+    if (successes.length && (config.checkType === 'ping' || successes.length === probeIds.length)) {
+      const observedAt = Math.max(...successes);
+      if (!healthy || healthy.observedAt < observedAt) healthy = { observedAt, expiresAt: observedAt + freshness };
+    }
+    if (matchingProbes.length !== probeIds.length) continue;
+    const evidence = cloudTargetFailure(target, probes, now);
+    if (evidence?.address === address && evidence.startedAt >= after
+      && (!failure || evidence.observedAt > failure.observedAt)) failure = evidence;
+    if (activity > 0 && activity + freshness > now) pendingUntil = Math.max(pendingUntil, activity + freshness);
+  }
+  if (healthy && (!failure || healthy.observedAt >= failure.observedAt)) return { healthy };
+  if (failure) return { failure };
+  return pendingUntil ? { pendingUntil } : null;
+}
+
 export function cloudTargetFailure(target, probes, now) {
   if (target.enabled === false || target.health !== 'down') return null;
   const enabled = new Map(probes.filter(probe => probe.enabled !== false).map(probe => [probe.id, probe]));
@@ -50,16 +113,17 @@ export function cloudTargetFailure(target, probes, now) {
     observedAt = Math.min(observedAt, checkedAt);
     startedAt = Math.min(startedAt, start);
   }
-  return { address, targetId: target.id, identity: targetIdentity(target), probeIds, startedAt, observedAt, expiresAt: observedAt + 300000 };
+  return { address, targetId: target.id, identity: targetIdentity(target), checkMarker: target.checkNowAt || '',
+    probeIds, startedAt, observedAt, expiresAt: observedAt + 300000 };
 }
 
 export function matchesCloudTargetFailure(evidence, target, config, probeIds) {
-  if (!target || target.enabled === false || !probeIds.length
+  if (!compatibleTarget(target, config) || !probeIds.length
     || evidence.identity !== targetIdentity(target) || !probeIds.every(id => evidence.probeIds.includes(id))
-    || target.checkType !== config.checkType || target.timeout < config.timeout || target.checkRounds < config.checkRounds
-    || target.attemptsPerRound < config.attemptsPerRound || (config.checkType === 'tcp' && target.port !== config.port)) return false;
+    || (evidence.checkMarker ?? '') !== (target.checkNowAt || '')) return false;
   return !Object.values(target.observations || {}).some(observation => observation.ok === true
-    && Date.parse(observation.checkedAt) >= evidence.observedAt && canonicalCloudIp(observation.successfulAddress) === evidence.address);
+    && observation.checkMarker === (target.checkNowAt || '') && canonicalCloudIp(observation.successfulAddress) === evidence.address
+    && (observation.sampleFinishedAt ?? Date.parse(observation.checkedAt)) >= evidence.observedAt);
 }
 
 export function selectedCloudProbes(pool, probes, rule, now, allowPartial = false) {

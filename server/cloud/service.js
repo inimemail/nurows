@@ -4,14 +4,14 @@ import { promisify } from 'node:util';
 import { CLOUD_INSTANCE_ACTIONS, CLOUD_NETWORK, CLOUD_PROVIDERS, DEFAULT_CLOUD_CHECK_INTERVAL, DEFAULT_LINODE_RULE_TARGET, MAX_CLOUD_RULE_ACCOUNTS, MAX_CLOUD_RULE_REGIONS,
   cloudInstanceActionReason, cloudRepairAction } from '../../shared/cloud-providers.js';
 import { availableIpAddresses, lookupIpUsage, IP_USAGE_KEYS } from '../ip-usage-lookup.js';
-import { ACTIVE_INCIDENT_STATES } from '../orchestration.js';
 import { CloudError, createCloudProvider } from './providers.js';
 import { createCloudStore } from './store.js';
 import { accountCredentials, fail, integer, listIds, normalizeCloudSpec, required, safeSpec, text } from './config.js';
 import { applyCloudReport, canonicalCloudIp, cloudPingSucceeded, cloudProbeConfig, cloudProbeTarget, cloudTargetFailure,
-  matchesCloudTargetFailure, newCloudCheck, selectedCloudProbes } from './probes.js';
+  indexCloudCheckTargets, matchesCloudTargetFailure, newCloudCheck, selectedCloudProbes, sharedCloudTargetCheck } from './probes.js';
 
 const SECOND = 1000, MINUTE = 60 * SECOND, DAY = 24 * 60 * MINUTE;
+const EVENT_DEDUPE_WINDOW = 20 * MINUTE;
 const CREATION_CONFIRM_TIMEOUT = 10 * MINUTE;
 const CREATION_RECHECK_INTERVAL = 5 * MINUTE;
 const WORK = ['creating', 'provisioning', 'awaiting_verification', 'initializing', 'verifying', 'ready', 'in_service', 'waiting_release', 'deleting', 'rotating', 'operating'];
@@ -35,6 +35,7 @@ export function createCloudService(deps) {
   const syncingAccounts = new Set();
   const runningInitializations = new Set();
   const activeJobs = new Set();
+  let checkTargets, checkTargetsByAddress;
   let checkingAccount = false, notifying = false, lastPrune = 0;
 
   function get(kind, id) {
@@ -44,12 +45,21 @@ export function createCloudService(deps) {
   }
   const listInstances = (filters = {}) => store.list('instances', { ...filters, exclude: TERMINAL });
   const inventoryState = () => deps.readState([...IP_USAGE_KEYS, 'probes']);
+  function checkTargetsFor(address) {
+    const targets = deps.readTargets?.();
+    if (!targets) return indexCloudCheckTargets(deps.readState(['probeTargets']).probeTargets || []).get(address);
+    if (targets !== checkTargets) {
+      checkTargets = targets;
+      checkTargetsByAddress = indexCloudCheckTargets(targets);
+    }
+    return checkTargetsByAddress.get(address);
+  }
   const accountState = item => store.accountCounts(item.id);
   const publicAccount = ({ credentialsEnc, ...account }) => ({ ...account, ...accountState(account), credentialsConfigured: Boolean(credentialsEnc) });
   const publicRule = ({ profiles, ...rule }) => ({ ...rule, profiles: profiles.map(({ spec, regionOverrides, ...profile }) => ({ ...profile, regionOverrides, spec: safeSpec(spec) })) });
   const needsCreationLookup = vm => !vm.remoteId && !vm.createCleanup && (vm.submitted || vm.phase === 'unknown' && vm.held && !vm.managed && vm.spec);
   const isReconcilingCreation = vm => !vm.operation && UNCONFIRMED_CREATION_PHASES.includes(vm.phase) && needsCreationLookup(vm);
-  const publicVm = ({ spec, passwordEnc, privateKeyEnc, check, operation, cloudOperation, operationUsesHttpStatus, resourceIdentity, createToken, submitted, targetFailure, createCleanup, ...vm }) => ({
+  const publicVm = ({ spec, passwordEnc, privateKeyEnc, check, operation, cloudOperation, operationUsesHttpStatus, resourceIdentity, createToken, submitted, targetFailure, createCleanup, sharedCheckDeadline, probeAfter, ...vm }) => ({
     ...vm, passwordConfigured: Boolean(passwordEnc), username: spec?.username || vm.username || '',
     privateKeyAvailable: Boolean(privateKeyEnc),
     canCancel: vm.phase === 'creating' && !submitted,
@@ -62,8 +72,8 @@ export function createCloudService(deps) {
 
   function event(phase, message, { account, rule, vm, notify = false, dedupe = '', botIds } = {}) {
     const created = now();
-    const prior = dedupe && store.list('events', { accountId: account?.id || vm?.accountId, ruleId: rule?.id, phases: [phase], limit: 16 })
-      .find(item => item.dedupe === dedupe && created - item.created < 20 * MINUTE);
+    const prior = dedupe && store.list('events', { accountId: account?.id || vm?.accountId, ruleId: rule?.id, phases: [phase], limit: 16, includeCleared: true })
+      .find(item => item.dedupe === dedupe && created - item.created < EVENT_DEDUPE_WINDOW);
     if (prior) return;
     store.save('events', {
       id: randomUUID(), phase, created, message, provider: account?.provider || vm?.provider || '',
@@ -329,13 +339,12 @@ export function createCloudService(deps) {
     const waitingForSynced = jobs.filter(vm => (isMachineTarget || !vm.observationOnly) && vm.syncedAdoption && !vm.monitoring
       && ['provisioning', 'awaiting_verification', 'verifying'].includes(vm.phase)).length;
     const profileIds = new Set(rule.profiles.map(profile => profile.accountId));
-    const readyAddresses = new Set(), monitoredAddresses = new Set();
+    const readyAddresses = new Set();
     if (isMachineTarget) for (const vm of jobs) {
       const address = vm.observationOnly ? vm.verifiedAddress : vm.lastPooledAddress;
       if (vm.status !== 'running' || net.isIP(address) !== rule.family || !profileIds.has(vm.accountId)) continue;
       if (vm.phase !== 'ready' && vm.phase !== 'in_service' && !vm.monitoring) continue;
       readyAddresses.add(address);
-      if (vm.observationOnly) monitoredAddresses.add(address);
     }
     const available = isMachineTarget ? readyAddresses.size : availableAddresses.size;
     const reservedMonthly = ruleMonthlyCost(rule, jobs);
@@ -370,7 +379,7 @@ export function createCloudService(deps) {
         ? '云账号代理不可用，等待恢复'
       : [...accounts.values()].some(account => account?.phase === 'limited' && account.enabled)
         ? '云账号限流，等待自动重试' : '账号停用、权限失效或已到实例／预算上限';
-    return { revision: rule.revision, poolName: pool?.name || '', target: rule.target, available, monitored: monitoredAddresses.size, pending, shortage, probes, attempts, routes, reason, existingToVerify, waitingForSynced, syncing,
+    return { revision: rule.revision, poolName: pool?.name || '', target: rule.target, available, pending, shortage, probes, attempts, routes, reason, existingToVerify, waitingForSynced, syncing,
       active: jobs.some(vm => PENDING.has(vm.phase) && vm.phase !== 'uncertain' && !vm.monitoring),
       targetMode: isMachineTarget ? 'instances' : 'inventory',
       reservedMonthly, monthlyBudget: rule.monthlyBudget || 0,
@@ -457,7 +466,7 @@ export function createCloudService(deps) {
 
   function resetRuleChecks(ruleId) {
     for (const vm of store.list('instances', { ruleId, phases: ['verifying'] })) {
-      store.save('instances', { ...vm, check: null, failures: 0, due: now() });
+      store.save('instances', { ...vm, check: null, targetFailure: null, sharedCheckDeadline: null, probeAfter: now(), failures: 0, due: now() });
     }
   }
 
@@ -467,17 +476,17 @@ export function createCloudService(deps) {
   }
   function scheduleAction(vm, kind, automatic = false) {
     if (!CLOUD_INSTANCE_ACTIONS.some(([action]) => action === kind)) fail('不支持此操作');
-    const instance = publicVm(vm);
+    const instance = publicVm(automatic ? { ...vm, managed: true } : vm);
     const reason = cloudInstanceActionReason(instance, kind);
     if (reason) fail(reason, 409);
     if (locks.has(vm.accountId) && !automatic) fail('该账号有操作正在执行，请稍后重试', 409);
     const account = get('accounts', vm.accountId);
     if (!account.enabled || ['bad_credentials', 'permission'].includes(account.phase)) fail('请先恢复云账号');
-    if ((vm.held || vm.observationOnly) && automatic) fail('实例要求人工保留');
-    if (kind !== 'start') {
+    if (vm.held && automatic) fail('实例要求人工保留');
+    if (automatic && !vm.ruleId) fail('实例未纳入补机规则');
+    if (kind !== 'start' && !automatic) {
       const use = stateUse(vm);
       if (use.used) fail(cloudInstanceActionReason(instance, kind, true), 409);
-      if (automatic && use.pools.some(id => id !== store.get('rules', vm.ruleId)?.poolId)) fail('该实例地址被其他备用池引用，暂时不能执行', 409);
     }
     const phase = kind === 'delete' ? 'deleting' : kind === 'rotate' ? 'rotating' : 'operating';
     return setPhase(vm, phase, instance.creationUnconfirmed ? '已排队核对云端创建结果' : '已排队执行云操作', now() + (automatic && !vm.targetFailure ? 2 * MINUTE : 0), {
@@ -630,7 +639,7 @@ export function createCloudService(deps) {
     const saved = setPhase(vm, 'initializing', '正在执行初始化任务', now() + 30 * SECOND, { initStarted: true, check: null, failures: 0 });
     runningInitializations.add(vm.id);
     void Promise.resolve().then(() => deps.initialize(rule.taskId, saved, address))
-      .then(() => setPhase(get('instances', vm.id), 'verifying', '初始化完成，等待探针复验', now(), { initialized: true }))
+      .then(() => setPhase(get('instances', vm.id), 'verifying', '初始化完成，等待探针复验', now(), { initialized: true, probeAfter: now() }))
       .catch(() => {
         setPhase(get('instances', vm.id), 'uncertain', '初始化失败，请查看自动化运行记录');
         event('failed', '新机初始化失败，等待处理', { rule, vm, notify: true, dedupe: vm.id });
@@ -652,25 +661,43 @@ export function createCloudService(deps) {
     }
     const check = vm.check;
     const config = cloudProbeConfig(rule);
-    if (!check || check.address !== address || JSON.stringify(check.config) !== JSON.stringify(config) || check.probeIds.join() !== probes.join()) {
-      const next = newCloudCheck(address, probes, config, now());
-      setPhase(vm, 'verifying', '等待探针检查 ' + address, next.deadline, { check: next, failures: check ? 0 : vm.failures || 0 });
+    const time = now();
+    const interval = (rule.interval ?? DEFAULT_CLOUD_CHECK_INTERVAL) * SECOND;
+    const localCheck = check && check.address === address && JSON.stringify(check.config) === JSON.stringify(config) && check.probeIds.join() === probes.join();
+    const localSuccess = localCheck && (cloudPingSucceeded(check) || probes.every(id => check.reports[id] === true));
+    const localFailure = localCheck && probes.every(id => check.reports[id] === false);
+    const shared = localSuccess ? null : sharedCloudTargetCheck(checkTargetsFor(address), address, state.probes, probes, config, time,
+      Math.max(vm.probeAfter || 0, localFailure ? check.startedAt : 0));
+    if (shared?.failure && shared.failure.startedAt > (vm.verifiedAt || 0)) {
+      repairFailedAddress({ ...vm, targetFailure: shared.failure }, rule, account, true);
       return;
     }
-    const pingSucceeded = cloudPingSucceeded(check);
-    if (!pingSucceeded && Object.keys(check.reports).length !== probes.length) {
+    if (!localCheck && !shared?.healthy) {
+      const waitUntil = shared?.pendingUntil && Math.min(shared.pendingUntil, vm.sharedCheckDeadline || time + interval);
+      if (waitUntil > time) {
+        setPhase(vm, 'verifying', '等待检查目标报告 ' + address, Math.min(time + 5 * SECOND, waitUntil),
+          { check: null, sharedCheckDeadline: vm.sharedCheckDeadline || waitUntil });
+        return;
+      }
+      const next = newCloudCheck(address, probes, config, now());
+      setPhase(vm, 'verifying', '等待探针检查 ' + address, next.deadline, { check: next, sharedCheckDeadline: null, failures: check ? 0 : vm.failures || 0 });
+      return;
+    }
+    if (!shared?.healthy && !localSuccess && Object.keys(check.reports).length !== probes.length) {
       if (now() < check.deadline) return;
       setPhase(vm, 'verifying', '探针缺报，重新等待验收', now() + 30 * SECOND, { check: null, failures: 0 });
       event('uncertain', '探针缺报，已保留实例等待复查', { rule, vm, notify: true, dedupe: vm.id + ':probe' });
       return;
     }
-    if (pingSucceeded || probes.every(id => check.reports[id])) {
-      const interval = (rule.interval ?? DEFAULT_CLOUD_CHECK_INTERVAL) * SECOND;
-      const nextCheck = ping ? Math.max(now(), (check.startedAt ?? now()) + interval) : now() + interval;
-      const use = !vm.monitoring && !vm.observationOnly ? stateUse(vm, state) : null;
-      if (vm.observationOnly || use?.used && rule.targetMode === 'instances') {
-        setPhase(vm, 'in_service', '仅监测实例已通过探针验收', nextCheck,
-          { observationOnly: true, verifiedAddress: address, check: null, monitoring: false, failures: 0, verifiedAt: now(), syncedAdoption: false });
+    if (shared?.healthy || localSuccess) {
+      const nextCheck = shared?.healthy ? Math.min(time + interval, shared.healthy.expiresAt)
+        : ping ? Math.max(time, (check.startedAt ?? time) + interval) : time + interval;
+      const verifiedAt = Math.max(vm.verifiedAt || 0, shared?.healthy?.observedAt || time);
+      const message = shared?.healthy ? '复用检查目标，验收通过' : '探针验收通过';
+      const accepted = { check: null, sharedCheckDeadline: null, monitoring: false, failures: 0, verifiedAt, syncedAdoption: false, targetFailure: null };
+      const use = !vm.monitoring || vm.observationOnly ? stateUse(vm, state) : null;
+      if (use?.used && rule.targetMode === 'instances') {
+        setPhase(vm, 'in_service', message, nextCheck, { ...accepted, observationOnly: true, verifiedAddress: address });
         return;
       }
       if (use) {
@@ -696,7 +723,7 @@ export function createCloudService(deps) {
         event('success', '探针验收通过，IP 已加入备用池', { account, rule, vm, notify: true });
         if (rule.cursor) store.save('rules', { ...get('rules', rule.id), cursor: 0 });
       }
-      setPhase(vm, 'ready', '探针验收通过', nextCheck, { check: null, monitoring: false, failures: 0, verifiedAt: now(), syncedAdoption: false });
+      setPhase(vm, 'ready', message, nextCheck, { ...accepted, observationOnly: false, verifiedAddress: address });
       return;
     }
     if (!probes.every(id => check.reports[id] === false)) {
@@ -714,91 +741,49 @@ export function createCloudService(deps) {
       setPhase(vm, 'verifying', `探针连续失败 ${failures}/${requiredFailures} 轮，等待复查`, now() + 30 * SECOND, { check: null, failures });
       return;
     }
-    if (vm.observationOnly) {
-      setPhase(vm, 'in_service', '在用实例未通过探针，继续复查', now() + rule.interval * SECOND,
-        { verifiedAddress: '', check: null, monitoring: false, failures: 0, syncedAdoption: false });
-      event('unhealthy', '在用实例未通过探针，已保留机器', { account, rule, vm, notify: true, dedupe: vm.id });
-      return;
-    }
-    repairFailedAddress(vm, rule, account, state, false);
+    repairFailedAddress(vm, rule, account, false);
   }
 
-  function repairFailedAddress(vm, rule, account, state, fromTarget) {
-    const use = stateUse(vm, state);
-    if (fromTarget && !vm.held && (use.used || targetIncidentActive(vm.targetFailure, state))) {
-      waitForTargetRelease(vm);
-      return;
-    }
-    if (use.used || vm.held || (vm.monitoring && !use.pools.includes(rule.poolId))) {
-      setPhase(vm, use.used ? 'allocated' : 'held', '地址未通过验收，实例仍被占用或需要人工核对', 0,
-        { check: null, monitoring: false, targetFailure: null });
+  function repairFailedAddress(vm, rule, account, fromTarget) {
+    const source = fromTarget ? '已复用检查目标对同一 IP 的失败结果' : '备用地址多轮验收均失败';
+    if (vm.held || !rule.profiles.some(profile => profile.accountId === vm.accountId)) {
+      setPhase(vm, 'held', source + '，实例已保留', 0,
+        { check: null, sharedCheckDeadline: null, monitoring: false, targetFailure: null });
       event('unhealthy', '托管地址未通过验收，机器已保留', { rule, vm, notify: true, dedupe: vm.id });
       return;
     }
-    const source = fromTarget ? '已复用检查目标对同一 IP 的失败结果' : '备用地址多轮验收均失败';
-    const outsideRepairRegions = !rule.profiles.some(profile => profile.accountId === vm.accountId && profile.regions.includes(vm.region));
-    const message = outsideRepairRegions ? source + '，实例所在区域未配置自动回收，已保留' : source;
-    const quarantine = setPhase(vm, 'unhealthy', message, 0, { check: null, monitoring: false });
-    if (use.pools.some(id => id !== rule.poolId)) {
-      event('unhealthy', 'IP 同时在其他备用池，已保留实例等待处理', { rule, vm, notify: true, dedupe: vm.id });
-      return;
-    }
-    deps.suspendPoolAddresses(vm.addresses, vm.id);
-    event('unhealthy', message, { account, rule, vm, notify: true, dedupe: vm.id });
-    const repairAction = outsideRepairRegions ? '' : cloudRepairAction(vm.provider, rule.family, rule.repair, vm.rotations, rule.rotationLimit);
-    if (!repairAction) return;
-    const sameAccountFailures = store.list('instances', { ruleId: rule.id, phases: ['unhealthy', 'deleting', 'rotating'] })
-      .some(other => other.id !== vm.id && other.region === vm.region && other.updated >= now() - 3 * MINUTE);
-    if (sameAccountFailures) {
-      event('uncertain', '同一规则的同区域多个实例异常，暂停自动换机', { rule, vm, notify: true, dedupe: vm.region });
-      const current = store.get('rules', rule.id);
-      if (current?.enabled) store.save('rules', { ...current, enabled: false, phase: 'disabled', message: '区域集中失败，等待人工确认', updated: now() });
-      return;
-    }
-    scheduleAction(quarantine, repairAction, true);
+    const quarantine = setPhase(vm, 'unhealthy', source, 0, { check: null, sharedCheckDeadline: null, monitoring: false });
+    const failedAddress = vm.targetFailure?.address || vm.check?.address || vm.addresses.find(ip => net.isIP(ip) === rule.family);
+    if (failedAddress) deps.suspendPoolAddresses([failedAddress], vm.id);
+    event('unhealthy', source, { account, rule, vm, notify: true, dedupe: vm.id });
+    const repairAction = cloudRepairAction(vm.provider, rule.family, rule.repair, vm.rotations, rule.rotationLimit);
+    if (repairAction) scheduleAction(quarantine, repairAction, true);
   }
 
-  function targetIncidentActive(evidence, state) {
-    return (state.incidents || []).some(incident => incident.targetId === evidence.targetId
-      && (incident.executionId || ACTIVE_INCIDENT_STATES.has(incident.status)));
-  }
-
-  function targetFailureMatches(vm, rule, probes) {
+  function repairEvidenceIsCurrent(vm, rule, probes, state) {
     const evidence = vm.targetFailure;
-    return vm.addresses.includes(evidence.address) && matchesCloudTargetFailure(evidence, deps.readTarget?.(evidence.targetId),
-      cloudProbeConfig(rule), probes);
+    const config = cloudProbeConfig(rule);
+    if (evidence && (evidence.expiresAt <= now() || evidence.startedAt < (vm.probeAfter || 0) || !vm.addresses.includes(evidence.address)
+      || !matchesCloudTargetFailure(evidence, deps.readTarget?.(evidence.targetId), config, probes))) return false;
+    const address = evidence?.address || vm.operation?.oldAddresses.find(ip => net.isIP(ip) === rule.family);
+    if (!address) return false;
+    const since = evidence?.observedAt ?? vm.operation?.started;
+    const shared = sharedCloudTargetCheck(checkTargetsFor(address), address, state.probes, probes, config, now(), 0);
+    return !shared?.healthy || shared.healthy.observedAt < since;
   }
 
-  function waitForTargetRelease(vm) {
-    const remaining = vm.targetFailure.expiresAt - now();
-    setPhase(vm, 'waiting_release', '检查目标确认地址不可用，等待故障切换和地址引用解除',
-      now() + (remaining > 0 ? Math.min(15 * SECOND, remaining) : MINUTE), { operation: null, check: null, monitoring: false });
-  }
-
-  function resetTargetFailure(vm, rule, state) {
-    const addressInPool = state.ipPools.some(pool => pool.id === rule.poolId && pool.assetIds?.includes(vm.assetId));
-    const use = stateUse(vm, state);
-    const canCheck = addressInPool && !vm.held && !use.used;
-    const asset = state.ipAssets.find(item => item.id === vm.assetId);
-    setPhase(vm, canCheck ? 'verifying' : use.used || !vm.held ? 'allocated' : 'held',
-      canCheck ? '原检查目标结果已失效，重新验收' : '原检查目标结果已失效，保留实例', canCheck ? now() : 0,
-      { targetFailure: null, operation: null, check: null, failures: 0,
-        monitoring: canCheck && asset?.cloudSuspendedBy !== vm.id });
+  function resetTargetFailure(vm) {
+    const phase = vm.held ? 'held' : 'verifying';
+    setPhase(vm, phase, vm.held ? '实例已设为人工保留' : '原检查目标结果已失效，重新验收', vm.held ? 0 : now(),
+      { targetFailure: null, operation: null, check: null, sharedCheckDeadline: null, failures: 0, monitoring: false });
   }
 
   function processTargetFailure(vm, rule, account, state) {
     const probes = probeSet(rule, state);
-    if (vm.held || (probes.length && !targetFailureMatches(vm, rule, probes))) {
-      resetTargetFailure(vm, rule, state);
-    } else if (!probes.length) {
-      waitForTargetRelease(vm);
-    } else if (vm.targetFailure.expiresAt > now()) {
-      repairFailedAddress(vm, rule, account, state, true);
-    } else if (targetIncidentActive(vm.targetFailure, state) || stateUse(vm, state).used) {
-      waitForTargetRelease(vm);
+    if (vm.held || !vm.targetFailure || !repairEvidenceIsCurrent(vm, rule, probes, state)) {
+      resetTargetFailure(vm);
     } else {
-      setPhase(vm, 'provisioning', '引用已解除，原失败结果已过期，等待新一轮探针验收', now(),
-        { targetFailure: null, operation: null, check: null, failures: 0, monitoring: false });
+      repairFailedAddress(vm, rule, account, true);
     }
   }
 
@@ -807,12 +792,13 @@ export function createCloudService(deps) {
     if (!op) return;
     if (!op.sent) {
       const initialState = op.automatic && inventoryState();
-      if (op.automatic && (!rule?.enabled || !probeSet(rule, initialState).length)) {
+      const initialProbes = op.automatic && rule?.enabled ? probeSet(rule, initialState) : [];
+      if (op.automatic && (!rule?.enabled || !initialProbes.length)) {
         setPhase(vm, vm.phase, '等待补机规则和验收探针恢复', now() + 30 * SECOND);
         return;
       }
-      if (vm.targetFailure && (vm.targetFailure.expiresAt <= now() || !targetFailureMatches(vm, rule, probeSet(rule, initialState)))) {
-        processTargetFailure(vm, rule, account, initialState);
+      if (op.automatic && !repairEvidenceIsCurrent(vm, rule, initialProbes, initialState)) {
+        resetTargetFailure(vm);
         return;
       }
       if (op.automatic && (now() - op.started > 5 * MINUTE || op.ruleRevision && rule.revision !== op.ruleRevision)) {
@@ -831,7 +817,7 @@ export function createCloudService(deps) {
           return;
         }
         const phase = op.kind === 'delete' ? 'deleted' : 'missing';
-        if (rule && vm.assetId && !stateUse(vm).used) deps.withdraw?.(rule.poolId, vm.assetId);
+        if (rule && vm.assetId && (op.automatic || !stateUse(vm).used)) deps.withdraw?.(rule.poolId, vm.assetId);
         const message = vm.remoteId ? '云端已确认实例不存在' : '两次核对均未找到云端实例，已清理创建记录';
         setPhase(vm, phase, message, 0, { operation: null, targetFailure: null,
           ...(!vm.remoteId ? { passwordEnc: null, privateKeyEnc: null } : {}) });
@@ -841,7 +827,8 @@ export function createCloudService(deps) {
       const current = withRemote(vm, info);
       const state = inventoryState();
       const latestRule = op.automatic ? store.get('rules', rule.id) : rule;
-      if (op.automatic && (!latestRule?.enabled || !probeSet(latestRule, state).length)) {
+      const latestProbes = op.automatic && latestRule?.enabled ? probeSet(latestRule, state) : [];
+      if (op.automatic && (!latestRule?.enabled || !latestProbes.length)) {
         setPhase(vm, vm.phase, '规则或探针状态已变更，暂缓云操作', now() + 30 * SECOND);
         return;
       }
@@ -850,18 +837,18 @@ export function createCloudService(deps) {
         return;
       }
       if (vm.targetFailure && op.ruleRevision && latestRule.revision !== op.ruleRevision) {
-        resetTargetFailure(vm, latestRule, state);
+        resetTargetFailure(vm);
         return;
       }
-      if (vm.targetFailure && (vm.targetFailure.expiresAt <= now() || !targetFailureMatches(vm, latestRule, probeSet(latestRule, state)))) {
-        processTargetFailure(vm, latestRule, account, state);
+      if (op.automatic && !repairEvidenceIsCurrent(current, latestRule, latestProbes, state)) {
+        resetTargetFailure(current);
         return;
       }
       if (op.automatic && current.status !== 'running') {
         setPhase(current, 'held', '云端实例当前未运行，已保留等待人工核对', 0, { operation: null, targetFailure: null });
         return;
       }
-      const stateReason = cloudInstanceActionReason(publicVm({ ...current, phase: op.priorPhase, operation: null }), op.kind);
+      const stateReason = cloudInstanceActionReason(publicVm({ ...current, managed: current.managed || op.automatic, phase: op.priorPhase, operation: null }), op.kind);
       if (stateReason) {
         const phase = current.status === 'running' ? rule ? 'provisioning' : 'running'
           : current.status === 'stopped' ? 'stopped' : 'uncertain';
@@ -872,49 +859,44 @@ export function createCloudService(deps) {
         return;
       }
       const checkedAddress = op.automatic && (vm.targetFailure?.address || op.oldAddresses.find(ip => net.isIP(ip) === rule.family));
-      if (op.automatic && (!checkedAddress || !current.addresses.includes(checkedAddress)
-        || current.addresses.some(ip => !op.oldAddresses.includes(ip)))) {
+      if (op.automatic && (!checkedAddress || !current.addresses.includes(checkedAddress))) {
         setPhase(current, 'held', '实例地址已发生变化，等待人工核对', 0, { operation: null, targetFailure: null });
         return;
       }
       const guardedAddresses = unique([...op.oldAddresses, ...current.addresses]);
-      const use = stateUse({ ...current, addresses: guardedAddresses }, state);
-      if (vm.targetFailure && (use.used || targetIncidentActive(vm.targetFailure, state))) {
-        waitForTargetRelease(vm);
-        return;
-      }
-      if (op.kind !== 'start' && (use.used || op.automatic && use.pools.some(id => id !== rule?.poolId))) {
+      if (!op.automatic && op.kind !== 'start' && stateUse({ ...current, addresses: guardedAddresses }, state).used) {
         setPhase(current, 'allocated', '地址已被占用，已取消本次云操作', 0, { operation: null, targetFailure: null });
         return;
       }
-      op = { ...op, missing: false, oldAddresses: current.addresses, sentAt: now() };
+      op = { ...op, missing: false, oldAddresses: current.addresses };
       vm = current;
-      vm = setPhase(vm, vm.phase, '已向云商提交操作', now() + 8 * SECOND, { operation: { ...op, sent: true } });
-      const beforeMutation = () => {
-        if (op.kind === 'start') return;
+      const beforeMutation = rotation => {
         const latest = inventoryState();
-        const use = stateUse({ ...vm, addresses: guardedAddresses }, latest);
-        if (use.used || op.automatic && use.pools.some(id => id !== rule.poolId)
-          || vm.targetFailure && targetIncidentActive(vm.targetFailure, latest)) throw new CloudError(400, 'operation_address_busy');
+        if (!op.automatic && op.kind !== 'start' && stateUse({ ...vm, addresses: guardedAddresses }, latest).used) throw new CloudError(400, 'operation_address_busy');
         if (op.automatic) {
           const currentRule = store.get('rules', rule.id);
           const probes = currentRule?.enabled ? probeSet(currentRule, latest) : [];
-          if (!currentRule?.enabled || now() - op.started > 5 * MINUTE || op.ruleRevision && currentRule.revision !== op.ruleRevision
-            || !probes.length
-            || vm.targetFailure && (vm.targetFailure.expiresAt <= now() || !targetFailureMatches(vm, currentRule, probes))) {
+          if (!currentRule?.enabled || !currentRule.profiles.some(profile => profile.accountId === vm.accountId)
+            || now() - op.started > 5 * MINUTE || op.ruleRevision && currentRule.revision !== op.ruleRevision
+            || !probes.length || !repairEvidenceIsCurrent(vm, currentRule, probes, latest)) {
             throw new CloudError(400, 'operation_evidence_changed');
           }
         }
-        deps.suspendPoolAddresses(vm.addresses, vm.id);
+        if (op.kind !== 'start') deps.suspendPoolAddresses(op.kind === 'rotate' ? vm.addresses.filter(net.isIPv4) : vm.addresses, vm.id);
+        vm = setPhase(vm, vm.phase, '已向云商提交操作', now() + 8 * SECOND, {
+          operation: { ...op, ...rotation, sent: true, sentAt: now() }
+        });
       };
       try {
-        if (op.kind === 'rotate') await api.rotate(vm, beforeMutation);
+        if (op.kind === 'rotate') {
+          if (api.restoreRotationAddress) op.requestId ||= randomUUID();
+          await api.rotate(vm, beforeMutation, op.requestId);
+        }
         else await api.action(vm, op.kind, beforeMutation);
       } catch (error) {
         const kind = delayError(error);
         if (kind === 'address_busy') {
-          if (vm.targetFailure) waitForTargetRelease(vm);
-          else setPhase(vm, 'allocated', publicError(error), 0, { operation: null });
+          setPhase(vm, 'allocated', publicError(error), 0, { operation: null });
           return;
         }
         if (kind === 'evidence_changed') {
@@ -942,7 +924,7 @@ export function createCloudService(deps) {
         }
         if (kind === 'limited' || kind === 'proxy_error') {
           // GCP can accept the action before a polling request fails.
-          if (!error.operationAccepted && op.kind !== 'rotate') {
+          if (vm.operation.sent && !error.operationAccepted && op.kind !== 'rotate') {
             vm = store.save('instances', { ...vm, operation: { ...vm.operation, sent: false } });
           }
           throw error;
@@ -965,24 +947,36 @@ export function createCloudService(deps) {
       return;
     }
     const info = await remote(vm, api);
+    const sentAt = op.sentAt || op.started;
     if (op.kind === 'delete' && !info) {
       if (!op.missing) {
         setPhase(vm, vm.phase, '正在复核云端删除结果', now() + 15 * SECOND, { operation: { ...op, missing: true } });
         return;
       }
-      if (rule && vm.assetId && !stateUse(vm).used) deps.withdraw?.(rule.poolId, vm.assetId);
+      if (rule && vm.assetId && (op.automatic || !stateUse(vm).used)) deps.withdraw?.(rule.poolId, vm.assetId);
       setPhase(vm, 'deleted', '已确认云端实例删除', 0, { operation: null, targetFailure: null });
       event('deleted', '云端实例已删除，旧地址已停用', { account, rule, vm, notify: true });
       return;
     }
-    if (op.kind === 'rotate' && api.resumeRotation && info?.status === 'stopped' && !op.startSent) {
-      vm = setPhase(vm, 'rotating', '云端已关机，重新启动获取地址', now() + 10 * SECOND, { operation: { ...op, startSent: true } });
+    if (op.kind === 'rotate' && api.resumeRotation && info?.status === 'stopped'
+      && (!op.startSent || now() - (op.startSentAt || op.rotationAcceptedAt || sentAt) >= MINUTE)
+      && now() - sentAt < 10 * MINUTE) {
+      vm = setPhase(vm, 'rotating', '云端已关机，重新启动获取地址', now() + 10 * SECOND,
+        { operation: { ...op, startSent: true, startSentAt: now() } });
       try { await api.resumeRotation(vm); }
       catch (error) {
         if (delayError(error) === 'limited') store.save('instances', { ...vm, operation: { ...vm.operation, startSent: false } });
         throw error;
       }
       store.save('instances', { ...vm, operation: { ...vm.operation, rotationAcceptedAt: now() } });
+      return;
+    }
+    if (op.kind === 'rotate' && api.restoreRotationAddress && info?.status === 'running' && !info.addresses.some(net.isIPv4)
+      && now() - sentAt < 10 * MINUTE) {
+      const requestId = op.requestId || randomUUID();
+      vm = store.save('instances', { ...vm, operation: { ...op, requestId }, message: '正在恢复公网 IPv4', due: now() + 15 * SECOND });
+      await api.restoreRotationAddress(vm, requestId, op.accessConfig);
+      store.save('instances', { ...vm, operation: { ...vm.operation, rotationAcceptedAt: now() }, stepErrors: 0 });
       return;
     }
     if (info) {
@@ -992,9 +986,10 @@ export function createCloudService(deps) {
       if (rotationReady || op.kind === 'start' && info.status === 'running' || op.kind === 'stop' && info.status === 'stopped') {
         const phase = op.kind === 'stop' ? 'stopped' : rule ? 'provisioning' : 'running';
         const retiredAddress = rotationReady && rule && vm.assetId && vm.lastPooledAddress && !updated.addresses.includes(vm.lastPooledAddress);
-        if (retiredAddress && !stateUse(vm).used) deps.withdraw?.(rule.poolId, vm.assetId);
+        if (retiredAddress && (op.automatic || !stateUse(vm).used)) deps.withdraw?.(rule.poolId, vm.assetId);
         setPhase(updated, phase, rotationReady ? '已取得新公网地址' : '云操作已完成', now(), {
           operation: null, targetFailure: null, failures: 0, monitoring: false,
+          ...(rotationReady || op.kind === 'start' ? { probeAfter: now(), verifiedAddress: '', sharedCheckDeadline: null } : {}),
           ...(retiredAddress ? { assetId: '', lastPooledAddress: '' } : {}),
           rotations: (vm.rotations || 0) + (rotationReady ? 1 : 0)
         });
@@ -1003,15 +998,15 @@ export function createCloudService(deps) {
         return;
       }
       if (op.kind === 'rotate' && op.automatic && rule && info.status === 'running' && (!api.resumeRotation || op.startSent)
-        && op.rotationAcceptedAt && now() - op.rotationAcceptedAt >= MINUTE && updated.addresses.some(ip => net.isIPv4(ip))
+        && (op.rotationAcceptedAt || op.startSentAt) && now() - (op.startSentAt || op.rotationAcceptedAt) >= MINUTE && updated.addresses.some(net.isIPv4)
         && updated.addresses.every(ip => op.oldAddresses.includes(ip))) {
         setPhase(updated, 'verifying', '云商未分配新 IPv4，重新检查后按规则重建', now(), {
-          operation: null, targetFailure: null, check: null, failures: 0, rotations: Math.max(vm.rotations || 0, rule.rotationLimit)
+          operation: null, check: null, failures: 0, rotations: Math.max(vm.rotations || 0, rule.rotationLimit)
         });
         return;
       }
     }
-    if (now() - (op.sentAt || op.started) > 10 * MINUTE) {
+    if (now() - sentAt >= 10 * MINUTE) {
       setPhase(vm, 'uncertain', '云操作结果待确认，请同步实例', 0);
       event('uncertain', '云操作结果待确认', { account, rule, vm, notify: true, dedupe: vm.id + ':' + op.kind });
     } else setPhase(vm, vm.phase, '核对云端操作结果', now() + 15 * SECOND, { operation: { ...vm.operation, missing: false } });
@@ -1081,7 +1076,10 @@ export function createCloudService(deps) {
         if (!rule) {
           setPhase(updated, 'running', '实例已运行');
           event('success', '云实例创建成功', { account, vm: updated, notify: true });
-        } else verify(updated, currentRule, account, inventoryState());
+        } else {
+          const probeAfter = updated.probeAfter || (updated.submitted && !updated.verifiedAt ? now() : 0);
+          verify({ ...updated, probeAfter }, currentRule, account, inventoryState());
+        }
         return;
       }
       if (vm.phase === 'initializing') {
@@ -1090,7 +1088,7 @@ export function createCloudService(deps) {
         return;
       }
       const state = inventoryState();
-      if (vm.phase === 'waiting_release') {
+      if (vm.phase === 'waiting_release' || vm.targetFailure && vm.phase === 'verifying') {
         processTargetFailure(vm, rule, account, state);
         return;
       }
@@ -1187,6 +1185,11 @@ export function createCloudService(deps) {
     }
   }
 
+  function saveNotification(id, update) {
+    const item = store.get('events', id);
+    if (item) store.save('events', { ...item, ...update });
+  }
+
   async function deliverNotifications() {
     if (notifying) return;
     const events = store.notifications(now());
@@ -1194,15 +1197,15 @@ export function createCloudService(deps) {
     notifying = true;
     await Promise.allSettled(events.map(async item => {
       if (!item.botIds.length) {
-        store.save('events', { ...item, notification: 'skipped' });
+        saveNotification(item.id, { notification: 'skipped' });
         return;
       }
       try {
         await deps.notify(item);
-        store.save('events', { ...item, notification: 'success' });
+        saveNotification(item.id, { notification: 'success' });
       } catch {
         const attempt = (item.notifyAttempts || 0) + 1;
-        store.save('events', { ...item, notifyAttempts: attempt, due: now() + attempt * MINUTE, notification: attempt < 4 ? 'pending' : 'failed' });
+        saveNotification(item.id, { notifyAttempts: attempt, due: now() + attempt * MINUTE, notification: attempt < 4 ? 'pending' : 'failed' });
       }
     })).finally(() => { notifying = false; });
   }
@@ -1225,7 +1228,11 @@ export function createCloudService(deps) {
       return locked(vm.accountId, () => step(vm)).catch(() => deps.log?.('自动补机调度失败'))
         .finally(() => activeJobs.delete(vm.id));
     });
-    if (now() - lastPrune >= DAY) { store.prune(now() - 90 * DAY); lastPrune = now(); }
+    if (now() - lastPrune >= DAY) {
+      const time = now();
+      store.prune(time - 90 * DAY, time - DAY, time - EVENT_DEDUPE_WINDOW);
+      lastPrune = time;
+    }
     const notices = deliverNotifications();
     const health = checkAccountHealth();
     await Promise.all(tasks);
@@ -1311,7 +1318,7 @@ export function createCloudService(deps) {
               setPhase(updated, running ? 'provisioning' : 'in_service', running ? '实例信息已更新，等待探针复查' : '实例未运行或缺少所需公网地址',
                 running ? now() : now() + MINUTE, { verifiedAddress: '', check: null, monitoring: false, syncedAdoption: running });
             }
-          } else if (!vm.operation && (!vm.managed || !vm.ruleId && !WORK.includes(vm.phase))) {
+          } else if (!vm.operation && !vm.ruleId && (!vm.managed || !WORK.includes(vm.phase))) {
             const updated = store.save('instances', { ...withRemote(vm, info), phase: info.status, updated: now() });
             if (rules.length && !vm.held && !vm.ruleId && !vm.operation && !vm.cloudOperation && info.status === 'running') candidates.push(updated);
           }
@@ -1514,16 +1521,16 @@ export function createCloudService(deps) {
     for (const target of targets) {
       const evidence = cloudTargetFailure(target, probes, time);
       if (!evidence) continue;
-      for (const vm of store.pooledInstances(evidence.address)) {
-        if (!vm.managed || vm.observationOnly || vm.held || vm.operation || vm.phase === 'verifying' && !vm.monitoring
-          || evidence.startedAt <= (vm.verifiedAt || 0) || evidence.observedAt <= (vm.targetFailure?.observedAt || 0)
+      for (const vm of store.checkedInstances(evidence.address)) {
+        if (activeJobs.has(vm.id) || !vm.ruleId || vm.status !== 'running' || vm.held || vm.operation || vm.phase === 'verifying' && !vm.monitoring
+          || evidence.startedAt <= (vm.verifiedAt || 0) || evidence.startedAt < (vm.probeAfter || 0) || evidence.observedAt <= (vm.targetFailure?.observedAt || 0)
           || !vm.addresses.includes(evidence.address)) continue;
         const rule = store.get('rules', vm.ruleId);
-        if (!rule?.enabled) continue;
+        if (!rule?.enabled || net.isIP(evidence.address) !== rule.family || !rule.profiles.some(profile => profile.accountId === vm.accountId)) continue;
         state ||= { ipPools: deps.readState(['ipPools']).ipPools, probes };
         if (!matchesCloudTargetFailure(evidence, target, cloudProbeConfig(rule), probeSet(rule, state))) continue;
-        setPhase(vm, 'waiting_release', '检查目标已确认托管地址不可用，正在核对地址引用', time,
-          { targetFailure: evidence, check: null, monitoring: false });
+        setPhase(vm, 'verifying', '检查目标已确认实例地址不可用', time,
+          { targetFailure: evidence, check: null, sharedCheckDeadline: null, monitoring: false });
       }
     }
   }
@@ -1544,6 +1551,14 @@ export function createCloudService(deps) {
 
   return {
     store, tick, targets, reports, observeTargetFailures, choices, saveAccount, removeAccount, testAccount, syncAccount, catalog, discoverAccount,
+    clearEvents(input) {
+      if (input.provider !== undefined && typeof input.provider !== 'string'
+        || input.search !== undefined && typeof input.search !== 'string') fail('请选择有效的记录筛选条件');
+      const provider = text(input.provider, 30);
+      if (provider && !Object.hasOwn(CLOUD_PROVIDERS, provider)) fail('请选择有效的云厂商');
+      const time = now();
+      return { removed: store.clearEvents({ provider, search: input.search }, time - DAY, time - EVENT_DEDUPE_WINDOW) };
+    },
     accountToken(id) {
       const account = get('accounts', id);
       if (!['linode', 'digitalocean'].includes(account.provider)) fail('此账号没有 API Token', 404);
@@ -1578,7 +1593,7 @@ export function createCloudService(deps) {
             return { id: item.id, name: item.name, family: item.family, phase: item.phase, enabled: item.enabled,
               target: item.target, message: item.message, accountCount: item.profiles.length,
               regions: item.profiles.map(profile => profile.regions[0] + (profile.regions.length > 1 ? ` +${profile.regions.length - 1}` : '')).join(' / '),
-              plan: { poolName: plan.poolName, reason: plan.reason, available: plan.available, monitored: plan.monitored, pending: plan.pending, waitingForSynced: plan.waitingForSynced,
+              plan: { poolName: plan.poolName, reason: plan.reason, available: plan.available, pending: plan.pending, waitingForSynced: plan.waitingForSynced,
                 targetMode: plan.targetMode, active: plan.active } };
           }
           return { ...publicRule(item), plan };

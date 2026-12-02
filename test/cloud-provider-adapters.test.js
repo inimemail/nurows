@@ -188,6 +188,42 @@ test('GCP adapter signs OAuth, creates with the operation request ID and waits f
   assert.equal(calls[2][1].method, 'DELETE');
 });
 
+test('GCP resumes an interrupted IPv4 rotation by restoring the original access config once', async () => {
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });
+  const requests = [];
+  const nic = { name: 'nic0', accessConfigs: [{ name: 'custom NAT', networkTier: 'STANDARD', natIP: '192.0.2.1' }] };
+  const instance = { id: '123', status: 'RUNNING', networkInterfaces: [nic] };
+  const provider = createCloudProvider('gcp', { serviceAccount: {
+    project_id: 'demo-project', client_email: 'test@example.invalid', private_key: privateKey
+  } }, '', async (url, request) => {
+    const target = new URL(url);
+    if (target.pathname.endsWith('/token')) return response({ access_token: 'fixture' });
+    if (target.pathname.endsWith('/addresses')) return response({ items: [] });
+    if (request.method === 'GET') return response(instance);
+    requests.push([target.pathname.split('/').at(-1), target.searchParams.get('requestId'), request.body && JSON.parse(request.body)]);
+    if (target.pathname.endsWith('/deleteAccessConfig')) {
+      nic.accessConfigs = [];
+    } else if (requests.length === 2) {
+      return response({}, 503);
+    } else {
+      nic.accessConfigs = [{ natIP: '192.0.2.2' }];
+    }
+    return response({ status: 'DONE' });
+  });
+  const vm = { remoteId: 'nr-gcp', resourceIdentity: '123', region: 'asia-east1-b', addresses: ['192.0.2.1'] };
+  const requestId = '9b24587c-a856-46af-9aa3-df9fbc654eb1';
+  let saved;
+  await assert.rejects(() => provider.rotate(vm, details => { saved = details.accessConfig; }, requestId), { status: 503 });
+  await provider.restoreRotationAddress(vm, requestId, saved);
+  await provider.restoreRotationAddress(vm, requestId, saved);
+  assert.deepEqual(requests.map(([action]) => action), ['deleteAccessConfig', 'addAccessConfig', 'addAccessConfig']);
+  assert.deepEqual(requests[1], requests[2]);
+  assert.deepEqual(requests[1].slice(1), [requestId, { name: 'custom NAT', networkTier: 'STANDARD', type: 'ONE_TO_ONE_NAT' }]);
+  instance.id = '124';
+  await assert.rejects(() => provider.restoreRotationAddress(vm, requestId, saved), { kind: 'identity_changed' });
+  assert.equal(requests.length, 3);
+});
+
 test('GCP requires an external dual-stack subnet on the selected VPC before submitting a dual-stack VM', async () => {
   const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });
   const writes = [];

@@ -487,6 +487,14 @@ function gcp(credentials, fetchImpl, dispatch) {
     if (op?.error?.errors?.length) throw new CloudError(400, op.error.errors[0].code);
     if (op?.status !== 'DONE') throw new CloudError(0);
   }
+  async function addRotationAddress(path, nic, accessConfig, requestId) {
+    const params = new URLSearchParams({ networkInterface: nic.name });
+    if (requestId) params.set('requestId', requestId);
+    await wait(await request(path + '/addAccessConfig?' + params, 'POST', {
+      name: accessConfig?.name || 'External NAT', type: 'ONE_TO_ONE_NAT',
+      ...(accessConfig?.networkTier ? { networkTier: accessConfig.networkTier } : {})
+    }));
+  }
   return {
     test: async () => {
       const result = await request(base + '/zones?maxResults=1');
@@ -568,7 +576,7 @@ function gcp(credentials, fetchImpl, dispatch) {
         throw error;
       }
     },
-    rotate: async (vm, beforeMutation) => {
+    rotate: async (vm, beforeMutation, requestId) => {
       const path = vmPath(vm), current = await request(path), nic = current.networkInterfaces?.[0];
       if (!nic?.name || current.networkInterfaces.length !== 1 || nic.accessConfigs?.length > 1) throw new CloudError(400, 'rotation_unsupported');
       if (vm.resourceIdentity && String(current.id) !== vm.resourceIdentity) throw new CloudError(400, 'instance_identity_changed');
@@ -580,12 +588,20 @@ function gcp(credentials, fetchImpl, dispatch) {
         const reserved = await list(base + '/regions/' + enc(region) + '/addresses');
         if (reserved.some(address => address.address === existing.natIP)) throw new CloudError(400, 'rotation_unsupported');
       }
-      if (existing) await wait(await request(path + '/deleteAccessConfig?networkInterface=' + enc(nic.name) + '&accessConfig=' + enc(existing.name),
-        'POST', undefined, beforeMutation));
-      await wait(await request(path + '/addAccessConfig?networkInterface=' + enc(nic.name), 'POST', {
-        name: existing?.name || 'External NAT', type: 'ONE_TO_ONE_NAT',
-        ...(existing?.networkTier ? { networkTier: existing.networkTier } : {})
-      }, existing ? undefined : beforeMutation));
+      if (!existing) throw new CloudError(0);
+      const accessConfig = { name: existing.name, networkTier: existing.networkTier };
+      await wait(await request(path + '/deleteAccessConfig?networkInterface=' + enc(nic.name) + '&accessConfig=' + enc(existing.name),
+        'POST', undefined, () => beforeMutation?.({ accessConfig })));
+      await addRotationAddress(path, nic, accessConfig, requestId);
+    },
+    restoreRotationAddress: async (vm, requestId, accessConfig) => {
+      const path = vmPath(vm), current = await request(path);
+      if (vm.resourceIdentity && String(current.id) !== vm.resourceIdentity) throw new CloudError(400, 'instance_identity_changed');
+      const nic = current.networkInterfaces?.[0];
+      if (!nic?.name || current.networkInterfaces.length !== 1 || current.status !== 'RUNNING'
+        || !Array.isArray(nic.accessConfigs ?? [])) throw new CloudError(0);
+      if (nic.accessConfigs?.length) return;
+      await addRotationAddress(path, nic, accessConfig, requestId);
     }
   };
 }

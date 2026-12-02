@@ -1,4 +1,5 @@
 export const MAX_CLOUD_RULE_ACCOUNTS = 10;
+export const DEFAULT_CLOUD_CHECK_INTERVAL = 60;
 
 export const CLOUD_NETWORK = {
   linode: { ipv6: 'default', rotation: '', note: '新机通常自带公网 IPv6，地址以云端分配结果为准。' },
@@ -22,7 +23,7 @@ export const CLOUD_PROVIDERS = {
 };
 
 export const CLOUD_STATES = {
-  untested: '待测活', online: '可用', bad_credentials: '凭证失效', permission: '权限不足', limited: '限流', error: '异常', disabled: '已停用',
+  untested: '待测活', online: '可用', bad_credentials: '凭证失效', permission: '权限不足', limited: '限流', proxy_error: '代理异常', error: '异常', disabled: '已停用',
   queued: '排队中', creating: '创建中', provisioning: '开机中', initializing: '初始化中', verifying: '探针验收中',
   ready: '可分配', allocated: '已领用', waiting_release: '等待解除占用', held: '已保留', unhealthy: '地址不可用', uncertain: '待确认',
   deleting: '回收中', deleted: '已删除', rotating: '换 IP 中', running: '运行中', stopped: '已关机',

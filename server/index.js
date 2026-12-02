@@ -33,7 +33,7 @@ import cors from 'cors';
 import Database from 'better-sqlite3';
 import { WebSocketServer } from 'ws';
 import { Client as SSHClient } from 'ssh2';
-import { SocksClient } from 'socks';
+import { createProxySocket } from './proxy-socket.js';
 import { v4 as uuidv4 } from 'uuid';
 import { hasExactPerServerInputs } from '../shared/command-input.js';
 import {
@@ -339,6 +339,8 @@ const epayService = createEpayService({ db: getSqliteDb(), encrypt: encryptSecre
 const tgHostingService = createTgHostingService({ db: getSqliteDb(), key: getAppSecretKey(), restoreMarker: path.join(DATA_DIR, '.tg-hosting-restored.json') });
 const cloudService = createCloudService({
   db: getSqliteDb(), readState, encrypt: encryptSecret, decrypt: decryptSecret,
+  getProxy: id => cachedState?.proxies.find(proxy => proxy.id === id),
+  connectProxy: (proxy, host, port) => createProxySocket({ ...proxy, password: getStoredSecretValue(proxy) }, host, port, 8000),
   readTarget: id => cachedState.probeTargets.find(target => target.id === id),
   currentProtection: state => {
     const result = protectedIpAssets(state, orchestrationDeps);
@@ -4855,75 +4857,5 @@ async function execOnServer(serverItem, proxies, command, encryptionKeyHex) {
     ssh.on('error', (error) => {
       finish(reject, error);
     });
-  });
-}
-
-async function createProxySocket(proxy, destinationHost, destinationPort) {
-  if (proxy.type === 'socks5') {
-    const result = await SocksClient.createConnection({
-      command: 'connect',
-      proxy: {
-        host: proxy.host,
-        port: clampPort(proxy.port),
-        type: 5,
-        userId: proxy.username || undefined,
-        password: proxy.password || undefined
-      },
-      destination: {
-        host: destinationHost,
-        port: destinationPort
-      }
-    });
-    return result.socket;
-  }
-
-  return await connectViaHttpProxy(proxy, destinationHost, destinationPort);
-}
-
-function connectViaHttpProxy(proxy, destinationHost, destinationPort) {
-  return new Promise((resolve, reject) => {
-    const socket = net.connect(clampPort(proxy.port), proxy.host);
-    socket.setTimeout(15000);
-
-    socket.once('error', (error) => {
-      reject(error);
-    });
-
-    socket.once('timeout', () => {
-      socket.destroy();
-      reject(new Error('HTTP 代理连接超时'));
-    });
-
-    socket.once('connect', () => {
-      const auth = proxy.username
-        ? `Proxy-Authorization: Basic ${Buffer.from(`${proxy.username}:${proxy.password || ''}`).toString('base64')}\r\n`
-        : '';
-      const request =
-        `CONNECT ${destinationHost}:${destinationPort} HTTP/1.1\r\n` +
-        `Host: ${destinationHost}:${destinationPort}\r\n` +
-        auth +
-        '\r\n';
-      socket.write(request);
-    });
-
-    let buffer = '';
-    const onData = (chunk) => {
-      buffer += chunk.toString('utf8');
-      if (!buffer.includes('\r\n\r\n')) {
-        return;
-      }
-
-      socket.off('data', onData);
-      if (/^HTTP\/1\.[01] 200/i.test(buffer)) {
-        socket.setTimeout(0);
-        resolve(socket);
-        return;
-      }
-
-      socket.destroy();
-      reject(new Error(`HTTP 代理握手失败: ${buffer.split('\r\n')[0] || 'unknown'}`));
-    };
-
-    socket.on('data', onData);
   });
 }

@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, CircleAlert, Cloud, Copy, Database, History, Layers, Plus, RefreshCw, Server, ShieldCheck, X } from 'lucide-react';
 import { startPolling } from '../shared/polling.js';
-import { CLOUD_NETWORK, CLOUD_PROVIDERS, CLOUD_STATES, MAX_CLOUD_RULE_ACCOUNTS, cloudRepairAction } from '../shared/cloud-providers.js';
+import { CLOUD_NETWORK, CLOUD_PROVIDERS, CLOUD_STATES, DEFAULT_CLOUD_CHECK_INTERVAL, MAX_CLOUD_RULE_ACCOUNTS, cloudRepairAction } from '../shared/cloud-providers.js';
 import { copyNoteText } from './note-clipboard.js';
 import { readWorkspaceLocation, saveWorkspaceLocation } from './workspace-location.js';
 import Select from './CloudSelect.jsx';
@@ -18,16 +18,17 @@ const providerName = id => CLOUD_PROVIDERS[id]?.label || id;
 const stateName = phase => CLOUD_STATES[phase] || phase || '—';
 const when = date => date ? new Date(date).toLocaleString('zh-CN', { hour12: false }) : '—';
 const PROVIDERS = Object.entries(CLOUD_PROVIDERS).map(([id, info]) => ({ id, name: info.label }));
-const EMPTY = { accounts: [], pools: [], probes: [], bots: [], tasks: [], rules: [] };
+const EMPTY = { accounts: [], pools: [], probes: [], bots: [], tasks: [], rules: [], proxies: [] };
 const ACTIONS = [['start', '开机'], ['stop', '关机'], ['reboot', '重启'], ['rotate', '更换 IPv4'], ['delete', '删除']];
-const newAccount = provider => ({ name: '', provider: provider || 'linode', region: '', maxInstances: 6, enabled: true, credentials: {}, botIds: [] });
+const newAccount = provider => ({ name: '', provider: provider || 'linode', region: '', proxyId: '', maxInstances: 6, enabled: true, credentials: {}, botIds: [] });
 const newSpec = () => ({ size: '', image: '', network: '', firewall: '', keyName: '', sshKey: '', username: '', ipv6: false, autoPassword: true, password: '' });
 const newProfile = accountId => ({ accountId, regions: [], spec: newSpec() });
-const newRule = accountId => ({ name: '', poolId: '', family: 4, target: 3, port: 22, interval: 300, parallel: 1, dailyLimit: 6, rotationLimit: 1,
+const newRule = accountId => ({ name: '', poolId: '', family: 4, target: 3, port: 22, interval: DEFAULT_CLOUD_CHECK_INTERVAL, parallel: 1, dailyLimit: 6, rotationLimit: 1,
   targetMode: 'instances', checkType: 'ping', timeout: 5, checkRounds: 3, attemptsPerRound: 3, failuresRequired: 2,
   repair: 'rotate', taskId: '', profiles: [newProfile(accountId || '')], probeIds: [], botIds: [] });
 const editRule = item => ({ ...item, targetMode: item.targetMode ?? 'inventory', checkType: item.checkType ?? 'tcp',
-  timeout: item.timeout ?? 5, checkRounds: item.checkRounds ?? 3, attemptsPerRound: item.attemptsPerRound ?? 2, failuresRequired: item.failuresRequired ?? 2,
+  interval: item.interval ?? DEFAULT_CLOUD_CHECK_INTERVAL, timeout: item.timeout ?? 5, checkRounds: item.checkRounds ?? 3,
+  attemptsPerRound: item.attemptsPerRound ?? (item.checkType === 'ping' ? 3 : 2), failuresRequired: item.failuresRequired ?? 2,
   profiles: item.profiles.map(p => ({ ...p, spec: { ...p.spec, password: '' } })) });
 
 export default function CloudWorkspace({ api, toast, Dialog, username, search = '', initialSection, onSectionChange, onSearchScopeChange, onConnect }) {
@@ -241,7 +242,8 @@ export default function CloudWorkspace({ api, toast, Dialog, username, search = 
         </div>}
       {rows.length ? <div className="cloud-list">{rows.map(item => {
         const account = choices.accounts.find(entry => entry.id === item.accountId);
-        const secondary = section === 'accounts' ? `${providerName(item.provider)} · 托管 ${item.managed}/${item.maxInstances} 台 · 同步 ${item.total} 台`
+        const proxy = section === 'accounts' && item.proxyId ? choices.proxies?.find(entry => entry.id === item.proxyId) : null;
+        const secondary = section === 'accounts' ? `${providerName(item.provider)} · ${item.proxyId ? proxy?.name || '代理不可用' : '直连'} · 托管 ${item.managed}/${item.maxInstances} 台 · 同步 ${item.total} 台`
           : section === 'instances' ? [providerName(item.provider), account?.name, item.region, item.size].filter(Boolean).join(' · ')
           : [item.accountName, item.ruleName, item.region, when(item.created)].filter(Boolean).join(' · ');
         const rowName = section === 'events' ? item.message : item.name;
@@ -312,7 +314,7 @@ export default function CloudWorkspace({ api, toast, Dialog, username, search = 
         const response = await request('/accounts/' + editor.value.id + '/sync', 'POST', { region: editor.value.region });
         toast('已同步 ' + response.synced + ' 台实例'); setEditor(null);
       }); else saveEditor(); }}>
-        {editor.kind === 'accounts' && <AccountForm value={editor.value} patch={patch} bots={choices.bots} api={api} />}
+        {editor.kind === 'accounts' && <AccountForm value={editor.value} patch={patch} bots={choices.bots} proxies={choices.proxies || []} api={api} />}
         {editor.kind === 'rules' && <RuleForm value={editor.value} patch={patch} choices={choices} api={api} />}
         {editor.kind === 'instances' && <InstanceForm value={editor.value} patch={patch} accounts={choices.accounts} api={api} />}
         {editor.kind === 'sync' && <><p>{editor.value.name}</p>{editor.value.provider === 'aws' && <SyncRegion value={editor.value} patch={patch} api={api} />}</>}
@@ -377,7 +379,7 @@ export default function CloudWorkspace({ api, toast, Dialog, username, search = 
 
 function Badge({ phase }) {
   const tone = ['online', 'ready', 'running', 'success'].includes(phase) ? 'good'
-    : ['bad_credentials', 'permission', 'failed', 'unhealthy', 'error'].includes(phase) ? 'bad'
+    : ['bad_credentials', 'permission', 'failed', 'unhealthy', 'proxy_error', 'error'].includes(phase) ? 'bad'
       : ['stopped', 'disabled', 'deleted', 'missing', 'unknown'].includes(phase) ? 'muted' : 'pending';
   return <span className={'cloud-badge ' + tone}>{stateName(phase)}</span>;
 }
@@ -403,7 +405,7 @@ function Checklist({ label, items, value, onChange, empty = '暂无可选项' })
   return <fieldset className="cloud-checklist"><legend>{label}</legend>{items.length ? items.map(item => <Toggle key={item.id} label={item.name}
     checked={value.includes(item.id)} onChange={checked => onChange(checked ? [...value, item.id] : value.filter(id => id !== item.id))} />) : <small>{empty}</small>}</fieldset>;
 }
-function AccountForm({ value, patch, bots, api }) {
+function AccountForm({ value, patch, bots, proxies, api }) {
   const meta = CLOUD_PROVIDERS[value.provider];
   const [options, setOptions] = useState({});
   const [notice, setNotice] = useState('');
@@ -459,6 +461,13 @@ function AccountForm({ value, patch, bots, api }) {
             patch({ provider, credentials: {}, region: '' });
           }} items={PROVIDERS} />}
         <Input label="账号名称" required value={value.name} onChange={name => patch({ name })} maxLength={120} placeholder="例如 Linode 新加坡" />
+        <Select label="云 API 代理" value={value.proxyId || ''} none="直连（默认）"
+          selectedLabel={value.proxyId ? '所选代理已删除' : undefined}
+          items={proxies.map(proxy => ({ ...proxy, detail: proxy.type === 'socks5' ? 'SOCKS5' : 'HTTP CONNECT' }))}
+          onChange={proxyId => {
+            request.current?.abort(); setOptions({}); setPending(false); setNotice('');
+            patch({ proxyId });
+          }} />
       </div>
       <Toggle label="启用账号" checked={value.enabled} onChange={enabled => patch({ enabled })} />
     </section>
@@ -646,14 +655,14 @@ function RuleForm({ value, patch, choices, api }) {
         <summary>检测与回收条件</summary>
         <div className="cloud-form-grid">
           <Input label="每次检查轮数" required type="number" min={1} max={10} value={value.checkRounds} onChange={checkRounds => patch({ checkRounds })} />
-          <Input label="连续几次检查失败才处理" required type="number" min={2} max={5} value={value.failuresRequired} onChange={failuresRequired => patch({ failuresRequired })} />
+          {!ping && <Input label="连续几次检查失败才处理" required type="number" min={2} max={5} value={value.failuresRequired} onChange={failuresRequired => patch({ failuresRequired })} />}
           {!ping && <Input label="每轮 TCP 尝试次数" required type="number" min={1} max={10} value={value.attemptsPerRound} onChange={attemptsPerRound => patch({ attemptsPerRound })} />}
           <Select label="失败后的操作" value={!canRotate && value.repair === 'rotate' ? 'rebuild' : value.repair} onChange={repair => patch({ repair })}
             items={[...(canRotate ? [{ id: 'rotate', name: failureLabel }] : []), { id: 'rebuild', name: '回收故障备用机并重建' }, { id: 'notify', name: '只通知，保留故障机' }]} />
           {canRotate && value.repair === 'rotate' && <Input label="单实例换 IP 上限" type="number" min={0} max={10} value={value.rotationLimit} onChange={rotationLimit => patch({ rotationLimit })} />}
         </div>
       </details>
-      {ping && <p>探针缺报或结果不一致时等待复查。云端防火墙需允许对应探针的 ICMP。</p>}
+      {ping && <p>任一探针 Ping 通即可结束本次检查。全部探针跑完每一轮且都失败时，才会按规则处理。云端防火墙需允许探针的 ICMP。</p>}
     </section>
     <details className="cloud-section cloud-form-advanced">
       <summary>通知、初始化和用量限制</summary>

@@ -1,13 +1,13 @@
 import net from 'node:net';
 import { generateKeyPair, randomBytes, randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
-import { CLOUD_NETWORK, CLOUD_PROVIDERS, MAX_CLOUD_RULE_ACCOUNTS, cloudRepairAction } from '../../shared/cloud-providers.js';
+import { CLOUD_NETWORK, CLOUD_PROVIDERS, DEFAULT_CLOUD_CHECK_INTERVAL, MAX_CLOUD_RULE_ACCOUNTS, cloudRepairAction } from '../../shared/cloud-providers.js';
 import { availableIpAddresses, lookupIpUsage, IP_USAGE_KEYS } from '../ip-usage-lookup.js';
 import { ACTIVE_INCIDENT_STATES } from '../orchestration.js';
 import { CloudError, createCloudProvider } from './providers.js';
 import { createCloudStore } from './store.js';
 import { accountCredentials, fail, integer, listIds, normalizeCloudSpec, required, safeSpec, text } from './config.js';
-import { applyCloudReport, canonicalCloudIp, cloudProbeConfig, cloudProbeTarget, cloudTargetFailure,
+import { applyCloudReport, canonicalCloudIp, cloudPingSucceeded, cloudProbeConfig, cloudProbeTarget, cloudTargetFailure,
   matchesCloudTargetFailure, newCloudCheck, selectedCloudProbes } from './probes.js';
 
 const SECOND = 1000, MINUTE = 60 * SECOND, DAY = 24 * 60 * MINUTE;
@@ -26,6 +26,7 @@ export function createCloudService(deps) {
   const now = deps.now || Date.now;
   const factory = deps.factory || createCloudProvider;
   const locks = new Set(), clients = new Map(), catalogCache = new Map(), catalogRequests = new Map();
+  const accountRequests = new Map();
   const runningInitializations = new Set();
   const activeJobs = new Set();
   let checkingAccount = false, notifying = false, lastPrune = 0;
@@ -63,13 +64,64 @@ export function createCloudService(deps) {
     });
   }
 
-  function client(account) {
-    if (!account.enabled) fail('云账号已停用', 409);
+  function accountProxy(proxyId) {
+    if (!proxyId) return null;
+    const proxy = deps.getProxy?.(proxyId);
+    if (!proxy || !deps.connectProxy) throw new CloudError(400, 'proxy_missing');
+    return proxy;
+  }
+
+  function requestedProxyId(input, old) {
+    const value = input.proxyId === undefined ? old?.proxyId || '' : input.proxyId;
+    if (typeof value !== 'string' || value.length > 100) fail('请选择有效的代理');
+    return value.trim();
+  }
+
+  const proxyVersion = proxy => proxy ? proxy.id + ':' + proxy.updatedAt : '';
+  function createClient(provider, credentials, region, proxy, account) {
+    const version = proxyVersion(proxy);
+    const dispatch = account && (task => {
+      const request = (accountRequests.get(account.id) || Promise.resolve()).then(async () => {
+        const current = store.get('accounts', account.id);
+        if (!current || current.credentialVersion !== account.credentialVersion || current.enabled !== account.enabled) {
+          throw new CloudError(409);
+        }
+        if (current.phase === 'limited' && current.due > now()) {
+          const error = new CloudError(429);
+          error.rateLimitRecorded = true;
+          throw error;
+        }
+        if (proxy && proxyVersion(accountProxy(proxy.id)) !== version) throw new CloudError(400, 'proxy_changed');
+        try {
+          return await task();
+        } catch (error) {
+          if (delayError(error) === 'limited') {
+            updateAccountStatus(account, 'limited', publicError(error), error);
+            error.rateLimitRecorded = true;
+          }
+          throw error;
+        }
+      });
+      const queue = request.then(() => {}, () => {});
+      accountRequests.set(account.id, queue);
+      return request.finally(() => {
+        if (accountRequests.get(account.id) === queue) accountRequests.delete(account.id);
+      });
+    });
+    return factory(provider, credentials, region, undefined,
+      proxy ? (host, port) => deps.connectProxy(proxy, host, port) : undefined, dispatch);
+  }
+
+  function client(account, proxy = accountProxy(account.proxyId)) {
+    const anonymous = !account.enabled && account.provider === 'linode';
+    if (!account.enabled && !anonymous) fail('云账号已停用', 409);
+    const version = JSON.stringify([account.credentialVersion, account.enabled, proxyVersion(proxy)]);
     const entry = clients.get(account.id);
-    if (entry?.version === account.credentialVersion) return entry.client;
-    const credentials = JSON.parse(deps.decrypt(account.credentialsEnc));
-    const result = factory(account.provider, credentials, account.region);
-    clients.set(account.id, { client: result, version: account.credentialVersion });
+    if (entry?.version === version) return entry.client;
+    if (entry) dropClient(account.id);
+    const credentials = anonymous ? {} : JSON.parse(deps.decrypt(account.credentialsEnc));
+    const result = createClient(account.provider, credentials, account.region, proxy, account);
+    clients.set(account.id, { client: result, version });
     return result;
   }
   function dropClient(id) {
@@ -85,11 +137,12 @@ export function createCloudService(deps) {
   }
 
   function updateAccountStatus(account, phase, message, error) {
+    if (phase === 'limited' && error?.rateLimitRecorded) return;
     const current = store.get('accounts', account.id);
     if (!current?.enabled || current.credentialVersion !== account.credentialVersion) return;
     const was = current.phase;
     const checkedAt = now();
-    if (was === 'limited' && current.due > checkedAt && ['online', 'error'].includes(phase)) return;
+    if (was === 'limited' && current.due > checkedAt && phase !== 'limited') return;
     const retryAfter = error?.retryAt === undefined ? error?.retryAfterMs : error.retryAt - checkedAt;
     const delay = phase === 'limited' && Number.isFinite(retryAfter) ? Math.max(5 * SECOND, retryAfter)
       : (phase === 'online' ? 15 : 5) * MINUTE;
@@ -111,6 +164,10 @@ export function createCloudService(deps) {
     if (account.phase === 'limited' && account.due > now()) fail('云 API 限流，等待自动重试', 429);
   }
 
+  function updateProxyStatus(account, error) {
+    if (['proxy_error', 'proxy_missing'].includes(delayError(error))) updateAccountStatus(account, 'proxy_error', publicError(error), error);
+  }
+
   function saveAccount(input, id) {
     const old = id ? get('accounts', id) : null;
     if (old && locks.has(id)) fail('云账号正在操作，暂时无法编辑', 409);
@@ -129,17 +186,21 @@ export function createCloudService(deps) {
     const priorIdentity = provider === 'azure' ? [previous.subscriptionId, previous.resourceGroup]
       : provider === 'gcp' ? [previous.serviceAccount?.project_id] : [];
     if (old && listInstances({ accountId: id }).length && JSON.stringify(identity) !== JSON.stringify(priorIdentity)) fail('账号已有实例，请另建账号以管理不同的订阅、资源组或项目');
-    const changed = !old || JSON.stringify(previous) !== JSON.stringify(credentials) || old.region !== region || (old.enabled === false && input.enabled !== false);
+    const proxyId = requestedProxyId(input, old);
+    if (proxyId && proxyId !== old?.proxyId && !deps.getProxy?.(proxyId)) fail('所选代理不存在');
+    const changed = !old || JSON.stringify(previous) !== JSON.stringify(credentials) || old.region !== region
+      || (old.proxyId || '') !== proxyId || (old.enabled === false && input.enabled !== false);
+    const resetStatus = changed && !(old?.phase === 'limited' && old.due > now());
     const account = store.save('accounts', {
       ...old, id: old?.id || randomUUID(), provider, name: required(input.name, '账号备注', 120), region,
-      enabled: input.enabled !== false, maxInstances: integer(input.maxInstances, 6, 1, 100), botIds: listIds(input.botIds).slice(0, 30),
+      enabled: input.enabled !== false, proxyId, maxInstances: integer(input.maxInstances, 6, 1, 100), botIds: listIds(input.botIds).slice(0, 30),
       credentialsEnc: changed ? deps.encrypt(JSON.stringify(credentials)) : old.credentialsEnc,
       credentialVersion: changed ? randomUUID() : old.credentialVersion,
-      phase: changed ? 'untested' : old.phase, message: changed ? '' : old.message,
-      due: changed ? now() : old.due,
+      phase: resetStatus ? 'untested' : old.phase, message: resetStatus ? '' : old.message,
+      due: resetStatus ? now() : old.due,
       created: old?.created || now(), updated: now()
     });
-    if (changed) dropClient(account.id);
+    if (changed || old?.enabled !== account.enabled) dropClient(account.id);
     return publicAccount(account);
   }
 
@@ -208,7 +269,7 @@ export function createCloudService(deps) {
       failuresRequired: integer(input.failuresRequired, 2, 2, 5),
       parallel: integer(input.parallel, 1, 1, 5), dailyLimit: integer(input.dailyLimit, 6, 1, 100),
       rotationLimit: integer(input.rotationLimit, 1, 0, 10),
-      interval: integer(input.interval, 300, 60, 86400),
+      interval: integer(input.interval ?? old?.interval, DEFAULT_CLOUD_CHECK_INTERVAL, 60, 86400),
       repair: input.repair === 'rebuild' ? 'rebuild' : input.repair === 'notify' ? 'notify' : 'rotate',
       enabled: false, created: old?.created || now(), updated: now(), revision: randomUUID(),
       due: 0, cursor: 0, phase: 'disabled'
@@ -218,8 +279,8 @@ export function createCloudService(deps) {
   const planRoutes = rule => rule.profiles.flatMap(profile => profile.regions.map(region => ({
     ...profile, region, spec: { ...profile.spec, ...profile.regionOverrides?.[region] }
   })));
-  function probeSet(rule, state, pool = state.ipPools.find(item => item.id === rule.poolId)) {
-    return pool?.enabled !== false && pool ? selectedCloudProbes(pool, state.probes, rule, now()) : [];
+  function probeSet(rule, state, pool = state.ipPools.find(item => item.id === rule.poolId), allowPartial = false) {
+    return pool?.enabled !== false && pool ? selectedCloudProbes(pool, state.probes, rule, now(), allowPartial) : [];
   }
   function inventoryFor(rules) {
     const state = inventoryState();
@@ -248,7 +309,7 @@ export function createCloudService(deps) {
     const poolAddresses = candidates.get(rule.poolId)?.[rule.family] || [];
     const availableAddresses = new Set([...poolAddresses].filter(address => free.has(address)));
     const jobs = store.ruleInstances(rule.id);
-    const pending = jobs.filter(vm => PENDING.has(vm.phase) && !vm.monitoring).length;
+    const pending = jobs.filter(vm => !vm.monitoring && (PENDING.has(vm.phase) || vm.phase === 'deleting' && vm.automaticOperation)).length;
     const isMachineTarget = rule.targetMode === 'instances';
     const readyAddresses = new Set(jobs.filter(vm => vm.status === 'running' && (vm.phase === 'ready' || vm.monitoring)
       && availableAddresses.has(vm.lastPooledAddress)).map(vm => vm.lastPooledAddress));
@@ -261,14 +322,15 @@ export function createCloudService(deps) {
     const attempts = store.countCreated(rule.id, today.getTime() - 8 * 60 * MINUTE);
     const accounts = new Map(rule.profiles.map(profile => {
       const account = store.get('accounts', profile.accountId);
-      return [profile.accountId, account ? { ...account, ...accountState(account) } : null];
+      return [profile.accountId, account ? { ...account, ...accountState(account),
+        proxyMissing: Boolean(account.proxyId && !deps.getProxy?.(account.proxyId)) } : null];
     }));
     const routes = planRoutes(rule).map(profile => {
       const account = accounts.get(profile.accountId);
       const managed = account?.managed || 0;
       return { accountId: profile.accountId, accountName: account?.name || '已移除账号', provider: account?.provider || '',
         usable: Boolean(account?.enabled && !['bad_credentials', 'permission'].includes(account.phase)
-          && account.phase !== 'limited' && managed < account.maxInstances
+          && !['limited', 'proxy_error'].includes(account.phase) && !account.proxyMissing && managed < account.maxInstances
           && (!rule.monthlyBudget || reservedMonthly + profile.monthlyPrice <= rule.monthlyBudget)),
         region: profile.region, managed, maxInstances: account?.maxInstances || 0,
         repairAction: cloudRepairAction(account?.provider, rule.family, rule.repair, 0, rule.rotationLimit) };
@@ -276,7 +338,9 @@ export function createCloudService(deps) {
     const shortage = Math.max(0, rule.target - available - pending);
     const reason = !pool ? '目标备用池已删除' : pool.enabled === false ? '目标备用池已停用' : !probes.length ? '没有符合条件的在线探针'
       : !shortage ? '' : attempts >= rule.dailyLimit ? '已达每日创建上限'
-      : routes.some(route => route.usable) ? '' : [...accounts.values()].some(account => account?.phase === 'limited' && account.enabled)
+      : routes.some(route => route.usable) ? '' : [...accounts.values()].some(account => account?.enabled && (account.proxyMissing || account.phase === 'proxy_error'))
+        ? '云账号代理不可用，等待恢复'
+      : [...accounts.values()].some(account => account?.phase === 'limited' && account.enabled)
         ? '云账号限流，等待自动重试' : '账号停用、权限失效或已到实例／预算上限';
     return { revision: rule.revision, poolName: pool?.name || '', target: rule.target, available, pending, shortage, probes, attempts, routes, reason,
       active: jobs.some(vm => PENDING.has(vm.phase) && vm.phase !== 'uncertain' && !vm.monitoring),
@@ -421,6 +485,7 @@ export function createCloudService(deps) {
     if (['uncertain', 'conflict'].includes(kind)) throw error;
     const message = publicError(error);
     if (['bad_credentials', 'permission', 'limited'].includes(kind)) updateAccountStatus(account, kind, message, error);
+    updateProxyStatus(account, error);
     if (api.cleanupCreate && kind !== 'ipv6_subnet') {
       setPhase(vm, 'creating', message + '，等待核对本次创建的网络资源', now(), { createCleanup: { message, kind } });
       return;
@@ -460,9 +525,10 @@ export function createCloudService(deps) {
   }
 
   function verify(vm, rule, account, state) {
-    const probes = probeSet(rule, state);
+    const ping = rule.checkType === 'ping';
+    const probes = probeSet(rule, state, undefined, ping);
     if (!probes.length) {
-      setPhase(vm, vm.phase, '等待目标池的在线探针', now() + 30 * SECOND, { check: null });
+      setPhase(vm, 'verifying', '等待目标池的在线探针', now() + 30 * SECOND, { check: null });
       return;
     }
     const address = vm.addresses.find(ip => net.isIP(ip) === rule.family);
@@ -478,13 +544,14 @@ export function createCloudService(deps) {
       setPhase(vm, 'verifying', '等待探针检查 ' + address, next.deadline, { check: next, failures: check ? 0 : vm.failures || 0 });
       return;
     }
-    if (Object.keys(check.reports).length !== probes.length) {
+    const pingSucceeded = cloudPingSucceeded(check);
+    if (!pingSucceeded && Object.keys(check.reports).length !== probes.length) {
       if (now() < check.deadline) return;
       setPhase(vm, 'verifying', '探针缺报，重新等待验收', now() + 30 * SECOND, { check: null, failures: 0 });
       event('uncertain', '探针缺报，已保留实例等待复查', { rule, vm, notify: true, dedupe: vm.id + ':probe' });
       return;
     }
-    if (probes.every(id => check.reports[id])) {
+    if (pingSucceeded || probes.every(id => check.reports[id])) {
       if (!vm.monitoring) {
         if (stateUse(vm, state).used) {
           setPhase(vm, 'allocated', '地址已被占用，本次验收未发布到备用池', 0, { check: null, monitoring: false });
@@ -504,7 +571,9 @@ export function createCloudService(deps) {
         event('success', '探针验收通过，IP 已加入备用池', { account, rule, vm, notify: true });
         if (rule.cursor) store.save('rules', { ...get('rules', rule.id), cursor: 0 });
       }
-      setPhase(vm, 'ready', '探针验收通过', now() + rule.interval * SECOND, { check: null, monitoring: false, failures: 0, verifiedAt: now() });
+      const interval = (rule.interval ?? DEFAULT_CLOUD_CHECK_INTERVAL) * SECOND;
+      const nextCheck = ping ? Math.max(now(), (check.startedAt ?? now()) + interval) : now() + interval;
+      setPhase(vm, 'ready', '探针验收通过', nextCheck, { check: null, monitoring: false, failures: 0, verifiedAt: now() });
       return;
     }
     if (!probes.every(id => check.reports[id] === false)) {
@@ -512,8 +581,12 @@ export function createCloudService(deps) {
       event('uncertain', '探针结果不一致，已保留实例等待复查', { rule, vm, notify: true, dedupe: vm.id + ':split' });
       return;
     }
+    if (ping && !probeSet(rule, state).length) {
+      setPhase(vm, 'verifying', '等待所有探针恢复后复查', now() + 30 * SECOND, { check: null, failures: 0 });
+      return;
+    }
     const failures = (vm.failures || 0) + 1;
-    const requiredFailures = rule.failuresRequired || 2;
+    const requiredFailures = ping ? 1 : rule.failuresRequired || 2;
     if (failures < requiredFailures) {
       setPhase(vm, 'verifying', `探针连续失败 ${failures}/${requiredFailures} 轮，等待复查`, now() + 30 * SECOND, { check: null, failures });
       return;
@@ -671,22 +744,24 @@ export function createCloudService(deps) {
       op = { ...op, missing: false, oldAddresses: current.addresses, sentAt: now() };
       vm = current;
       vm = setPhase(vm, vm.phase, '已向云商提交操作', now() + 8 * SECOND, { operation: { ...op, sent: true } });
+      const beforeMutation = () => {
+        if (op.kind === 'start') return;
+        const latest = inventoryState();
+        const use = stateUse({ ...vm, addresses: guardedAddresses }, latest);
+        if (use.used || op.automatic && use.pools.some(id => id !== rule.poolId)
+          || vm.targetFailure && targetIncidentActive(vm.targetFailure, latest)) throw new CloudError(400, 'operation_address_busy');
+        if (!op.automatic) return;
+        const currentRule = store.get('rules', rule.id);
+        const probes = currentRule?.enabled ? probeSet(currentRule, latest) : [];
+        if (!currentRule?.enabled || now() - op.started > 5 * MINUTE || op.ruleRevision && currentRule.revision !== op.ruleRevision
+          || !probes.length
+          || vm.targetFailure && (vm.targetFailure.expiresAt <= now() || !targetFailureMatches(vm, currentRule, probes))) {
+          throw new CloudError(400, 'operation_evidence_changed');
+        }
+      };
       try {
-        if (op.kind === 'rotate') await api.rotate(vm, () => {
-          const latest = inventoryState();
-          const use = stateUse({ ...vm, addresses: guardedAddresses }, latest);
-          if (use.used || op.automatic && use.pools.some(id => id !== rule.poolId)
-            || vm.targetFailure && targetIncidentActive(vm.targetFailure, latest)) throw new CloudError(400, 'operation_address_busy');
-          if (!op.automatic) return;
-          const currentRule = store.get('rules', rule.id);
-          const probes = currentRule?.enabled ? probeSet(currentRule, latest) : [];
-          if (!currentRule?.enabled || now() - op.started > 5 * MINUTE || op.ruleRevision && currentRule.revision !== op.ruleRevision
-            || !probes.length
-            || vm.targetFailure && (vm.targetFailure.expiresAt <= now() || !targetFailureMatches(vm, currentRule, probes))) {
-            throw new CloudError(400, 'operation_evidence_changed');
-          }
-        });
-        else await api.action(vm, op.kind);
+        if (op.kind === 'rotate') await api.rotate(vm, beforeMutation);
+        else await api.action(vm, op.kind, beforeMutation);
       } catch (error) {
         const kind = delayError(error);
         if (kind === 'address_busy') {
@@ -717,8 +792,8 @@ export function createCloudService(deps) {
             return;
           }
         }
-        if (kind === 'limited') {
-          // GCP actions may already have been accepted before polling hits a rate limit.
+        if (kind === 'limited' || kind === 'proxy_error') {
+          // GCP can accept the action before a polling request fails.
           if (!error.operationAccepted && op.kind !== 'rotate') {
             vm = store.save('instances', { ...vm, operation: { ...vm.operation, sent: false } });
           }
@@ -804,8 +879,8 @@ export function createCloudService(deps) {
       setPhase(vm, vm.phase, '规则或云账号已暂停', now() + 30 * SECOND);
       return;
     }
-    const api = client(account);
     try {
+      const api = client(account);
       if (vm.operation) { await runOperation(vm, api, account, rule); return; }
       if (vm.phase === 'creating') { await create(vm, api, account, rule); return; }
       if (vm.phase === 'provisioning') {
@@ -820,8 +895,12 @@ export function createCloudService(deps) {
           }
           if (done) {
             vm = store.save('instances', { ...vm, cloudOperation: '' });
-          } else if (now() - vm.submittedAt < 12 * MINUTE) {
-            store.save('instances', { ...vm, due: now() + 12 * SECOND });
+          } else {
+            if (now() - (vm.submittedAt || vm.updated || vm.created) >= 12 * MINUTE) {
+              const message = '云端创建尚未确认完成，已保留实例待核对';
+              setPhase(vm, 'uncertain', message);
+              event('uncertain', message, { account, rule, vm, notify: true, dedupe: vm.id });
+            } else store.save('instances', { ...vm, due: now() + 12 * SECOND });
             return;
           }
         }
@@ -842,9 +921,11 @@ export function createCloudService(deps) {
         if (!rule) {
           setPhase(updated, 'running', '实例已运行');
           event('success', '云实例创建成功', { account, vm: updated, notify: true });
-        } else if (!rule.enabled) {
-          setPhase(updated, 'provisioning', '云端实例已就绪，规则暂停中', now() + 30 * SECOND);
-        } else setPhase(updated, 'verifying', '等待探针验收', now());
+        } else {
+          const currentRule = store.get('rules', rule.id);
+          if (currentRule?.enabled) verify(updated, currentRule, account, inventoryState());
+          else setPhase(updated, 'provisioning', '云端实例已就绪，规则暂停中', now() + 30 * SECOND);
+        }
         return;
       }
       if (vm.phase === 'initializing') {
@@ -876,6 +957,11 @@ export function createCloudService(deps) {
       if (!live) return;
       if (kind === 'limited') {
         updateAccountStatus(account, kind, publicError(error), error);
+        setPhase(live, live.phase, publicError(error), now());
+        return;
+      }
+      if (['proxy_error', 'proxy_missing'].includes(kind)) {
+        updateProxyStatus(account, error);
         setPhase(live, live.phase, publicError(error), now());
         return;
       }
@@ -973,7 +1059,8 @@ export function createCloudService(deps) {
         updateAccountStatus(account, 'online', '凭证验证通过');
       } catch (error) {
         const kind = delayError(error);
-        const phase = ['permission', 'bad_credentials', 'limited'].includes(kind) ? kind : account.phase === 'limited' ? 'limited' : 'error';
+        const phase = ['permission', 'bad_credentials', 'limited'].includes(kind) ? kind
+          : ['proxy_error', 'proxy_missing'].includes(kind) ? 'proxy_error' : ['limited', 'proxy_error'].includes(account.phase) ? account.phase : 'error';
         updateAccountStatus(account, phase, publicError(error), error);
       }
       const checked = get('accounts', id);
@@ -984,6 +1071,7 @@ export function createCloudService(deps) {
 
   async function syncAccount(id, region) {
     const account = get('accounts', id);
+    if (!account.enabled) fail('请先启用账号');
     ensureAccountCooldownElapsed(account);
     region = text(region, 80) || account.region;
     return locked(id, async () => {
@@ -993,6 +1081,7 @@ export function createCloudService(deps) {
         const kind = delayError(error);
         if (['bad_credentials', 'permission', 'limited'].includes(kind)) updateAccountStatus(account, kind, publicError(error), error);
         else if (kind === 'uncertain') updateAccountStatus(account, 'error', publicError(error), error);
+        else updateProxyStatus(account, error);
         fail(publicError(error), 502);
       }
       if (rows.length > 10000) fail('该账号实例过多，请按区域同步');
@@ -1043,7 +1132,13 @@ export function createCloudService(deps) {
     const region = text(query.region, 80);
     const options = Object.fromEntries(['publisher', 'offer', 'sku', 'imageSource', 'instanceType'].map(field => [field, text(query[field], 120)]));
     if (region && !/^[a-z][a-z0-9-]*$/.test(region)) fail('云区域格式不正确');
-    const key = id + ':' + account.credentialVersion + ':' + JSON.stringify([region, options]);
+    let proxy;
+    try { proxy = accountProxy(account.proxyId); }
+    catch (error) {
+      updateProxyStatus(account, error);
+      fail(publicError(error), 409);
+    }
+    const key = id + ':' + account.credentialVersion + ':' + JSON.stringify([proxyVersion(proxy), region, options]);
     const saved = catalogCache.get(key);
     if (saved && saved.expires > now()) return saved.data;
     if (catalogRequests.has(key)) return catalogRequests.get(key);
@@ -1051,12 +1146,11 @@ export function createCloudService(deps) {
     const request = (async () => {
       let data;
       try {
-        // Linode publishes these catalogs without credentials.
-        const source = !account.enabled && account.provider === 'linode' ? factory('linode', {}) : client(account);
-        data = await source.catalogs(region, options);
+        data = await client(account, proxy).catalogs(region, options);
       }
       catch (error) {
         if (delayError(error) === 'limited') updateAccountStatus(account, 'limited', publicError(error), error);
+        else updateProxyStatus(account, error);
         fail(publicError(error), 502);
       }
       for (const [field, rows] of Object.entries(data)) data[field] = rows.slice(0, 2000);
@@ -1070,18 +1164,21 @@ export function createCloudService(deps) {
 
   async function discoverAccount(input) {
     const old = input.id ? get('accounts', input.id) : null;
+    if (old) ensureAccountCooldownElapsed(old);
     const provider = input.provider || old?.provider;
     if (!Object.hasOwn(CLOUD_PROVIDERS, provider) || (old && old.provider !== provider)) fail('请选择云厂商');
     const credentials = accountCredentials(provider, input.credentials,
       old ? JSON.parse(deps.decrypt(old.credentialsEnc)) : {}, { discovery: true });
-    const source = factory(provider, credentials, text(input.region, 80) || undefined);
+    let source;
     try {
+      const proxy = accountProxy(requestedProxyId(input, old));
+      source = createClient(provider, credentials, text(input.region, 80) || undefined, proxy, old);
       if (source.accountOptions) return await source.accountOptions();
       await source.test();
       return provider === 'aws' ? await source.catalogs('') : { ok: true };
     } catch (error) {
-      fail(publicError(error), 502);
-    } finally { source.dispose?.(); }
+      fail(publicError(error), delayError(error) === 'limited' ? 429 : 502);
+    } finally { source?.dispose?.(); }
   }
 
   function targets(probeId) {
@@ -1097,7 +1194,8 @@ export function createCloudService(deps) {
       for (const result of candidates) {
         const vm = store.check(result.targetId);
         if (!vm || !applyCloudReport(vm.check, probeId, result, time)) continue;
-        store.save('instances', { ...vm, due: Object.keys(vm.check.reports).length === vm.check.probeIds.length ? time : vm.due });
+        const complete = cloudPingSucceeded(vm.check) || Object.keys(vm.check.reports).length === vm.check.probeIds.length;
+        store.save('instances', { ...vm, due: complete ? time : vm.due });
       }
     });
   }
@@ -1123,12 +1221,13 @@ export function createCloudService(deps) {
   }
 
   function choices() {
-    const state = deps.readState(['ipPools', 'probes', 'telegramBots', 'automationTasks']);
+    const state = deps.readState(['ipPools', 'probes', 'telegramBots', 'automationTasks', 'proxies']);
     return {
       accounts: store.accountChoices().map(item => ({ ...item, enabled: Boolean(item.enabled) })),
       pools: state.ipPools.map(({ id, name, enabled, probeIds }) => ({ id, name, enabled, probeIds })),
       probes: state.probes.map(({ id, name, status, enabled, region, agentVersion }) => ({ id, name, status, enabled, region, agentVersion })),
       bots: state.telegramBots.map(({ id, name, enabled }) => ({ id, name, enabled })),
+      proxies: (state.proxies || []).map(({ id, name, type }) => ({ id, name, type })),
       tasks: state.automationTasks.map(({ id, name }) => ({ id, name })),
       rules: store.list('rules').map(({ id, name, family }) => ({ id, name, family })),
       regions: store.regions()

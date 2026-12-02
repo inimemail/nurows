@@ -62,20 +62,26 @@ export function matchesCloudTargetFailure(evidence, target, config, probeIds) {
     && Date.parse(observation.checkedAt) >= evidence.observedAt && canonicalCloudIp(observation.successfulAddress) === evidence.address);
 }
 
-export function selectedCloudProbes(pool, probes, rule, now) {
+export function selectedCloudProbes(pool, probes, rule, now, allowPartial = false) {
   const selected = rule.probeIds.length ? rule.probeIds : pool.probeIds || [];
+  if (!selected.length || !selected.every(id => pool.probeIds?.includes(id))) return [];
   const current = new Map(probes.map(probe => [probe.id, probe]));
-  return selected.length && selected.every(id => pool.probeIds?.includes(id) && poolProbeOnline(current.get(id), now)
-    && (rule.checkType !== 'ping' || supportsPoolHealthCheck(current.get(id)?.agentVersion))) ? selected : [];
+  const available = id => poolProbeOnline(current.get(id), now)
+    && (rule.checkType !== 'ping' || supportsPoolHealthCheck(current.get(id)?.agentVersion));
+  const ready = allowPartial ? selected.some(available) : selected.every(available);
+  return ready ? selected : [];
 }
 
 export function newCloudCheck(address, probeIds, config, now) {
-  return { id: 'cloud-' + randomUUID(), address, probeIds, config,
+  return { id: 'cloud-' + randomUUID(), address, probeIds, config, startedAt: now,
     deadline: now + Math.max(90000, (60 + config.checkRounds * (config.timeout + 1)) * 1000), reports: {} };
 }
 
+export const cloudPingSucceeded = check => check.config?.checkType === 'ping' && Object.values(check.reports).includes(true);
+
 export function cloudProbeTarget(check, probeId, now) {
-  if (!check || now >= check.deadline || !check.probeIds.includes(probeId) || Object.hasOwn(check.reports, probeId)) return null;
+  if (!check || now >= check.deadline || !check.probeIds.includes(probeId) || Object.hasOwn(check.reports, probeId)
+    || cloudPingSucceeded(check)) return null;
   const config = check.config || cloudProbeConfig({ port: check.port });
   return { ...config, id: check.id, checkNowAt: check.id, address: check.address, allowPrivate: false,
     ...(config.checkType === 'ping' ? { poolCheckId: check.id } : {}) };

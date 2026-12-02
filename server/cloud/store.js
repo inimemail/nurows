@@ -81,13 +81,15 @@ export function createCloudStore(db) {
       json_extract(body,'$.enabled') AS enabled FROM cloud_accounts ORDER BY created DESC`).all(),
     ruleInstances: id => sql(`SELECT phase, account_id AS accountId, json_extract(body,'$.status') AS status,
       json_extract(body,'$.lastPooledAddress') AS lastPooledAddress, json_extract(body,'$.monitoring') AS monitoring,
+      json_extract(body,'$.operation.automatic') AS automaticOperation,
       json_extract(body,'$.monthlyPrice') AS monthlyPrice FROM cloud_instances
       WHERE rule_id=? AND phase NOT IN (${instanceTerminal})`).all(id),
     watchedAccount: (now, busy) => {
       const excluded = busy.length ? `AND account.id NOT IN (${busy.map(() => '?').join(',')})` : '';
       return decode(sql(`SELECT account.body FROM cloud_accounts AS account
         WHERE json_extract(account.body,'$.enabled')=1 AND account.due<=? ${excluded}
-        AND (account.phase IN ('limited','error') OR json_array_length(account.body,'$.botIds')>0 OR EXISTS (
+        AND account.phase NOT IN ('bad_credentials','permission')
+        AND (account.phase IN ('limited','error','proxy_error') OR json_array_length(account.body,'$.botIds')>0 OR EXISTS (
           SELECT 1 FROM cloud_rules AS rule, json_each(rule.body,'$.profiles') AS profile
           WHERE rule.phase='online' AND json_extract(profile.value,'$.accountId')=account.id
         )) ORDER BY account.due LIMIT 1`).get(now, ...busy));
@@ -108,7 +110,7 @@ export function createCloudStore(db) {
       const excluded = busy.length ? `AND account_id NOT IN (${busy.map(() => '?').join(',')})` : '';
       const query = `SELECT body FROM cloud_instances AS item
         WHERE phase IN (${phases.map(() => '?').join(',')}) AND due<=? ${excluded}
-        AND NOT EXISTS (SELECT 1 FROM cloud_accounts WHERE id=item.account_id AND phase='limited')
+        AND NOT EXISTS (SELECT 1 FROM cloud_accounts WHERE id=item.account_id AND phase IN ('limited','proxy_error'))
         AND NOT EXISTS (
           SELECT 1 FROM cloud_instances AS earlier WHERE earlier.account_id=item.account_id
             AND earlier.phase IN (${phases.map(() => '?').join(',')})

@@ -1,11 +1,46 @@
 import assert from 'node:assert/strict';
+import http from 'node:http';
+import { once } from 'node:events';
 import { generateKeyPairSync } from 'node:crypto';
 import test from 'node:test';
 import { EC2Client } from '@aws-sdk/client-ec2';
 import { CloudError, createCloudProvider } from '../server/cloud/providers.js';
+import { createProxySocket } from '../server/proxy-socket.js';
 
 const response = (value, status = 200) => new Response(value === undefined ? null : JSON.stringify(value), { status });
 const fixtureKey = 'ssh-ed25519 AAAA fixture';
+
+test('all cloud adapters use the selected HTTP CONNECT proxy and surface a rejected tunnel', async t => {
+  const tunnels = [];
+  const proxy = http.createServer();
+  proxy.on('connect', (request, socket) => {
+    tunnels.push({ target: request.url, headers: request.headers });
+    socket.end('HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n');
+  });
+  proxy.listen(0, '127.0.0.1');
+  await once(proxy, 'listening');
+  t.after(() => proxy.close());
+  const connect = (host, port) => createProxySocket({
+    type: 'http', host: '127.0.0.1', port: proxy.address().port, username: 'fixture', password: 'proxy-secret'
+  }, host, port);
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });
+  for (const [provider, credentials, authority] of [
+    ['linode', { token: 'fixture' }, 'api.linode.com:443'],
+    ['digitalocean', { token: 'fixture' }, 'api.digitalocean.com:443'],
+    ['aws', { accessKeyId: 'fixture', secretAccessKey: 'fixture' }, 'ec2.us-east-1.amazonaws.com:443'],
+    ['azure', { tenantId: 'fixture', clientId: 'fixture', clientSecret: 'fixture' }, 'login.microsoftonline.com:443'],
+    ['gcp', { serviceAccount: { project_id: 'fixture-project', client_email: 'test@example.invalid', private_key: privateKey } }, 'oauth2.googleapis.com:443']
+  ]) {
+    const source = createCloudProvider(provider, credentials, 'us-east-1', undefined, connect);
+    try { await assert.rejects(source.test, { kind: 'proxy_error' }); }
+    finally { source.dispose(); }
+    const tunnel = tunnels.at(-1);
+    assert.equal(tunnel.target, authority);
+    assert.equal(tunnel.headers.authorization, undefined);
+    assert.equal(tunnel.headers['proxy-authorization'], 'Basic ' + Buffer.from('fixture:proxy-secret').toString('base64'));
+  }
+  assert.equal(tunnels.length, 5);
+});
 
 test('incomplete cloud inventory fails closed and HTTP throttling retains its classification', async () => {
   for (const [provider, payload] of [
@@ -18,6 +53,9 @@ test('incomplete cloud inventory fails closed and HTTP throttling retains its cl
   const malformed = createCloudProvider('linode', { token: 'fixture' }, '', async () => new Response('<html>retry</html>'));
   await assert.rejects(malformed.list, { kind: 'uncertain' });
   assert.equal(new CloudError(429, 'Rate limit exceeded').kind, 'limited');
+  assert.equal(new CloudError(403, 'userRateLimitExceeded').kind, 'limited');
+  assert.equal(new CloudError(400, 'RequestLimitExceeded').kind, 'limited');
+  assert.equal(new CloudError(403, 'AuthorizationFailed').kind, 'permission');
   const limited = createCloudProvider('linode', {}, '', async () => new Response('{}', {
     status: 429, headers: { 'Retry-After': '120' }
   }));
@@ -208,6 +246,7 @@ test('Azure resource group VM sync uses instanceView and treats attached-resourc
   } };
   const nic = { id: nicId, properties: { ipConfigurations: [{ properties: { publicIPAddress: { id: ipId } } }] } };
   let attachedReadable = true;
+  let power = 'deallocated';
   const provider = createCloudProvider('azure', { tenantId: 'tenant', clientId: 'client', clientSecret: 'fixture',
     subscriptionId: 'subscription', resourceGroup: 'rg' }, '', async url => {
     const { host, pathname, searchParams } = new URL(url);
@@ -219,7 +258,7 @@ test('Azure resource group VM sync uses instanceView and treats attached-resourc
     if (pathname.endsWith('/networkInterfaces')) return response({ value: [nic] });
     const ip = { id: ipId, properties: { ipAddress: '178.128.12.20' } };
     if (pathname.endsWith('/publicIPAddresses')) return response({ value: [ip] });
-    if (pathname.endsWith('/instanceView')) return response({ statuses: [{ code: 'PowerState/deallocated' }] });
+    if (pathname.endsWith('/instanceView')) return response({ statuses: [{ code: 'PowerState/' + power }] });
     if (pathname.endsWith('/virtualMachines/nr-test')) return response(vm);
     if (pathname === nicId) return attachedReadable ? response(nic) : response({ error: { code: 'ResourceNotFound' } }, 404);
     if (pathname === ipId) return response(ip);
@@ -229,6 +268,11 @@ test('Azure resource group VM sync uses instanceView and treats attached-resourc
   assert.equal(instance.status, 'stopped');
   assert.deepEqual(instance.addresses, ['178.128.12.20']);
   assert.equal((await provider.get(instance)).status, 'stopped');
+  power = 'running';
+  vm.properties.provisioningState = 'Creating';
+  assert.equal((await provider.get(instance)).status, 'provisioning');
+  vm.properties.provisioningState = 'Succeeded';
+  assert.equal((await provider.get(instance)).status, 'running');
   attachedReadable = false;
   await assert.rejects(() => provider.get(instance), { kind: 'uncertain' });
 });

@@ -1,5 +1,6 @@
 import { createSign } from 'node:crypto';
 import net from 'node:net';
+import { CloudProxyConnectionError, createCloudTransport } from './transport.js';
 
 const enc = encodeURIComponent;
 const ARM = 'https://management.azure.com';
@@ -11,16 +12,18 @@ export class CloudError extends Error {
   constructor(status, code = '', retryAfter = '') {
     const key = String(code).toLowerCase().replace(/[\s_-]/g, '');
     const kind = status === 401 || /unauthorizedclient|invalidclient|invalidgrant|authfailure|invalidclienttoken|invalidauthentication|unrecognizedclient|expiredtoken|signaturedoesnotmatch/.test(key) ? 'bad_credentials'
-      : status === 403 ? 'permission' : status === 429 ? 'limited'
+      : status === 429 || /throttl|ratelimit|requestlimitexceeded|toomanyrequests/.test(key) ? 'limited'
+      : status === 403 ? 'permission'
       : status >= 500 || status === 0 ? 'uncertain'
       : status === 404 ? 'missing' : status === 409 ? 'conflict'
       : key === 'rotationunsupported' ? 'rotation_unsupported' : key === 'instanceidentitychanged' ? 'identity_changed'
       : key === 'ipv6subnet' ? 'ipv6_subnet' : key === 'ipv6subnetselection' ? 'ipv6_subnet_selection'
       : key === 'operationaddressbusy' ? 'address_busy'
       : key === 'operationevidencechanged' ? 'evidence_changed'
+      : ['proxyconnect', 'proxychanged'].includes(key) ? 'proxy_error' : key === 'proxymissing' ? 'proxy_missing'
       : /quota|limitexceeded|limitreached|overlimit|vcpu|addresslimit/.test(key) ? 'quota'
       : /capacity|outofstock|resourcepoolexhausted|skunotavailable/.test(key) ? 'capacity'
-      : /throttl|ratelimit|resourceexhausted/.test(key) ? 'limited'
+      : /resourceexhausted/.test(key) ? 'limited'
       : /association|conflict|alreadyexists/.test(key) ? 'conflict' : 'invalid';
     super({
       quota: '云账号配额不足', capacity: '所选区域或机型容量不足', bad_credentials: '云账号凭证无效或已过期',
@@ -30,8 +33,10 @@ export class CloudError extends Error {
       identity_changed: '云端同名实例的资源 ID 已变化，已保留待核对',
       ipv6_subnet: '所用子网不支持本次配置要求的公网 IPv4 和 IPv6，请选择兼容的双栈子网',
       ipv6_subnet_selection: '有多个兼容的公网双栈子网，请为该区域明确选择子网',
-      address_busy: '公网地址新增占用，已取消换 IP',
+      address_busy: '公网地址新增占用，已取消本次云操作',
       evidence_changed: '补机规则或检测结果已变更，重新验收后再决定',
+      proxy_error: key === 'proxychanged' ? '云 API 代理配置已变更，请重试' : '无法通过所选代理连接云 API',
+      proxy_missing: '所选代理已删除，请重新选择代理或设为直连',
       invalid: '云商拒绝了配置，请核对区域、机型、镜像、网络和密钥设置'
     }[kind]);
     this.kind = kind;
@@ -52,7 +57,8 @@ export async function cloudRequest(url, { token, body, method = 'GET', fetchImpl
         ...(body !== undefined ? { 'Content-Type': body instanceof URLSearchParams ? 'application/x-www-form-urlencoded' : 'application/json' } : {}) },
       body: body === undefined ? undefined : body instanceof URLSearchParams ? body : JSON.stringify(body)
     });
-  } catch {
+  } catch (error) {
+    if (error instanceof CloudProxyConnectionError) throw new CloudError(400, 'proxy_connect');
     throw new CloudError(0);
   }
   let data;
@@ -96,7 +102,15 @@ export function cloudInstance(id, name, region, size, image, status, addresses =
 }
 
 const choices = (items, id = 'id', label = 'label') => items.map(item => ({ id: String(item[id]), label: item[label] || String(item[id]) }));
-const bearer = (base, token, fetchImpl) => (path, method, body) => cloudRequest(base + path, { token, method, body, fetchImpl });
+const direct = task => task();
+const bearer = (base, token, fetchImpl, dispatch) => (path, method, body, beforeMutation) => dispatch(() => {
+  beforeMutation?.();
+  return cloudRequest(base + path, { token, method, body, fetchImpl });
+});
+const optional = (error, fallback) => {
+  if (error.kind === 'permission' || error.kind === 'missing') return fallback();
+  throw error;
+};
 const named = (items, field = 'name') => choices(items, field, field);
 
 function azureDualStack(subnet) {
@@ -110,8 +124,8 @@ const awsPublicDualStack = subnet => !subnet.Ipv6Native && Boolean(subnet.CidrBl
   && (subnet.Ipv6CidrBlockAssociationSet || []).some(range => range.Ipv6CidrBlockState?.State === 'associated'
     && range.Ipv6AddressAttribute !== 'private');
 
-function linode(credentials, fetchImpl) {
-  const request = bearer('https://api.linode.com/v4', credentials.token, fetchImpl);
+function linode(credentials, fetchImpl, dispatch) {
+  const request = bearer('https://api.linode.com/v4', credentials.token, fetchImpl, dispatch);
   const list = (path, key = 'data') => pages(request, path + '?page_size=100&page=1', key,
     (data, p) => {
       if (!Number.isInteger(data.pages) || data.pages < 0 || (data.page !== undefined && data.page !== p)) throw new CloudError(0);
@@ -126,7 +140,7 @@ function linode(credentials, fetchImpl) {
       const regions = choices((await list('/regions')).filter(item => item.status !== 'outage'));
       if (!region) return { regions };
       const [sizes, images, availability] = await Promise.all([
-        list('/linode/types'), list('/images'), request('/regions/' + enc(region) + '/availability').catch(() => null)
+        list('/linode/types'), list('/images'), request('/regions/' + enc(region) + '/availability').catch(error => optional(error, () => null))
       ]);
       const plans = Array.isArray(availability) ? availability : availability?.data;
       const available = Array.isArray(plans) ? new Set(plans.filter(item => item.available === true).map(item => item.plan)) : null;
@@ -140,12 +154,14 @@ function linode(credentials, fetchImpl) {
       ...(password ? { root_pass: password } : {}),
       ...(spec.sshKey ? { authorized_keys: [spec.sshKey] } : {}), tags: ['nurossh']
     })),
-    action: (vm, action) => request('/linode/instances/' + enc(vm.remoteId) + (action === 'delete' ? '' : '/' + ({ start: 'boot', stop: 'shutdown', reboot: 'reboot' })[action]), action === 'delete' ? 'DELETE' : 'POST')
+    action: (vm, action, beforeMutation) => request('/linode/instances/' + enc(vm.remoteId)
+      + (action === 'delete' ? '' : '/' + ({ start: 'boot', stop: 'shutdown', reboot: 'reboot' })[action]),
+      action === 'delete' ? 'DELETE' : 'POST', undefined, beforeMutation)
   };
 }
 
-function digitalocean(credentials, fetchImpl) {
-  const request = bearer('https://api.digitalocean.com/v2', credentials.token, fetchImpl);
+function digitalocean(credentials, fetchImpl, dispatch) {
+  const request = bearer('https://api.digitalocean.com/v2', credentials.token, fetchImpl, dispatch);
   const list = (path, key) => pages(request, path + (path.includes('?') ? '&' : '?') + 'per_page=100&page=1', key,
     (data, p) => data.links?.pages?.next ? path + (path.includes('?') ? '&' : '?') + 'per_page=100&page=' + (p + 1) : '');
   const map = vm => cloudInstance(vm?.id, vm?.name, vm?.region?.slug, vm?.size_slug, vm?.image?.slug || vm?.image?.id, vm?.status,
@@ -158,7 +174,8 @@ function digitalocean(credentials, fetchImpl) {
       const regions = choices((await list('/regions', 'regions')).filter(x => x.available), 'slug', 'name');
       if (!region) return { regions };
       const [sizes, images, privateImages, keys] = await Promise.all([list('/sizes', 'sizes'), list('/images?type=distribution', 'images'),
-        list('/images?private=true', 'images').catch(() => []), list('/account/keys', 'ssh_keys').catch(() => [])]);
+        list('/images?private=true', 'images').catch(error => optional(error, () => [])),
+        list('/account/keys', 'ssh_keys').catch(error => optional(error, () => []))]);
       return { regions,
         sizes: named(sizes.filter(x => x.available !== false && x.regions?.includes(region)), 'slug'),
         images: choices([...new Map([...images, ...privateImages].filter(x => x.regions?.includes(region)).map(x => [x.slug || x.id, x])).values()]
@@ -170,12 +187,13 @@ function digitalocean(credentials, fetchImpl) {
       ipv6: spec.ipv6 === true, ssh_keys: spec.keyName ? [spec.keyName] : [], tags: ['nurossh'],
       ...(spec.sshKey ? { user_data: '#cloud-config\nssh_authorized_keys:\n  - ' + JSON.stringify(spec.sshKey) } : {})
     })).droplet),
-    action: (vm, action) => request('/droplets/' + enc(vm.remoteId) + (action === 'delete' ? '' : '/actions'), action === 'delete' ? 'DELETE' : 'POST',
-      action === 'delete' ? undefined : { type: ({ start: 'power_on', stop: 'shutdown', reboot: 'reboot' })[action] })
+    action: (vm, action, beforeMutation) => request('/droplets/' + enc(vm.remoteId) + (action === 'delete' ? '' : '/actions'),
+      action === 'delete' ? 'DELETE' : 'POST', action === 'delete' ? undefined : { type: ({ start: 'power_on', stop: 'shutdown', reboot: 'reboot' })[action] },
+      beforeMutation)
   };
 }
 
-function azure(credentials, fetchImpl) {
+function azure(credentials, fetchImpl, dispatch) {
   const sub = '/subscriptions/' + enc(credentials.subscriptionId);
   const group = sub + '/resourceGroups/' + enc(credentials.resourceGroup);
   const vmPath = name => group + '/providers/Microsoft.Compute/virtualMachines' + (name ? '/' + enc(name) : '');
@@ -183,12 +201,17 @@ function azure(credentials, fetchImpl) {
   const ipPath = name => group + '/providers/Microsoft.Network/publicIPAddresses/' + enc(name);
   const vmVersion = '?api-version=2024-07-01', netVersion = '?api-version=2024-05-01';
   const networkVersion = id => id + netVersion;
-  const readToken = tokenCache(async () => cloudRequest('https://login.microsoftonline.com/' + enc(credentials.tenantId) + '/oauth2/v2.0/token', {
+  const readToken = tokenCache(() => dispatch(() => cloudRequest('https://login.microsoftonline.com/' + enc(credentials.tenantId) + '/oauth2/v2.0/token', {
     method: 'POST', fetchImpl, body: new URLSearchParams({ client_id: credentials.clientId, client_secret: credentials.clientSecret,
       grant_type: 'client_credentials', scope: ARM + '/.default' })
-  }));
-  const request = async (path, method, body, includeHeaders) =>
-    cloudRequest(ARM + path, { token: await readToken(), fetchImpl, method, body, includeHeaders });
+  })));
+  const request = async (path, method, body, includeHeaders, beforeMutation) => {
+    const token = await readToken();
+    return dispatch(() => {
+      beforeMutation?.();
+      return cloudRequest(ARM + path, { token, fetchImpl, method, body, includeHeaders });
+    });
+  };
   const list = path => pages(request, path, 'value', data => {
     if (!data.nextLink) return '';
     const link = new URL(data.nextLink);
@@ -198,9 +221,10 @@ function azure(credentials, fetchImpl) {
   function map(vm, addresses = []) {
     const p = vm.properties || {};
     const power = p.instanceView?.statuses?.find(s => s.code?.startsWith('PowerState/'))?.code.split('/')[1];
+    const status = p.provisioningState === 'Succeeded' ? power || 'unknown' : p.provisioningState || 'creating';
     const image = p.storageProfile?.imageReference || {};
     return cloudInstance(vm.name, vm.name, vm.location, p.hardwareProfile?.vmSize || '', [image.publisher, image.offer, image.sku, image.version].filter(Boolean).join(':'),
-      power || (p.provisioningState === 'Succeeded' ? 'unknown' : p.provisioningState || 'creating'), addresses,
+      status, addresses,
       { ...(p.vmId ? { resourceIdentity: p.vmId } : {}) });
   }
   async function instances() {
@@ -217,7 +241,7 @@ function azure(credentials, fetchImpl) {
           const instanceView = await request(vmPath(vm.name) + '/instanceView' + vmVersion);
           vm.properties = { ...vm.properties, instanceView };
         } catch (error) {
-          if (!['missing', 'permission', 'limited'].includes(error.kind)) throw error;
+          if (!['missing', 'permission'].includes(error.kind)) throw error;
         }
       }));
     }
@@ -283,8 +307,10 @@ function azure(credentials, fetchImpl) {
       const regionOnly = items => items.filter(item => item.location === region);
       const [sizes, networks, firewalls] = await Promise.all([
         list(location + '/vmSizes' + vmVersion),
-        list(sub + '/providers/Microsoft.Network/virtualNetworks' + netVersion).catch(() => list(group + '/providers/Microsoft.Network/virtualNetworks' + netVersion)),
-        list(sub + '/providers/Microsoft.Network/networkSecurityGroups' + netVersion).catch(() => list(group + '/providers/Microsoft.Network/networkSecurityGroups' + netVersion))
+        list(sub + '/providers/Microsoft.Network/virtualNetworks' + netVersion)
+          .catch(error => optional(error, () => list(group + '/providers/Microsoft.Network/virtualNetworks' + netVersion))),
+        list(sub + '/providers/Microsoft.Network/networkSecurityGroups' + netVersion)
+          .catch(error => optional(error, () => list(group + '/providers/Microsoft.Network/networkSecurityGroups' + netVersion)))
       ]);
       return { sizes: named(sizes), publishers: named(images),
         networks: regionOnly(networks).flatMap(network => (network.properties?.subnets || []).map(item => ({
@@ -338,7 +364,9 @@ function azure(credentials, fetchImpl) {
       if (vm.operationUsesHttpStatus && !status) return response.status !== 202;
       return status === 'succeeded';
     },
-    action: (vm, action) => request(vmPath(vm.remoteId) + (action === 'delete' ? '' : '/' + ({ start: 'start', stop: 'deallocate', reboot: 'restart' })[action]) + vmVersion, action === 'delete' ? 'DELETE' : 'POST'),
+    action: (vm, action, beforeMutation) => request(vmPath(vm.remoteId)
+      + (action === 'delete' ? '' : '/' + ({ start: 'start', stop: 'deallocate', reboot: 'restart' })[action]) + vmVersion,
+      action === 'delete' ? 'DELETE' : 'POST', undefined, false, beforeMutation),
     cleanupCreate: async vm => {
       if (await findResource(vmPath(vm.name) + vmVersion)) return false;
       if (!await removeUnattached(nicPath(vm.name) + netVersion, vm.name, 'virtualMachine')) return false;
@@ -370,7 +398,7 @@ function tokenCache(load) {
   };
 }
 
-function gcp(credentials, fetchImpl) {
+function gcp(credentials, fetchImpl, dispatch) {
   const p = credentials.serviceAccount;
   const base = '/projects/' + enc(p.project_id), zone = region => base + '/zones/' + enc(region);
   const vmPath = vm => zone(vm.region) + '/instances/' + enc(vm.remoteId);
@@ -382,10 +410,16 @@ function gcp(credentials, fetchImpl) {
     let signed;
     try { signed = createSign('RSA-SHA256').update(assertion).sign(p.private_key, 'base64url'); }
     catch { throw new CloudError(401); }
-    return cloudRequest(TOKEN, { method: 'POST', fetchImpl,
-      body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion: assertion + '.' + signed }) });
+    return dispatch(() => cloudRequest(TOKEN, { method: 'POST', fetchImpl,
+      body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion: assertion + '.' + signed }) }));
   });
-  const request = async (path, method, body) => bearer(COMPUTE, await readToken(), fetchImpl)(path, method, body);
+  const request = async (path, method, body, beforeMutation) => {
+    const token = await readToken();
+    return dispatch(() => {
+      beforeMutation?.();
+      return cloudRequest(COMPUTE + path, { token, method, body, fetchImpl });
+    });
+  };
   const list = (path, map = r => r.items || []) => pages(async url => {
     const data = await request(url);
     return { ...data, rows: map(data) };
@@ -420,7 +454,7 @@ function gcp(credentials, fetchImpl) {
       const [types, networks, subnets, ...imageGroups] = await Promise.all([
         list(zone(region) + '/machineTypes'), list(base + '/global/networks'),
         list(subnetsPath(region)),
-        ...projects.map(project => list('/projects/' + enc(project) + '/global/images').catch(() => []))
+        ...projects.map(project => list('/projects/' + enc(project) + '/global/images').catch(error => optional(error, () => [])))
       ]);
       const images = imageGroups.flatMap((group, index) => group.filter(item => !item.deprecated && item.status === 'READY').map(item => ({
         id: item.selfLink, label: item.name, detail: projects[index], architecture: item.architecture
@@ -463,12 +497,12 @@ function gcp(credentials, fetchImpl) {
       if (op.error?.errors?.length) throw new CloudError(400, op.error.errors[0].code);
       return op.status === 'DONE';
     },
-    action: async (vm, action) => {
+    action: async (vm, action, beforeMutation) => {
       const operation = await request(vmPath(vm) + (action === 'delete' ? '' : '/' + ({ start: 'start', stop: 'stop', reboot: 'reset' })[action]),
-        action === 'delete' ? 'DELETE' : 'POST');
+        action === 'delete' ? 'DELETE' : 'POST', undefined, beforeMutation);
       try { await wait(operation); }
       catch (error) {
-        if (error instanceof CloudError && error.kind === 'limited') error.operationAccepted = true;
+        if (error instanceof CloudError) error.operationAccepted = true;
         throw error;
       }
     },
@@ -484,30 +518,35 @@ function gcp(credentials, fetchImpl) {
         const reserved = await list(base + '/regions/' + enc(region) + '/addresses');
         if (reserved.some(address => address.address === existing.natIP)) throw new CloudError(400, 'rotation_unsupported');
       }
-      beforeMutation?.();
-      if (existing) await wait(await request(path + '/deleteAccessConfig?networkInterface=' + enc(nic.name) + '&accessConfig=' + enc(existing.name), 'POST'));
+      if (existing) await wait(await request(path + '/deleteAccessConfig?networkInterface=' + enc(nic.name) + '&accessConfig=' + enc(existing.name),
+        'POST', undefined, beforeMutation));
       await wait(await request(path + '/addAccessConfig?networkInterface=' + enc(nic.name), 'POST', {
         name: existing?.name || 'External NAT', type: 'ONE_TO_ONE_NAT',
         ...(existing?.networkTier ? { networkTier: existing.networkTier } : {})
-      }));
+      }, existing ? undefined : beforeMutation));
     }
   };
 }
 
-function aws(credentials, defaultRegion) {
+function aws(credentials, defaultRegion, transport, dispatch) {
   let sdk;
   const clients = new Map();
-  const call = async (region, command, input) => {
+  const call = (region, command, input, beforeMutation) => dispatch(async () => {
     sdk ||= await import('@aws-sdk/client-ec2');
     const selected = region || defaultRegion || 'us-east-1';
     if (!/^[a-z]{2}(?:-[a-z0-9]+)+-\d+$/.test(selected)) throw new CloudError(400);
-    if (!clients.has(selected)) clients.set(selected, new sdk.EC2Client({ region: selected, credentials, maxAttempts: 1 }));
+    if (!clients.has(selected)) clients.set(selected, new sdk.EC2Client({
+      region: selected, credentials, maxAttempts: 1,
+      ...(transport ? { requestHandler: { httpsAgent: transport.agent, httpAgent: transport.httpAgent, connectionTimeout: 12000 } } : {})
+    }));
+    beforeMutation?.();
     try {
       return await clients.get(selected).send(new sdk[command + 'Command'](input), { abortSignal: AbortSignal.timeout(12000) });
     } catch (error) {
+      if (error instanceof CloudProxyConnectionError) throw new CloudError(400, 'proxy_connect');
       throw new CloudError(error.$metadata?.httpStatusCode || 0, error.name, error.$response?.headers?.['retry-after']);
     }
-  };
+  });
   const regions = async () => (await call('', 'DescribeRegions', {})).Regions || [];
   const paged = async (region, command, input, field) => pages(async path => {
     const result = await call(region, command, { ...input, ...(path === '-' ? {} : { NextToken: path }) });
@@ -554,7 +593,7 @@ function aws(credentials, defaultRegion) {
       }
       const [sizes, networks, keys, firewalls] = await Promise.all([
         paged(region, 'DescribeInstanceTypeOfferings', { LocationType: 'region', MaxResults: 100 }, 'InstanceTypeOfferings'),
-        paged(region, 'DescribeSubnets', { MaxResults: 100 }, 'Subnets'), call(region, 'DescribeKeyPairs', {}).catch(() => ({})),
+        paged(region, 'DescribeSubnets', { MaxResults: 100 }, 'Subnets'), call(region, 'DescribeKeyPairs', {}).catch(error => optional(error, () => ({}))),
         paged(region, 'DescribeSecurityGroups', { MaxResults: 100 }, 'SecurityGroups')
       ]);
       return { sizes: named(sizes, 'InstanceType'),
@@ -581,7 +620,9 @@ function aws(credentials, defaultRegion) {
       if (!result.Instances?.[0]) throw new CloudError(0);
       return map(result.Instances[0], spec.region);
     },
-    action: (vm, action) => call(vm.region, ({ start: 'StartInstances', stop: 'StopInstances', reboot: 'RebootInstances', delete: 'TerminateInstances' })[action], { InstanceIds: [vm.remoteId] }),
+    action: (vm, action, beforeMutation) => call(vm.region,
+      ({ start: 'StartInstances', stop: 'StopInstances', reboot: 'RebootInstances', delete: 'TerminateInstances' })[action],
+      { InstanceIds: [vm.remoteId] }, beforeMutation),
     rotate: async (vm, beforeMutation) => {
       const current = await call(vm.region, 'DescribeInstances', { InstanceIds: [vm.remoteId] });
       const instance = current.Reservations?.[0]?.Instances?.[0];
@@ -591,15 +632,22 @@ function aws(credentials, defaultRegion) {
         || !instance.PublicIpAddress || instance.NetworkInterfaces?.length !== 1) throw new CloudError(400, 'rotation_unsupported');
       const elastic = await call(vm.region, 'DescribeAddresses', { Filters: [{ Name: 'instance-id', Values: [vm.remoteId] }] });
       if (elastic.Addresses?.length) throw new CloudError(400, 'rotation_unsupported');
-      beforeMutation?.();
-      await call(vm.region, 'StopInstances', { InstanceIds: [vm.remoteId] });
+      await call(vm.region, 'StopInstances', { InstanceIds: [vm.remoteId] }, beforeMutation);
     },
     resumeRotation: vm => call(vm.region, 'StartInstances', { InstanceIds: [vm.remoteId] }),
-    dispose: () => { for (const client of clients.values()) client.destroy(); }
+    dispose: () => {
+      for (const client of clients.values()) client.destroy();
+      transport?.agent.destroy();
+      transport?.httpAgent.destroy();
+    }
   };
 }
 
-export function createCloudProvider(provider, credentials, region, fetchImpl) {
+export function createCloudProvider(provider, credentials, region, fetchImpl, connect, dispatch = direct) {
   const factories = { linode, digitalocean, azure, gcp };
-  return provider === 'aws' ? aws(credentials, region) : factories[provider](credentials, fetchImpl);
+  const transport = connect ? createCloudTransport(connect) : null;
+  if (provider === 'aws') return aws(credentials, region, transport, dispatch);
+  const source = factories[provider](credentials, transport?.fetch || fetchImpl, dispatch);
+  if (transport) source.dispose = () => transport.agent.destroy();
+  return source;
 }

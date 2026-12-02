@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import Database from 'better-sqlite3';
 import { createCloudService } from '../server/cloud/service.js';
-import { CloudError } from '../server/cloud/providers.js';
+import { CloudError, createCloudProvider } from '../server/cloud/providers.js';
 import { cloudRepairAction } from '../shared/cloud-providers.js';
 
 function fixture(t) {
@@ -49,7 +49,10 @@ function fixture(t) {
           instances.get(vm.remoteId).addresses = ['178.128.12.' + serial++, '2001:4860::8888'];
         }
       },
-      action: async (vm, kind) => {
+      action: async (vm, kind, beforeMutation) => {
+        const delay = delays.get(kind + ':' + vm.region);
+        if (delay) await delay;
+        beforeMutation?.();
         actions.push([kind, vm.remoteId]);
         if (outcomes.get('operation:' + vm.region) === 'limited') throw new CloudError(429, '', '60');
         if (kind === 'delete') instances.delete(vm.remoteId);
@@ -82,14 +85,15 @@ function fixture(t) {
     moveClock(ms, activeProbes);
     await cloud.tick();
   }
-  function reports(ok, probeIds = ['p1', 'p2']) {
-    for (const id of probeIds) {
-      const targets = cloud.targets(id);
+  function reports(ok, probeIds = ok ? ['p1'] : ['p1', 'p2']) {
+    const targetsByProbe = probeIds.map(id => cloud.targets(id));
+    for (const [index, id] of probeIds.entries()) {
+      const targets = targetsByProbe[index];
       assert.equal(targets.length, 1);
       const [target] = targets;
       cloud.reports(id, [{
         targetId: target.id, checkMarker: target.checkNowAt, ok, rounds: target.checkRounds, attemptsPerRound: target.attemptsPerRound,
-        roundsCompleted: target.checkRounds, attempts: ok ? 1 : target.checkRounds * target.attemptsPerRound,
+        roundsCompleted: ok ? 1 : target.checkRounds, attempts: ok ? 1 : target.checkRounds * target.attemptsPerRound,
         successfulAddress: ok ? target.address : '', resolvedAddresses: [target.address],
         error: ok ? '' : `${target.checkRounds} rounds x ${target.attemptsPerRound} attempts failed: ${target.checkType === 'ping' ? 'ping failed' : 'timed out'}`
       }]);
@@ -127,7 +131,7 @@ test('queued instances share scheduling slots across accounts even while a cloud
   }
 });
 
-test('rules need confirmation and pool publication needs all fresh assigned probes', async t => {
+test('rules need confirmation and a single fresh Ping success publishes immediately', async t => {
   const f = fixture(t);
   assert.equal(f.cloud.preview(f.rule.id).starts, 1);
   await f.advance();
@@ -138,19 +142,74 @@ test('rules need confirmation and pool publication needs all fresh assigned prob
   assert.equal(f.actions.length, 1);
   assert.equal(f.cloud.targets('unassigned').length, 0);
   const [target] = f.cloud.targets('p1');
+  assert.equal(target.checkRounds, 3);
+  assert.equal(f.rule.interval, 60);
   f.cloud.reports('p1', [{ targetId: target.id, checkMarker: 'old', ok: true, attempts: 1, successfulAddress: target.address }]);
   assert.equal(f.cloud.targets('p1').length, 1);
+  const started = f.cloud.store.get('instances', f.vms()[0].id).check.startedAt;
+  f.moveClock(3000);
   f.reports(true, ['p1']);
-  await f.advance();
-  assert.equal(f.state.ipAssets.length, 0);
-  f.reports(true, ['p2']);
+  assert.deepEqual(f.cloud.targets('p2'), []);
   await f.advance();
   assert.equal(f.state.ipAssets.length, 1);
   assert.equal(f.vms()[0].phase, 'ready');
+  assert.equal(f.vms()[0].due, started + 60000);
   assert.equal(f.cloud.preview(f.rule.id).available, 1);
   assert.ok(f.notices.some(event => event.message.includes('加入备用池')));
   assert.ok(!JSON.stringify(f.cloud.choices()).includes('fake-token'));
   assert.ok(!JSON.stringify(f.vms()).includes('passwordEnc'));
+});
+
+test('an offline Ping probe allows a healthy result but its missing report cannot authorize repair', async t => {
+  const f = fixture(t);
+  f.enable(); await f.beginVerification();
+  const vm = f.vms()[0];
+  f.state.probes[1].status = 'offline';
+  f.reports(true, ['p1']); await f.advance();
+  assert.equal(f.cloud.inspect(vm.id).phase, 'ready');
+  await f.advance(60000);
+  f.reports(false, ['p1']);
+  await f.advance(90000);
+  assert.equal(f.cloud.inspect(vm.id).phase, 'verifying');
+  assert.match(f.cloud.inspect(vm.id).message, /缺报/);
+  assert.deepEqual(f.actions.map(([kind]) => kind), ['create']);
+});
+
+test('a public IP is first probed in the same tick that the instance becomes running', async t => {
+  const f = fixture(t);
+  f.enable(); await f.advance();
+  const vm = f.vms()[0];
+  const remote = f.instances.get(vm.remoteId);
+  remote.status = 'provisioning';
+  await f.advance(6000);
+  assert.equal(f.cloud.inspect(vm.id).phase, 'provisioning');
+  assert.deepEqual(f.cloud.targets('p1'), []);
+  remote.status = 'running';
+  await f.advance(12000);
+  assert.equal(f.cloud.inspect(vm.id).phase, 'verifying');
+  assert.equal(f.cloud.targets('p1')[0].address, vm.addresses[0]);
+  assert.deepEqual(f.actions.map(([kind]) => kind), ['create']);
+  assert.deepEqual(f.state.ipAssets, []);
+});
+
+test('an unfinished cloud creation stays unverified even when the provider reports a running VM', async t => {
+  const f = fixture(t);
+  const factory = f.deps.factory;
+  f.deps.factory = (...args) => {
+    const api = factory(...args);
+    return { ...api, create: async (...spec) => ({ ...await api.create(...spec), cloudOperation: 'create-op' }),
+      creationStatus: async () => false };
+  };
+  const cloud = createCloudService(f.deps);
+  f.enable(); await cloud.tick();
+  const vm = f.vms()[0];
+  f.moveClock(6000); await cloud.tick();
+  assert.equal(cloud.inspect(vm.id).phase, 'provisioning');
+  assert.deepEqual(cloud.targets('p1'), []);
+  f.moveClock(720000); await cloud.tick();
+  assert.equal(cloud.inspect(vm.id).phase, 'uncertain');
+  assert.deepEqual(cloud.targets('p1'), []);
+  assert.deepEqual(f.actions.map(([kind]) => kind), ['create']);
 });
 
 test('a consumed IP remains protected and its pool receives a replacement', async t => {
@@ -219,6 +278,34 @@ test('a rate-limited account is retested after the provider delay even without a
   assert.equal(current().phase, 'online');
 });
 
+test('an account cooldown stops pending catalog calls and survives a proxy edit', async t => {
+  const f = fixture(t);
+  const calls = [];
+  const proxy = { id: 'local-proxy', updatedAt: 'v1' };
+  const cloud = createCloudService({ ...f.deps, getProxy: id => id === proxy.id ? proxy : undefined, connectProxy: async () => {},
+    factory: (provider, credentials, region, _fetch, _connect, dispatch) => createCloudProvider(provider, credentials, region, async url => {
+      const path = new URL(url).pathname;
+      calls.push(path);
+      if (path.endsWith('/regions')) return Response.json({ data: [], pages: 1 });
+      if (path.endsWith('/types')) return Response.json({}, { status: 429, headers: { 'Retry-After': '180' } });
+      return Response.json({});
+    }, undefined, dispatch)
+  });
+  const catalog = cloud.catalog(f.account.id, { region: 'sg-sin-2' });
+  await assert.rejects(catalog, /限流/);
+  assert.deepEqual(calls, ['/v4/regions', '/v4/linode/types']);
+  const changed = cloud.saveAccount({ ...f.account, proxyId: proxy.id }, f.account.id);
+  assert.equal(changed.phase, 'limited');
+  assert.equal(changed.due, f.deps.now() + 180000);
+  await assert.rejects(cloud.discoverAccount({ id: f.account.id, proxyId: '' }), { statusCode: 429 });
+  await assert.rejects(cloud.syncAccount(f.account.id, ''), { statusCode: 429 });
+  assert.equal(calls.length, 2);
+  f.moveClock(180000);
+  await cloud.tick();
+  assert.equal(cloud.list('accounts', {}).items[0].phase, 'online');
+  assert.equal(calls.at(-1), '/v4/profile');
+});
+
 test('a creation limit pauses the account for five minutes, then the enabled rule tries again', async t => {
   const f = fixture(t);
   f.outcomes.set('sg-sin-2', 'limited');
@@ -252,18 +339,45 @@ test('an explicitly rate-limited delete waits for account recovery before retryi
   assert.equal(f.actions.filter(([kind]) => kind === 'delete').length, 2);
 });
 
-test('all rounds must fail twice and an opposite-family DNS reference still blocks deletion', async t => {
+test('all assigned probes must fail every round and an opposite-family DNS reference still blocks deletion', async t => {
   const f = fixture(t);
   f.enable(); await f.beginVerification();
-  f.reports(false); await f.advance();
+  f.reports(false, ['p1']); await f.advance();
   assert.equal(f.actions.length, 1);
-  await f.advance(31000);
-  f.reports(false);
+  assert.equal(f.vms()[0].phase, 'verifying');
+  const [target] = f.cloud.targets('p2');
+  f.cloud.reports('p2', [{ targetId: target.id, checkMarker: target.checkNowAt, ok: false,
+    rounds: 3, attemptsPerRound: 3, roundsCompleted: 2, attempts: 6,
+    resolvedAddresses: [target.address], error: 'ping failed' }]);
+  assert.equal(f.cloud.targets('p2').length, 1);
+  f.reports(false, ['p2']);
   f.state.dnsBindings.push({ id: 'pv6', currentValues: ['2001:4860:0:0:0:0:0:8888'] });
   await f.advance();
   assert.equal(f.vms()[0].phase, 'allocated');
   await f.advance(135000);
   assert.equal(f.actions.some(([kind]) => kind === 'delete'), false);
+});
+
+test('a DNS reference added while a delete is waiting prevents the request', async t => {
+  const f = fixture(t);
+  f.enable(); await f.beginVerification();
+  const vm = f.vms()[0];
+  const { promise, resolve } = Promise.withResolvers();
+  f.delays.set('delete:' + vm.region, promise);
+  assert.equal(f.cloud.act([vm.id], 'delete')[0].ok, true);
+  const inFlight = f.advance();
+  try {
+    for (let attempt = 0; attempt < 5 && !f.cloud.store.get('instances', vm.id).operation?.sent; attempt++) {
+      await Promise.resolve();
+    }
+    assert.equal(f.cloud.store.get('instances', vm.id).operation?.sent, true);
+    f.state.dnsBindings.push({ id: 'binding', currentValues: [vm.addresses[0]] });
+  } finally {
+    resolve();
+    await inFlight;
+  }
+  assert.equal(f.cloud.inspect(vm.id).phase, 'allocated');
+  assert.deepEqual(f.actions.map(([kind]) => kind), ['create']);
 });
 
 test('repair depends on the provider, the rule address family and the rotation limit', () => {
@@ -296,8 +410,6 @@ test('offline probes cannot produce destructive results and queued work is held'
   const f = fixture(t);
   f.enable(); await f.beginVerification();
   f.reports(false); await f.advance();
-  await f.advance(31000);
-  f.reports(false); await f.advance();
   assert.equal(f.vms()[0].phase, 'deleting');
   f.state.probes[0].status = 'offline';
   await f.advance(125000);
@@ -318,7 +430,6 @@ test('automatic deletion is blocked when the same cloud resource name points to 
   f.enable(); await f.beginVerification();
   const { id, remoteId } = f.vms()[0];
   f.reports(false); await f.advance();
-  await f.advance(31000); f.reports(false); await f.advance();
   f.instances.get(remoteId).resourceIdentity = 'replacement-id';
   await f.advance(121000);
   assert.equal(f.cloud.inspect(id).phase, 'held');
@@ -333,13 +444,15 @@ test('a Linode with an unreachable IP is rebuilt before SSH initialization and a
   const original = f.vms()[0];
   assert.equal(f.initializations.length, 0);
   f.reports(false); await f.advance();
-  assert.equal(f.cloud.inspect(original.id).phase, 'verifying');
-  await f.advance(31000);
-  f.reports(false); await f.advance();
   assert.equal(f.cloud.inspect(original.id).phase, 'deleting');
   assert.equal(f.initializations.length, 0);
   assert.equal(f.state.ipAssets.length, 0);
-  await f.advance(121000);
+  await f.advance(30000);
+  assert.deepEqual(f.actions.map(([kind]) => kind), ['create']);
+  await f.advance(91000);
+  await f.advance(9000);
+  await f.advance(16000);
+  await f.advance(10000);
   await f.advance();
   const replacement = f.vms().find(vm => vm.id !== original.id);
   assert.ok(f.actions.some(([kind, id]) => kind === 'delete' && id === original.remoteId));
@@ -440,7 +553,6 @@ test('a successful IPv4 rotation still requires the new address to pass before r
   f.enable(); await f.beginVerification();
   const original = f.vms()[0];
   f.reports(false); await f.advance();
-  await f.advance(31000); f.reports(false); await f.advance();
   assert.equal(f.cloud.inspect(original.id).phase, 'rotating');
   await f.advance(121000); await f.advance(9000); await f.advance(); await f.advance();
   const [target] = f.cloud.targets('p1');
@@ -460,7 +572,6 @@ test('a new DNS reference during cloud rotation preflight cancels the mutation',
   f.enable(); await f.beginVerification();
   const vm = f.vms()[0];
   f.reports(false); await f.advance();
-  await f.advance(31000); f.reports(false); await f.advance();
   const { promise, resolve } = Promise.withResolvers();
   f.delays.set('rotate:' + vm.region, promise);
   const inFlight = f.advance(121000);
@@ -520,7 +631,6 @@ test('only a definite unsupported preflight allows a refused rotation to fall ba
     f.enable(); await f.beginVerification();
     const original = f.vms()[0];
     f.reports(false); await f.advance();
-    await f.advance(31000); f.reports(false); await f.advance();
     await f.advance(121000);
     assert.equal(f.cloud.inspect(original.id).phase, expected);
     assert.ok(!f.actions.some(([kind]) => kind === 'delete'));
@@ -536,11 +646,9 @@ test('a cloud rotation that returns the same IP falls back to rebuilding after r
   f.enable(); await f.beginVerification();
   const original = f.vms()[0];
   f.reports(false); await f.advance();
-  await f.advance(31000); f.reports(false); await f.advance();
   await f.advance(121000); await f.advance(61000); await f.advance();
   assert.equal(f.cloud.targets('p1')[0]?.address, original.addresses[0]);
   f.reports(false); await f.advance();
-  await f.advance(31000); f.reports(false); await f.advance();
   assert.equal(f.cloud.inspect(original.id).phase, 'deleting');
   assert.deepEqual(f.actions.map(([kind]) => kind), ['create', 'rotate']);
 });
@@ -636,6 +744,47 @@ test('cloud account validation rejects bundled credentials and duplicate tokens'
   const count = f.cloud.choices().accounts.length;
   await f.cloud.discoverAccount({ provider: 'linode', credentials: { token: 'only-test' } });
   assert.equal(f.cloud.choices().accounts.length, count);
+});
+
+test('cloud account proxies are isolated, follow proxy edits, and never fall back to a direct connection', async t => {
+  const f = fixture(t);
+  const connections = [];
+  const proxies = new Map([
+    ['proxy-a', { id: 'proxy-a', name: 'A', type: 'http', updatedAt: 'a1', passwordEnc: 'fixture-secret' }],
+    ['proxy-b', { id: 'proxy-b', name: 'B', type: 'socks5', updatedAt: 'b1' }]
+  ]);
+  f.state.proxies = [...proxies.values()];
+  const cloud = createCloudService({ ...f.deps, getProxy: id => proxies.get(id),
+    connectProxy: async proxy => connections.push(proxy.updatedAt),
+    factory: (_provider, _credentials, _region, _fetch, connect) => ({
+      test: async () => { if (connect) await connect('api.linode.com', 443); else connections.push('direct'); },
+      catalogs: async () => {
+        if (connect) await connect('api.linode.com', 443);
+        return { regions: [] };
+      }
+    })
+  });
+  assert.throws(() => cloud.saveAccount({ ...f.account, proxyId: 'unknown' }, f.account.id), /代理不存在/);
+  const a = cloud.saveAccount({ ...f.account, proxyId: 'proxy-a' }, f.account.id);
+  const b = cloud.saveAccount({ provider: 'linode', name: 'B', credentials: { token: 'fixture-b' }, proxyId: 'proxy-b' });
+  const direct = cloud.saveAccount({ provider: 'linode', name: '直连', credentials: { token: 'fixture-direct' } });
+  assert.equal(direct.proxyId, '');
+  await cloud.testAccount(a.id);
+  await cloud.testAccount(b.id);
+  await cloud.testAccount(direct.id);
+  await cloud.discoverAccount({ id: a.id, proxyId: 'proxy-b' });
+  await cloud.catalog(a.id, {});
+  proxies.set('proxy-a', { ...proxies.get('proxy-a'), updatedAt: 'a2' });
+  await cloud.catalog(a.id, {});
+  assert.deepEqual(connections, ['a1', 'b1', 'direct', 'b1', 'a1', 'a2']);
+  assert.ok(!JSON.stringify(cloud.choices()).includes('fixture-secret'));
+  proxies.delete('proxy-a');
+  assert.equal((await cloud.testAccount(a.id)).phase, 'proxy_error');
+  await assert.rejects(() => cloud.catalog(a.id, {}), /代理已删除/);
+  assert.equal(connections.length, 6);
+  cloud.saveAccount({ ...a, proxyId: '' }, a.id);
+  assert.equal((await cloud.testAccount(a.id)).phase, 'online');
+  assert.equal(connections.at(-1), 'direct');
 });
 
 test('key-only providers can create without a user-supplied SSH key', async t => {

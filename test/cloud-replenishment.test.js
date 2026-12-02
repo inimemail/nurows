@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { generateKeyPairSync } from 'node:crypto';
 import test from 'node:test';
+import { EC2Client } from '@aws-sdk/client-ec2';
 import Database from 'better-sqlite3';
 import { createCloudService } from '../server/cloud/service.js';
 import { CloudError, createCloudProvider } from '../server/cloud/providers.js';
@@ -288,6 +290,7 @@ test('an account cooldown stops pending catalog calls and survives a proxy edit'
       calls.push(path);
       if (path.endsWith('/regions')) return Response.json({ data: [], pages: 1 });
       if (path.endsWith('/types')) return Response.json({}, { status: 429, headers: { 'Retry-After': '180' } });
+      if (path.endsWith('/instances')) return Response.json({ data: [] });
       return Response.json({});
     }, undefined, dispatch)
   });
@@ -303,7 +306,7 @@ test('an account cooldown stops pending catalog calls and survives a proxy edit'
   f.moveClock(180000);
   await cloud.tick();
   assert.equal(cloud.list('accounts', {}).items[0].phase, 'online');
-  assert.equal(calls.at(-1), '/v4/profile');
+  assert.equal(calls.at(-1), '/v4/linode/instances');
 });
 
 test('a creation limit pauses the account for five minutes, then the enabled rule tries again', async t => {
@@ -744,6 +747,105 @@ test('cloud account validation rejects bundled credentials and duplicate tokens'
   const count = f.cloud.choices().accounts.length;
   await f.cloud.discoverAccount({ provider: 'linode', credentials: { token: 'only-test' } });
   assert.equal(f.cloud.choices().accounts.length, count);
+  assert.equal(f.cloud.accountToken(f.account.id), 'fake-token');
+  assert.equal(Object.hasOwn(f.cloud.list('accounts', {}).items[0], 'token'), false);
+});
+
+test('Linode verification distinguishes rejected tokens, permissions and connectivity without opening an instance', async t => {
+  const f = fixture(t);
+  let upstream = 200;
+  const cloud = createCloudService({ ...f.deps,
+    factory: (provider, credentials, region, _fetch, connect, dispatch) => createCloudProvider(provider, credentials, region, async (url, request) => {
+      assert.equal(new URL(url).pathname, '/v4/linode/instances');
+      assert.equal(request.method, 'GET');
+      assert.equal(request.headers.Authorization, 'Bearer fixture-verification');
+      if (upstream === 0) throw new Error('test network failure');
+      return Response.json(upstream === 200 ? { data: [] } : { errors: [{ reason: 'fixture-upstream-error' }] }, { status: upstream });
+    }, connect, dispatch)
+  });
+  const input = { provider: 'linode', credentials: { token: 'fixture-verification' } };
+  assert.deepEqual(await cloud.discoverAccount(input), { ok: true });
+  for (const [status, message] of [[401, /凭证无效或已过期/], [403, /检查 Token 的 Linodes 权限和账号角色/], [0, /检查服务器网络/]]) {
+    upstream = status;
+    await assert.rejects(() => cloud.discoverAccount(input), { statusCode: 424, message });
+  }
+});
+
+test('unsaved DigitalOcean, AWS, Azure and GCP accounts verify against their read-only endpoints', async t => {
+  const f = fixture(t);
+  const subscriptionId = '00000000-0000-4000-8000-000000000001';
+  const tenantId = '00000000-0000-4000-8000-000000000002';
+  const clientId = '00000000-0000-4000-8000-000000000003';
+  const calls = [];
+  let restrictedAzure = false;
+  const cloud = createCloudService({ ...f.deps,
+    factory: (provider, credentials, region, _fetch, connect, dispatch) => createCloudProvider(provider, credentials, region, async (url, request) => {
+      const { hostname, pathname, searchParams } = new URL(url);
+      calls.push([hostname, pathname, request.method]);
+      if (['login.microsoftonline.com', 'oauth2.googleapis.com'].includes(hostname)) {
+        assert.equal(request.method, 'POST');
+        return Response.json({ access_token: 'fixture-oauth' });
+      }
+      assert.equal(request.method, 'GET');
+      if (hostname === 'api.digitalocean.com') {
+        assert.equal(pathname, '/v2/droplets');
+        assert.equal(searchParams.get('per_page'), '1');
+        assert.equal(request.headers.Authorization, 'Bearer do-fixture');
+        return Response.json({ droplets: [] });
+      }
+      assert.equal(request.headers.Authorization, 'Bearer fixture-oauth');
+      if (hostname === 'compute.googleapis.com') {
+        assert.equal(pathname, '/compute/v1/projects/fixture-project/zones');
+        return Response.json({ kind: 'compute#zoneList' });
+      }
+      assert.equal(hostname, 'management.azure.com');
+      if (pathname === '/subscriptions') return restrictedAzure ? Response.json({}, { status: 403 }) : Response.json({ value: [{ subscriptionId, state: 'Enabled', displayName: 'Fixture' }] });
+      if (pathname === `/subscriptions/${subscriptionId}/resourcegroups`) return restrictedAzure ? Response.json({}, { status: 403 }) : Response.json({ value: [{ name: 'fixture-rg' }] });
+      assert.equal(pathname, `/subscriptions/${subscriptionId}/resourceGroups/fixture-rg`);
+      return Response.json({ name: 'fixture-rg' });
+    }, connect, dispatch)
+  });
+  const ec2 = t.mock.method(EC2Client.prototype, 'send', async function (command) {
+    assert.equal(command.constructor.name, 'DescribeRegionsCommand');
+    assert.equal(await this.config.region(), 'us-east-1');
+    return { Regions: [{ RegionName: 'us-east-1' }] };
+  });
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });
+  const azure = { provider: 'azure', credentials: { tenantId, clientId, clientSecret: 'azure-fixture' } };
+  assert.deepEqual(await cloud.discoverAccount({ provider: 'digitalocean', credentials: { token: 'do-fixture' } }), { ok: true });
+  assert.deepEqual(await cloud.discoverAccount({ provider: 'aws', credentials: { accessKeyId: 'AKIAFIXTURE', secretAccessKey: 'fixture' } }), { regions: [{ id: 'us-east-1', label: 'us-east-1' }] });
+  assert.equal(ec2.mock.callCount(), 1);
+  const directory = await cloud.discoverAccount(azure);
+  assert.equal(directory.selectedSubscription, subscriptionId);
+  assert.deepEqual(directory.resourceGroups, [{ id: 'fixture-rg', label: 'fixture-rg' }]);
+  restrictedAzure = true;
+  const scoped = { ...azure, credentials: { ...azure.credentials, subscriptionId, resourceGroup: 'fixture-rg' } };
+  const restricted = await cloud.discoverAccount(scoped);
+  assert.deepEqual(restricted.resourceGroups, directory.resourceGroups);
+  assert.equal(restricted.selectedResourceGroup, 'fixture-rg');
+  const saved = cloud.saveAccount({ ...scoped, name: 'Azure' });
+  assert.throws(() => cloud.saveAccount({ ...saved, credentials: { subscriptionId: clientId, resourceGroup: '' } }, saved.id), /资源组/);
+  assert.deepEqual(await cloud.discoverAccount({ provider: 'gcp', credentials: { serviceAccount: { project_id: 'fixture-project', client_email: 'user@example.invalid', private_key: privateKey } } }), { ok: true });
+  assert.equal(calls.filter(([, path]) => path.endsWith('/resourceGroups/fixture-rg')).length, 1);
+});
+
+test('rule defaults depend on the primary provider and an empty daily cap allows more creations', t => {
+  const f = fixture(t);
+  const config = { ...f.rule, target: undefined, dailyLimit: undefined };
+  const linode = f.cloud.saveRule(config);
+  assert.equal(linode.target, 4);
+  assert.equal(linode.dailyLimit, null);
+  const digitalOcean = f.cloud.saveAccount({ provider: 'digitalocean', name: 'DO', credentials: { token: 'fixture-do' } });
+  const other = { ...config, profiles: [{ ...config.profiles[0], accountId: digitalOcean.id }] };
+  assert.throws(() => f.cloud.saveRule(other), /请填写要保持的备用机台数/);
+  assert.equal(f.cloud.saveRule({ ...other, target: '3' }).target, 3);
+  const limited = f.cloud.saveRule({ ...linode, dailyLimit: '2' }, linode.id);
+  for (let n = 0; n < 7; n++) f.cloud.store.save('events', { id: 'creation-' + n, ruleId: linode.id, phase: 'creating', created: f.deps.now() });
+  assert.equal(f.cloud.preview(linode.id).starts, 0);
+  assert.match(f.cloud.preview(linode.id).reason, /每日创建上限/);
+  assert.equal(f.cloud.saveRule({ ...limited, dailyLimit: '' }, limited.id).dailyLimit, null);
+  assert.equal(f.cloud.preview(linode.id).attempts, 7);
+  assert.equal(f.cloud.preview(linode.id).starts, 1);
 });
 
 test('cloud account proxies are isolated, follow proxy edits, and never fall back to a direct connection', async t => {

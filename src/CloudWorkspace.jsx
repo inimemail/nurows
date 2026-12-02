@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, CircleAlert, Cloud, Copy, Database, History, Layers, Plus, RefreshCw, Server, ShieldCheck, X } from 'lucide-react';
+import { Activity, CircleAlert, Cloud, Copy, Database, Eye, EyeOff, History, Layers, Plus, RefreshCw, Server, ShieldCheck, X } from 'lucide-react';
 import { startPolling } from '../shared/polling.js';
-import { CLOUD_NETWORK, CLOUD_PROVIDERS, CLOUD_STATES, DEFAULT_CLOUD_CHECK_INTERVAL, MAX_CLOUD_RULE_ACCOUNTS, cloudRepairAction } from '../shared/cloud-providers.js';
+import { CLOUD_NETWORK, CLOUD_PROVIDERS, CLOUD_STATES, DEFAULT_CLOUD_CHECK_INTERVAL, DEFAULT_LINODE_RULE_TARGET, MAX_CLOUD_RULE_ACCOUNTS, cloudRepairAction } from '../shared/cloud-providers.js';
 import { copyNoteText } from './note-clipboard.js';
 import { readWorkspaceLocation, saveWorkspaceLocation } from './workspace-location.js';
 import Select from './CloudSelect.jsx';
@@ -23,7 +23,7 @@ const ACTIONS = [['start', '开机'], ['stop', '关机'], ['reboot', '重启'], 
 const newAccount = provider => ({ name: '', provider: provider || 'linode', region: '', proxyId: '', maxInstances: 6, enabled: true, credentials: {}, botIds: [] });
 const newSpec = () => ({ size: '', image: '', network: '', firewall: '', keyName: '', sshKey: '', username: '', ipv6: false, autoPassword: true, password: '' });
 const newProfile = accountId => ({ accountId, regions: [], spec: newSpec() });
-const newRule = accountId => ({ name: '', poolId: '', family: 4, target: 3, port: 22, interval: DEFAULT_CLOUD_CHECK_INTERVAL, parallel: 1, dailyLimit: 6, rotationLimit: 1,
+const newRule = accountId => ({ name: '', poolId: '', family: 4, port: 22, interval: DEFAULT_CLOUD_CHECK_INTERVAL, parallel: 1, dailyLimit: '', rotationLimit: 1,
   targetMode: 'instances', checkType: 'ping', timeout: 5, checkRounds: 3, attemptsPerRound: 3, failuresRequired: 2,
   repair: 'rotate', taskId: '', profiles: [newProfile(accountId || '')], probeIds: [], botIds: [] });
 const editRule = item => ({ ...item, targetMode: item.targetMode ?? 'inventory', checkType: item.checkType ?? 'tcp',
@@ -199,6 +199,10 @@ export default function CloudWorkspace({ api, toast, Dialog, username, search = 
     });
   }
   const closeEditor = () => { if (!busy) setEditor(null); };
+  const openAccountToken = () => {
+    setFormError('');
+    setCredential({ kind: 'token', accountId: editor.value.id, input: '', value: '' });
+  };
 
   return <CatalogCache.Provider value={catalogCache}><section className="ops-workspace cloud-workspace">
     <header className="surface ops-header cloud-header">
@@ -221,7 +225,7 @@ export default function CloudWorkspace({ api, toast, Dialog, username, search = 
             <Select label="虚拟机状态" hideLabel value={instanceStatus} none="全部状态" items={Object.entries(CLOUD_STATES).filter(([key]) => ['creating', 'provisioning', 'initializing', 'verifying', 'running', 'ready', 'allocated', 'waiting_release', 'held', 'stopped', 'uncertain', 'unhealthy', 'deleting', 'rotating', 'deleted'].includes(key)).map(([id, name]) => ({ id, name }))} onChange={value => { setInstanceStatus(value); resetPage(); }} />
           </>}
           {section === 'accounts' && <button className="ghost" onClick={() => openEditor({ kind: 'import', value: { json: '', provider: provider || 'linode' } })}>批量导入</button>}
-          {actionLabel && <button className="primary" onClick={() => openEditor({ kind: section, value: section === 'accounts' ? newAccount(provider) : section === 'rules' ? newRule(choices.accounts[0]?.id) : {
+          {actionLabel && <button className="primary" onClick={() => openEditor({ kind: section, value: section === 'accounts' ? newAccount(provider) : section === 'rules' ? newRule(filterOptions[0]?.id) : {
             accountId: accountFilter || filterOptions[0]?.id || '', quantity: 1, name: '', region: '', spec: newSpec()
           } })}><Plus size={16} />{actionLabel}</button>}
         </div>
@@ -314,7 +318,7 @@ export default function CloudWorkspace({ api, toast, Dialog, username, search = 
         const response = await request('/accounts/' + editor.value.id + '/sync', 'POST', { region: editor.value.region });
         toast('已同步 ' + response.synced + ' 台实例'); setEditor(null);
       }); else saveEditor(); }}>
-        {editor.kind === 'accounts' && <AccountForm value={editor.value} patch={patch} bots={choices.bots} proxies={choices.proxies || []} api={api} />}
+        {editor.kind === 'accounts' && <AccountForm value={editor.value} patch={patch} bots={choices.bots} proxies={choices.proxies || []} api={api} onViewToken={openAccountToken} />}
         {editor.kind === 'rules' && <RuleForm value={editor.value} patch={patch} choices={choices} api={api} />}
         {editor.kind === 'instances' && <InstanceForm value={editor.value} patch={patch} accounts={choices.accounts} api={api} />}
         {editor.kind === 'sync' && <><p>{editor.value.name}</p>{editor.value.provider === 'aws' && <SyncRegion value={editor.value} patch={patch} api={api} />}</>}
@@ -325,7 +329,7 @@ export default function CloudWorkspace({ api, toast, Dialog, username, search = 
             : '粘贴 JSON 数组，每条填写 name 和 credentials，可选 provider、region、maxInstances'}</span>
             <textarea rows={8} autoComplete="off" spellCheck={false} placeholder={'[{"name":"账号一","credentials":{"token":"本地填入"}}]'} value={editor.value.json} onChange={e => patch({ json: e.target.value })} required /></label>
         </>}
-        {formError && <p className="auth-error" role="alert">{formError}</p>}
+        {!credential && formError && <p className="auth-error" role="alert">{formError}</p>}
       </form>
     </Dialog>}
 
@@ -363,13 +367,15 @@ export default function CloudWorkspace({ api, toast, Dialog, username, search = 
     {result && <Dialog title={result.title} wide onClose={() => setResult(null)}>
       <div className="cloud-detail">{result.content || <ul className="cloud-confirm-list">{result.rows.map((row, index) => <li key={index}>{row.label} · {row.message}</li>)}</ul>}</div>
     </Dialog>}
-    {credential && <Dialog title={credential.kind === 'private-key' ? '实例连接私钥' : '实例密码'} onClose={() => setCredential(null)}>
+    {credential && <Dialog title={credential.kind === 'token' ? '查看已保存的 API Token' : credential.kind === 'private-key' ? '实例连接私钥' : '实例密码'}
+      onClose={() => { if (!busy) { setCredential(null); setFormError(''); } }}>
       <form className="cloud-form" onSubmit={e => { e.preventDefault(); run(async () => {
-        const response = await request('/instances/' + details.id + '/' + credential.kind, 'POST', { password: credential.input });
-        setCredential({ ...credential, input: '', value: response.privateKey || response.password });
+        const path = credential.kind === 'token' ? '/accounts/' + credential.accountId + '/token' : '/instances/' + details.id + '/' + credential.kind;
+        const response = await request(path, 'POST', { password: credential.input });
+        setCredential({ ...credential, input: '', value: response.token || response.privateKey || response.password });
       }, false); }}>
         {credential.value ? <>{credential.kind === 'private-key' ? <textarea rows={6} readOnly aria-label="实例连接私钥" value={credential.value} />
-          : <input readOnly aria-label="实例连接凭证" value={credential.value} />}<button type="button" className="ghost" onClick={() => copy(credential.value)}>复制凭证</button></>
+          : <input readOnly aria-label={credential.kind === 'token' ? '已保存的 API Token' : '实例连接凭证'} value={credential.value} />}<button type="button" className="ghost" onClick={() => copy(credential.value)}>复制凭证</button></>
           : <><Input label="验证面板密码" type="password" autoComplete="current-password" required value={credential.input} onChange={input => setCredential({ ...credential, input, value: '' })} /><button className="primary" disabled={busy}>验证</button></>}
         {formError && <p className="auth-error" role="alert">{formError}</p>}
       </form>
@@ -405,8 +411,12 @@ function Checklist({ label, items, value, onChange, empty = '暂无可选项' })
   return <fieldset className="cloud-checklist"><legend>{label}</legend>{items.length ? items.map(item => <Toggle key={item.id} label={item.name}
     checked={value.includes(item.id)} onChange={checked => onChange(checked ? [...value, item.id] : value.filter(id => id !== item.id))} />) : <small>{empty}</small>}</fieldset>;
 }
-function AccountForm({ value, patch, bots, proxies, api }) {
+function AccountForm({ value, patch, bots, proxies, api, onViewToken }) {
   const meta = CLOUD_PROVIDERS[value.provider];
+  const [showToken, setShowToken] = useState(false);
+  const [manualAzureScope, setManualAzureScope] = useState(false);
+  const hasSavedToken = Boolean(value.id && !value.credentials.token);
+  const tokenAction = hasSavedToken ? '查看已保存的 API Token' : showToken ? '隐藏 API Token' : '显示输入的 API Token';
   const [options, setOptions] = useState({});
   const [notice, setNotice] = useState('');
   const [pending, setPending] = useState(false);
@@ -427,12 +437,21 @@ function AccountForm({ value, patch, bots, proxies, api }) {
       });
       if (controller.signal.aborted) return;
       setOptions(result);
-      if (next.provider === 'azure' && !next.credentials?.subscriptionId && result.selectedSubscription) {
-        patch({ credentials: { ...current.current.credentials, subscriptionId: result.selectedSubscription } });
+      if (next.provider === 'azure' && result.selectedSubscription) {
+        const credentials = current.current.credentials;
+        patch({ credentials: { ...credentials, subscriptionId: credentials.subscriptionId || result.selectedSubscription,
+          resourceGroup: credentials.resourceGroup || result.selectedResourceGroup || '' } });
       }
-      setNotice(next.provider === 'azure' ? '已同步 Azure 订阅和资源组' : '凭证验证通过');
+      const text = next.provider === 'azure' ? result.resourceGroups?.length ? '已读取 Azure 资源组' : '请选择订阅或填写资源组来验证访问权限'
+        : next.provider === 'linode' || next.provider === 'digitalocean' ? 'Token 验证通过，可以读取实例' : '凭证验证通过';
+      setNotice({ text });
     } catch (error) {
-      if (!controller.signal.aborted) { setNotice(error.message); setOptions({}); }
+      if (!controller.signal.aborted) {
+        const text = !error.status ? '无法连接面板，请检查网络后重试'
+          : error.message === '请求失败' ? `验证请求未返回详细结果（HTTP ${error.status}），请检查面板网关或服务日志` : error.message;
+        setNotice({ text, error: true });
+        setOptions({});
+      }
     } finally { if (!controller.signal.aborted) setPending(false); }
   }
 
@@ -442,7 +461,8 @@ function AccountForm({ value, patch, bots, proxies, api }) {
     setPending(false);
     setNotice('');
     patch({ credentials: { ...value.credentials, [id]: next,
-      ...(value.provider === 'azure' && ['tenantId', 'clientId', 'clientSecret'].includes(id) ? { subscriptionId: '', resourceGroup: '' } : {}) } });
+      ...(value.provider === 'azure' && ['tenantId', 'clientId', 'clientSecret', 'subscriptionId'].includes(id) ? { resourceGroup: '' } : {}),
+      ...(value.provider === 'azure' && ['tenantId', 'clientId', 'clientSecret'].includes(id) ? { subscriptionId: '' } : {}) } });
   }
   function selectSubscription(subscriptionId) {
     const credentials = { ...value.credentials, subscriptionId, resourceGroup: '' };
@@ -457,7 +477,8 @@ function AccountForm({ value, patch, bots, proxies, api }) {
       <div className="cloud-form-grid">
         {value.id ? <div className="cloud-field"><span>云厂商</span><strong>{meta.label}</strong></div>
           : <Select label="云厂商" value={value.provider} onChange={provider => {
-            request.current?.abort(); setOptions({}); setPending(false); setNotice('');
+            request.current?.abort(); setOptions({}); setPending(false); setNotice(''); setShowToken(false);
+            setManualAzureScope(false);
             patch({ provider, credentials: {}, region: '' });
           }} items={PROVIDERS} />}
         <Input label="账号名称" required value={value.name} onChange={name => patch({ name })} maxLength={120} placeholder="例如 Linode 新加坡" />
@@ -473,30 +494,48 @@ function AccountForm({ value, patch, bots, proxies, api }) {
     </section>
     <section className="cloud-section">
       <h3>{value.provider === 'linode' || value.provider === 'digitalocean' ? 'API Token' : '云账号凭证'}</h3>
-      <p>{value.id ? '凭证留空可沿用已保存的内容。' : value.provider === 'linode' || value.provider === 'digitalocean' ? '填云平台生成的 API Token 即可。' : '填入云平台生成的凭证后，可以先验证。'}</p>
+      <p>{value.provider === 'linode' ? '填写个人 API Token。自动开机和回收需要 Linodes 读写权限。'
+        : value.provider === 'digitalocean' ? '填写云平台生成的 API Token。' : '填入云平台生成的凭证后，可以先验证。'}</p>
       <div className="cloud-form-grid">
         {meta.credentials.filter(([id]) => !['subscriptionId', 'resourceGroup'].includes(id)).map(([id, name]) => id === 'serviceAccount'
           ? <label key={id} className="cloud-field cloud-span"><span>{name}</span><textarea rows={5} spellCheck={false} autoComplete="off" required={!value.id}
             value={value.credentials[id] || ''} onChange={event => changeCredential(id, event.target.value)} /></label>
+          : id === 'token' ? <div className="cloud-field" key={id}>
+            <label htmlFor="cloud-account-token">{name}</label>
+            <div className="cloud-token-field password-field">
+              <input id="cloud-account-token" type={showToken ? 'text' : 'password'} required={!value.id} autoComplete="off" spellCheck={false} autoCapitalize="off"
+                value={value.credentials.token || ''} placeholder={value.id ? '留空沿用已保存的 Token' : undefined} onChange={event => changeCredential(id, event.target.value)} />
+              <button type="button" className="ghost icon-button password-toggle" aria-label={tokenAction}
+                title={tokenAction} onClick={() => hasSavedToken ? onViewToken() : setShowToken(visible => !visible)}>
+                {showToken && !hasSavedToken ? <EyeOff size={16} /> : <Eye size={16} />}
+              </button>
+            </div>
+          </div>
           : <Input key={id} label={name} value={value.credentials[id]} required={!value.id && id !== 'sessionToken'} type={/secret|token/i.test(id) ? 'password' : 'text'}
             autoComplete="off" onChange={data => changeCredential(id, data)} />)}
-        {value.provider === 'azure' && <>
+        {value.provider === 'azure' && (manualAzureScope ? <>
+          <Input label="Azure 订阅 ID" value={value.credentials.subscriptionId} required={!value.id} onChange={subscriptionId => changeCredential('subscriptionId', subscriptionId)} />
+          <Input label="Azure 资源组名称" value={value.credentials.resourceGroup} required={!value.id} onChange={resourceGroup => changeCredential('resourceGroup', resourceGroup)} />
+        </> : <>
           <Select label="Azure 订阅" value={value.credentials.subscriptionId || ''} items={options.subscriptions} required
             placeholder={value.id ? '沿用已保存订阅' : '先读取 Azure 订阅'} onChange={selectSubscription} />
           <Select label="Azure 资源组" value={value.credentials.resourceGroup || ''} items={options.resourceGroups} required
             placeholder={value.id ? '沿用已保存资源组' : '先选择订阅'} onChange={resourceGroup => patch({ credentials: { ...value.credentials, resourceGroup } })} />
-        </>}
+        </>)}
         {value.provider === 'aws' && <Select label="AWS 默认区域" value={value.region} items={options.regions}
           placeholder={pending ? '正在读取…' : '默认 us-east-1，可验证后选择'} onChange={region => patch({ region })} />}
       </div>
       <div className="cloud-actions">
         <button type="button" className="ghost" disabled={pending} onClick={() => discover()}>
-          <ShieldCheck size={15} />{pending ? '正在读取…' : value.provider === 'azure' ? '读取 Azure 订阅' : '验证凭证'}
+          <ShieldCheck size={15} />{pending ? '正在读取…' : value.provider === 'azure' && !manualAzureScope ? '读取 Azure 订阅' : '验证凭证'}
         </button>
-        {notice && <span role="status" className="cloud-catalog-status">{notice}</span>}
+        {value.provider === 'azure' && <button type="button" className="ghost" onClick={() => setManualAzureScope(value => !value)}>
+          {manualAzureScope ? '从列表选择' : '手动填写订阅和资源组'}
+        </button>}
+        {notice && <span role={notice.error ? 'alert' : 'status'} className={notice.error ? 'auth-error' : 'cloud-catalog-status'}>{notice.text}</span>}
       </div>
     </section>
-    <details className="cloud-form-advanced">
+    <details className="cloud-form-advanced" open>
       <summary>托管上限与告警</summary>
       <div className="cloud-form cloud-advanced-fields">
         <Input label="账号托管实例上限" type="number" min={1} max={100} required value={value.maxInstances} onChange={maxInstances => patch({ maxInstances })} />
@@ -574,6 +613,8 @@ function RuleForm({ value, patch, choices, api }) {
   const remainingAccounts = MAX_CLOUD_RULE_ACCOUNTS - configuredAccounts.length;
   const selectedAccounts = pickedAccounts.filter(id => availableAccounts.some(account => account.id === id)).slice(0, remainingAccounts);
   const pool = choices.pools.find(item => item.id === value.poolId);
+  const primaryProvider = choices.accounts.find(account => account.id === value.profiles[0]?.accountId)?.provider;
+  const defaultTarget = value.targetMode === 'instances' && primaryProvider === 'linode' ? DEFAULT_LINODE_RULE_TARGET : '';
   const ping = value.checkType === 'ping';
   const canRotate = Number(value.family) === 4 && value.profiles.some(profile => CLOUD_NETWORK[choices.accounts.find(account => account.id === profile.accountId)?.provider]?.rotation);
   const failureLabel = canRotate ? '支持时先换 IPv4，再重建' : '回收故障备用机并重建';
@@ -592,7 +633,7 @@ function RuleForm({ value, patch, choices, api }) {
       <h3>保持备用机</h3>
       <div className="cloud-form-grid">
         <Input label="规则名称" required value={value.name} onChange={name => patch({ name })} />
-        <Input label={value.targetMode === 'inventory' ? '目标可分配 IP 数' : '保持几台可用备用机'} required type="number" min={1} max={100} value={value.target} onChange={target => patch({ target })} />
+        <Input label={value.targetMode === 'inventory' ? '目标可分配 IP 数' : '保持几台可用备用机'} required type="number" min={1} max={100} value={value.target ?? defaultTarget} onChange={target => patch({ target })} />
         <Select label="通过检测后加入" required placeholder="请选择备用 IP 池" value={value.poolId} items={choices.pools} onChange={poolId => patch({ poolId, probeIds: [] })} />
         <Select label="地址类型" value={value.family} onChange={family => patch({ family: Number(family) })} items={[{ id: 4, name: 'IPv4' }, { id: 6, name: 'IPv6' }]} />
       </div>
@@ -670,7 +711,7 @@ function RuleForm({ value, patch, choices, api }) {
         <Select label="目标统计" value={value.targetMode} onChange={targetMode => patch({ targetMode })}
           items={[{ id: 'instances', name: '按本规则的可用备用机' }, { id: 'inventory', name: '按整个池的可分配 IP' }]} />
         <Input label="同时补机上限" min={1} max={5} type="number" value={value.parallel} onChange={parallel => patch({ parallel })} />
-        <Input label="每日创建次数上限" min={1} max={100} type="number" value={value.dailyLimit} onChange={dailyLimit => patch({ dailyLimit })} />
+        <Input label="每日创建次数上限" min={1} max={100} type="number" placeholder="留空不限" value={value.dailyLimit} onChange={dailyLimit => patch({ dailyLimit })} />
         <Input label="估算月费上限（USD，可选）" type="number" min={0} step="0.01" value={value.monthlyBudget} onChange={monthlyBudget => patch({ monthlyBudget })} />
         <Select label="首次检测通过后执行的初始化任务" value={value.taskId} none="无需初始化任务" onChange={taskId => patch({ taskId })} items={choices.tasks} />
       </div>

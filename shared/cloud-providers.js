@@ -1,5 +1,6 @@
 export const MAX_CLOUD_RULE_ACCOUNTS = 10;
 export const DEFAULT_CLOUD_CHECK_INTERVAL = 60;
+export const DEFAULT_LINODE_RULE_TARGET = 4;
 
 export const CLOUD_NETWORK = {
   linode: { ipv6: 'default', rotation: '', note: '新机通常自带公网 IPv6，地址以云端分配结果为准。' },

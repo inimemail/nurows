@@ -31,7 +31,8 @@ export function accountCredentials(provider, input, old = {}, { discovery = fals
       } catch { fail('GCP 服务账号 JSON 私钥格式无效'); }
       continue;
     }
-    const value = text(input?.[key], 4000) || old[key];
+    const changedSubscription = provider === 'azure' && key === 'resourceGroup' && result.subscriptionId !== old.subscriptionId;
+    const value = text(input?.[key], 4000) || (changedSubscription ? undefined : old[key]);
     if (!value && key !== 'sessionToken' && !(discovery && provider === 'azure' && ['subscriptionId', 'resourceGroup'].includes(key))) fail('请填写' + label);
     if (key === 'token' && (!/^[A-Za-z0-9._-]+$/.test(value || '') || value.includes('---'))) fail('API Token 格式无效，请只填 Token');
     if (value && !(key === 'sessionToken' && input?.clearSessionToken === true)) result[key] = value;

@@ -133,7 +133,10 @@ function linode(credentials, fetchImpl, dispatch) {
     });
   const map = vm => cloudInstance(vm.id, vm.label, vm.region, vm.type, vm.image, vm.status, [...(vm.ipv4 || []), vm.ipv6]);
   return {
-    test: () => request('/profile'),
+    test: async () => {
+      const result = await request('/linode/instances?page_size=25&page=1');
+      if (!Array.isArray(result.data)) throw new CloudError(0);
+    },
     get: async vm => map(await request('/linode/instances/' + enc(vm.remoteId))),
     list: async () => (await list('/linode/instances')).map(map),
     catalogs: async region => {
@@ -167,7 +170,10 @@ function digitalocean(credentials, fetchImpl, dispatch) {
   const map = vm => cloudInstance(vm?.id, vm?.name, vm?.region?.slug, vm?.size_slug, vm?.image?.slug || vm?.image?.id, vm?.status,
     [...(vm?.networks?.v4 || []), ...(vm?.networks?.v6 || [])].filter(ip => ip.type === 'public').map(ip => ip.ip_address));
   return {
-    test: () => request('/account'),
+    test: async () => {
+      const result = await request('/droplets?per_page=1&page=1');
+      if (!Array.isArray(result.droplets)) throw new CloudError(0);
+    },
     get: async vm => map((await request('/droplets/' + enc(vm.remoteId))).droplet),
     list: async () => (await list('/droplets', 'droplets')).map(map),
     catalogs: async region => {
@@ -285,11 +291,24 @@ function azure(credentials, fetchImpl, dispatch) {
   return {
     test: () => request(group + '?api-version=2021-04-01'),
     accountOptions: async () => {
-      const subscriptions = await list('/subscriptions?api-version=2022-12-01');
+      const { subscriptionId, resourceGroup } = credentials;
+      const subscriptions = await list('/subscriptions?api-version=2022-12-01').catch(error => {
+        if (subscriptionId && resourceGroup && error.kind === 'permission') return [];
+        throw error;
+      });
       const enabled = subscriptions.filter(item => item.state === 'Enabled');
-      const selectedSubscription = credentials.subscriptionId || (enabled.length === 1 ? enabled[0].subscriptionId : '');
-      const resourceGroups = selectedSubscription ? await list('/subscriptions/' + enc(selectedSubscription) + '/resourcegroups?api-version=2021-04-01') : [];
-      return { subscriptions: choices(enabled, 'subscriptionId', 'displayName'), selectedSubscription,
+      const selectedSubscription = subscriptionId || (enabled.length === 1 ? enabled[0].subscriptionId : '');
+      let resourceGroups = selectedSubscription ? await list('/subscriptions/' + enc(selectedSubscription) + '/resourcegroups?api-version=2021-04-01').catch(error => {
+        if (resourceGroup && error.kind === 'permission') return [];
+        throw error;
+      }) : [];
+      if (subscriptionId && resourceGroup && !resourceGroups.some(item => item.name?.toLowerCase() === resourceGroup.toLowerCase())) {
+        resourceGroups = [...resourceGroups, await request(group + '?api-version=2021-04-01')];
+      }
+      if (subscriptionId && resourceGroup && !enabled.some(item => item.subscriptionId.toLowerCase() === subscriptionId.toLowerCase())) {
+        enabled.push({ subscriptionId });
+      }
+      return { subscriptions: choices(enabled, 'subscriptionId', 'displayName'), selectedSubscription, selectedResourceGroup: resourceGroup || '',
         resourceGroups: named(resourceGroups) };
     },
     get: getInstance,
@@ -439,7 +458,10 @@ function gcp(credentials, fetchImpl, dispatch) {
     if (op?.status !== 'DONE') throw new CloudError(0);
   }
   return {
-    test: () => request(base + '/zones?maxResults=1'),
+    test: async () => {
+      const result = await request(base + '/zones?maxResults=1');
+      if (!Array.isArray(result.items) && result.kind !== 'compute#zoneList') throw new CloudError(0);
+    },
     get: async vm => map(await request(vmPath(vm))),
     list: async () => (await list(base + '/aggregated/instances?returnPartialSuccess=true', r => {
       if (!r.items && r.kind !== 'compute#instanceAggregatedList') throw new CloudError(0);
@@ -548,6 +570,7 @@ function aws(credentials, defaultRegion, transport, dispatch) {
     }
   });
   const regions = async () => (await call('', 'DescribeRegions', {})).Regions || [];
+  const regionOptions = async () => ({ regions: named(await regions(), 'RegionName') });
   const paged = async (region, command, input, field) => pages(async path => {
     const result = await call(region, command, { ...input, ...(path === '-' ? {} : { NextToken: path }) });
     return { ...result, [field]: result[field] ?? [] };
@@ -559,6 +582,7 @@ function aws(credentials, defaultRegion, transport, dispatch) {
     ])], { ...(vm.ClientToken ? { createToken: vm.ClientToken } : {}) });
   return {
     test: regions,
+    accountOptions: regionOptions,
     findCreated: async vm => {
       const rows = await paged(vm.region, 'DescribeInstances', {
         Filters: [{ Name: 'client-token', Values: [vm.id] }], MaxResults: 100
@@ -574,7 +598,7 @@ function aws(credentials, defaultRegion, transport, dispatch) {
     },
     list: async region => (await paged(region || defaultRegion, 'DescribeInstances', { Filters: [{ Name: 'instance-state-name', Values: ['pending', 'running', 'stopping', 'stopped', 'shutting-down'] }], MaxResults: 100 }, 'Reservations')).flatMap(r => r.Instances || []).map(vm => map(vm, region || defaultRegion)),
     catalogs: async (region, spec = {}) => {
-      if (!region) return { regions: named(await regions(), 'RegionName') };
+      if (!region) return regionOptions();
       if (spec.imageSource) {
         const sources = { amazon: 'amazon', debian: '136693071363', ubuntu: '099720109477', custom: 'self' };
         const owner = sources[spec.imageSource];

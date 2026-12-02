@@ -1,7 +1,7 @@
 import net from 'node:net';
 import { generateKeyPair, randomBytes, randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
-import { CLOUD_NETWORK, CLOUD_PROVIDERS, DEFAULT_CLOUD_CHECK_INTERVAL, MAX_CLOUD_RULE_ACCOUNTS, cloudRepairAction } from '../../shared/cloud-providers.js';
+import { CLOUD_NETWORK, CLOUD_PROVIDERS, DEFAULT_CLOUD_CHECK_INTERVAL, DEFAULT_LINODE_RULE_TARGET, MAX_CLOUD_RULE_ACCOUNTS, cloudRepairAction } from '../../shared/cloud-providers.js';
 import { availableIpAddresses, lookupIpUsage, IP_USAGE_KEYS } from '../ip-usage-lookup.js';
 import { ACTIVE_INCIDENT_STATES } from '../orchestration.js';
 import { CloudError, createCloudProvider } from './providers.js';
@@ -80,7 +80,7 @@ export function createCloudService(deps) {
   const proxyVersion = proxy => proxy ? proxy.id + ':' + proxy.updatedAt : '';
   function createClient(provider, credentials, region, proxy, account) {
     const version = proxyVersion(proxy);
-    const dispatch = account && (task => {
+    const dispatch = account ? task => {
       const request = (accountRequests.get(account.id) || Promise.resolve()).then(async () => {
         const current = store.get('accounts', account.id);
         if (!current || current.credentialVersion !== account.credentialVersion || current.enabled !== account.enabled) {
@@ -107,7 +107,7 @@ export function createCloudService(deps) {
       return request.finally(() => {
         if (accountRequests.get(account.id) === queue) accountRequests.delete(account.id);
       });
-    });
+    } : undefined;
     return factory(provider, credentials, region, undefined,
       proxy ? (host, port) => deps.connectProxy(proxy, host, port) : undefined, dispatch);
   }
@@ -259,15 +259,19 @@ export function createCloudService(deps) {
     if (!Number.isFinite(monthlyBudget) || monthlyBudget < 0 || monthlyBudget > 100000) fail('月费预算格式不正确');
     if (monthlyBudget && profiles.some(profile => !profile.monthlyPrice)) fail('启用月费预算时，请填写每个账号的单台月费估值');
     const checkType = input.checkType === 'tcp' || input.checkType === undefined && old && old.checkType !== 'ping' ? 'tcp' : 'ping';
+    const targetMode = input.targetMode === 'inventory' || input.targetMode === undefined && old && old.targetMode !== 'instances' ? 'inventory' : 'instances';
+    const target = input.target ?? old?.target;
+    const defaultTarget = targetMode === 'instances' && get('accounts', profiles[0].accountId).provider === 'linode' ? DEFAULT_LINODE_RULE_TARGET : undefined;
+    if (target === '' || target === undefined && defaultTarget === undefined) fail(targetMode === 'inventory' ? '请填写目标可分配 IP 数' : '请填写要保持的备用机台数');
+    const dailyLimit = input.dailyLimit === undefined ? old?.dailyLimit : input.dailyLimit;
     return {
       ...old, id: old?.id || randomUUID(), name: required(input.name, '规则名称', 120), poolId: pool.id, family,
       profiles, probeIds, taskId, monthlyBudget, botIds: listIds(input.botIds).slice(0, 30),
-      target: integer(input.target, 3, 1, 100), port: integer(input.port, 22, 1, 65535),
-      targetMode: input.targetMode === 'inventory' || input.targetMode === undefined && old && old.targetMode !== 'instances' ? 'inventory' : 'instances',
+      target: integer(target, defaultTarget, 1, 100), port: integer(input.port, 22, 1, 65535), targetMode,
       checkType, timeout: integer(input.timeout, 5, 1, 30), checkRounds: integer(input.checkRounds, 3, 1, 10),
       attemptsPerRound: integer(input.attemptsPerRound, checkType === 'ping' ? 3 : 2, 1, 10),
       failuresRequired: integer(input.failuresRequired, 2, 2, 5),
-      parallel: integer(input.parallel, 1, 1, 5), dailyLimit: integer(input.dailyLimit, 6, 1, 100),
+      parallel: integer(input.parallel, 1, 1, 5), dailyLimit: dailyLimit == null || dailyLimit === '' ? null : integer(dailyLimit, undefined, 1, 100),
       rotationLimit: integer(input.rotationLimit, 1, 0, 10),
       interval: integer(input.interval ?? old?.interval, DEFAULT_CLOUD_CHECK_INTERVAL, 60, 86400),
       repair: input.repair === 'rebuild' ? 'rebuild' : input.repair === 'notify' ? 'notify' : 'rotate',
@@ -320,6 +324,7 @@ export function createCloudService(deps) {
     const today = new Date(now() + 8 * 60 * MINUTE);
     today.setUTCHours(0, 0, 0, 0);
     const attempts = store.countCreated(rule.id, today.getTime() - 8 * 60 * MINUTE);
+    const remainingToday = rule.dailyLimit == null ? Infinity : rule.dailyLimit - attempts;
     const accounts = new Map(rule.profiles.map(profile => {
       const account = store.get('accounts', profile.accountId);
       return [profile.accountId, account ? { ...account, ...accountState(account),
@@ -337,7 +342,7 @@ export function createCloudService(deps) {
     });
     const shortage = Math.max(0, rule.target - available - pending);
     const reason = !pool ? '目标备用池已删除' : pool.enabled === false ? '目标备用池已停用' : !probes.length ? '没有符合条件的在线探针'
-      : !shortage ? '' : attempts >= rule.dailyLimit ? '已达每日创建上限'
+      : !shortage ? '' : remainingToday <= 0 ? '已达每日创建上限'
       : routes.some(route => route.usable) ? '' : [...accounts.values()].some(account => account?.enabled && (account.proxyMissing || account.phase === 'proxy_error'))
         ? '云账号代理不可用，等待恢复'
       : [...accounts.values()].some(account => account?.phase === 'limited' && account.enabled)
@@ -346,7 +351,7 @@ export function createCloudService(deps) {
       active: jobs.some(vm => PENDING.has(vm.phase) && vm.phase !== 'uncertain' && !vm.monitoring),
       targetMode: isMachineTarget ? 'instances' : 'inventory',
       reservedMonthly, monthlyBudget: rule.monthlyBudget || 0,
-      starts: reason ? 0 : Math.max(0, Math.min(shortage, rule.parallel - pending, rule.dailyLimit - attempts)) };
+      starts: reason ? 0 : Math.max(0, Math.min(shortage, rule.parallel - pending, remainingToday)) };
   }
 
   function setRuleEnabled(rule, enabled) {
@@ -1175,9 +1180,13 @@ export function createCloudService(deps) {
       source = createClient(provider, credentials, text(input.region, 80) || undefined, proxy, old);
       if (source.accountOptions) return await source.accountOptions();
       await source.test();
-      return provider === 'aws' ? await source.catalogs('') : { ok: true };
+      return { ok: true };
     } catch (error) {
-      fail(publicError(error), delayError(error) === 'limited' ? 429 : 502);
+      const kind = delayError(error);
+      const message = kind === 'uncertain' ? '面板未能从云 API 获取有效响应，请检查服务器网络或所选代理'
+        : provider === 'linode' && kind === 'permission' ? 'Linode 拒绝读取实例，请检查 Token 的 Linodes 权限和账号角色'
+          : publicError(error);
+      fail(message, kind === 'limited' ? 429 : 424);
     } finally { source?.dispose?.(); }
   }
 
@@ -1236,6 +1245,13 @@ export function createCloudService(deps) {
 
   return {
     store, tick, targets, reports, observeTargetFailures, choices, saveAccount, removeAccount, testAccount, syncAccount, catalog, discoverAccount,
+    accountToken(id) {
+      const account = get('accounts', id);
+      if (!['linode', 'digitalocean'].includes(account.provider)) fail('此账号没有 API Token', 404);
+      const { token } = JSON.parse(deps.decrypt(account.credentialsEnc));
+      if (!token) fail('此账号没有 API Token', 404);
+      return token;
+    },
     list(section, query) {
       if (!['accounts', 'rules', 'instances', 'events'].includes(section)) fail('未知列表', 404);
       const live = section === 'instances' && !['deleted', 'failed', 'missing'].includes(query.status);

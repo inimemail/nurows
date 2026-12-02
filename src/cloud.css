@@ -170,6 +170,8 @@
   font-size: 12px;
 }
 .cloud-field > :is(input, select, textarea) { width: 100%; min-width: 0; }
+.cloud-token-field input { width: 100%; min-width: 0; padding-inline-end: 46px; }
+.cloud-token-field .password-toggle { width: 34px; min-width: 34px; height: 34px; min-height: 34px; }
 .cloud-field strong { padding-block: 8px; color: var(--text-strong); }
 .cloud-span { grid-column: 1 / -1; }
 .cloud-form-panel, .cloud-checklist {
@@ -373,6 +375,8 @@
   .cloud-editor-dialog .cloud-section, .cloud-editor-dialog .cloud-form-panel { padding: 11px; gap: 11px; }
   .cloud-form .cloud-field > :is(input,textarea), .cloud-detail .cloud-field > input { font-size: 16px; }
   .cloud-form .cloud-field > input { min-height: 44px; }
+  .cloud-token-field input { min-height: 44px; padding-inline-end: 54px; font-size: 16px; }
+  .cloud-token-field .password-toggle { right: 2px; width: 44px; min-width: 44px; height: 44px; min-height: 44px; }
   .cloud-form .cloud-toggle { min-height: 36px; }
 }
 @media (max-width: 380px) {

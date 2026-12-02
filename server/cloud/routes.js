@@ -26,6 +26,11 @@ export function registerCloudRoutes(app, cloud, { verifyPassword, sessionValid }
     cloud.removeAccount(req.params.id);
   });
   route('post', '/accounts/:id/test', req => cloud.testAccount(req.params.id));
+  route('post', '/accounts/:id/token', async req => {
+    await verifyPassword(req);
+    if (!sessionValid(req)) fail('登录已失效，请重新登录', 401);
+    return { token: cloud.accountToken(req.params.id) };
+  });
   route('post', '/accounts/:id/sync', req => cloud.syncAccount(req.params.id, req.body.region));
   route('get', '/accounts/:id/catalog', req => cloud.catalog(req.params.id, req.query));
   route('post', '/accounts/test', async req => {

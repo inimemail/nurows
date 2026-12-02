@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
-import { Activity, ChevronDown, CircleAlert, Cloud, Copy, Database, Eye, EyeOff, History, Layers, Plus, RefreshCw, Search, Server, ShieldCheck, X } from 'lucide-react';
+import { Activity, Check, ChevronDown, CircleAlert, Cloud, Copy, Database, Eye, EyeOff, History, Layers, Plus, RefreshCw, Search, Server, ShieldCheck, X } from 'lucide-react';
 import { startPolling } from '../shared/polling.js';
 import { CLOUD_INSTANCE_ACTIONS as ACTIONS, CLOUD_NETWORK, CLOUD_PROVIDERS, CLOUD_STATES, DEFAULT_CLOUD_CHECK_INTERVAL, DEFAULT_LINODE_RULE_TARGET,
   MAX_CLOUD_RULE_ACCOUNTS, MAX_CLOUD_RULE_REGIONS, cloudInstanceActionReason, cloudRepairAction } from '../shared/cloud-providers.js';
@@ -238,6 +238,7 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
   const patch = update => setEditor(previous => ({ ...previous, value: { ...previous.value, ...update } }));
   const rows = data?.items || [];
   const picked = rows.filter(row => selected.includes(row.id));
+  const hasRowResult = section === 'accounts' || section === 'instances';
   const title = sections.find(([key]) => key === section)?.[1];
   const actionLabel = { rules: '新建规则', accounts: '添加账号', instances: '创建实例' }[section];
   const filterOptions = choices.accounts.filter(item => !provider || item.provider === provider);
@@ -270,7 +271,10 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
     </nav>
     <div className="surface ops-content cloud-content">
       <div className="ops-content-head cloud-list-head">
-        <div><strong>{title}</strong><span>{data ? '共 ' + data.total + ' 项' : '正在读取…'}</span></div>
+        <div className="cloud-list-title">
+          <strong>{title}</strong>
+          <span>{data ? '共 ' + data.total + ' 项' : '正在读取…'}</span>
+        </div>
         <div className="ops-content-actions cloud-actions">
           {section === 'events' && <button type="button" className="ghost danger-text-button" disabled={busy || !data?.total || query !== search}
             onClick={clearRunHistory}>清理记录</button>}
@@ -314,7 +318,13 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
           : [item.accountName, item.ruleName, item.region, when(item.created)].filter(Boolean).join(' · ');
         const rowName = section === 'events' ? item.message : item.name;
         const cooling = section === 'accounts' && item.phase === 'limited' && item.due > Date.now();
-        return <article className="cloud-row" key={item.id}>
+        const phase = item.enabled === false ? 'disabled' : section === 'instances' ? instanceBadgePhase(item) : item.phase;
+        const accountTone = section === 'accounts' ? badgeTone(phase) : undefined;
+        const retry = section === 'accounts' && item.enabled && item.phase === 'limited'
+          ? cooling ? '预计重试 ' + when(item.due) : '等待自动重试'
+          : '';
+        const rowClass = 'cloud-row' + (hasRowResult ? ' cloud-row-with-result' : '') + (section === 'accounts' ? ' cloud-account-row' : '');
+        return <article className={rowClass} key={item.id}>
           <div className="cloud-row-main">
             {['accounts', 'instances'].includes(section) && <input type="checkbox" aria-label={'选择 ' + item.name} checked={selected.includes(item.id)} onChange={() => setSelected(prev => prev.includes(item.id) ? prev.filter(id => id !== item.id) : [...prev, item.id])} />}
             {section === 'rules' ? <div className="cloud-rule-info">
@@ -329,19 +339,17 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
             </div> : <div><strong>{rowName}</strong><span>{secondary}</span>
               {section === 'instances' && <small>{item.addresses.join(' / ') || '等待公网地址'} {item.held ? '· 已保留' : item.ruleId ? '· 自动托管' : item.managed ? '· 手动创建' : '· 云端同步'}
                 {item.addressInUse && ' · 公网 IP 已占用'}</small>}
-              {item.message && section !== 'events' && <small>{item.message}</small>}
               {section === 'events' && <small>{[item.name, item.addresses.join(' / '), item.notification && item.notification !== 'skipped' ? 'TG ' + stateName(item.notification) : ''].filter(Boolean).join(' · ')}</small>}
             </div>}
           </div>
+          {section === 'accounts' && <RowResult label={item.message} note={retry} tone={accountTone}
+            icon={accountTone === 'good' ? Check : accountTone === 'bad' ? CircleAlert : undefined} />}
+          {section === 'instances' && <InstanceCheckStatus instance={item} />}
           <div className="cloud-row-state">
-            <Badge phase={item.enabled === false ? 'disabled' : section === 'instances' ? instanceBadgePhase(item) : item.phase} />
-            {section === 'accounts' && item.enabled && item.phase === 'limited' && <small>
-              {cooling ? '预计重试 ' + when(item.due) : '等待自动重试'}
-            </small>}
+            <Badge phase={phase} />
             {section === 'rules' && <div className="cloud-stock"><b>{item.plan.available}/{item.target}</b> {item.plan.targetMode === 'instances' ? '台可用' : '个可分配 IP'}
               {item.plan.waitingForSynced > 0 && ` · 同步实例待验收 ${item.plan.waitingForSynced}`}
               {item.plan.pending > (item.plan.waitingForSynced || 0) && ` · ${item.enabled ? '待处理' : '暂停待处理'} ${item.plan.pending - (item.plan.waitingForSynced || 0)}`}</div>}
-            {section === 'instances' && item.healthProbes ? <small>探针 {item.healthReports}/{item.healthProbes}</small> : null}
           </div>
           <div className="cloud-row-actions">
             {section === 'accounts' && <>
@@ -448,6 +456,27 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
   </section></CatalogCache.Provider>;
 }
 
+function InstanceCheckStatus({ instance }) {
+  const { message, phase, healthReports = 0, healthProbes } = instance;
+  if (phase === 'unhealthy') {
+    return <RowResult label="验收失败" detail={message} icon={CircleAlert} tone="bad" />;
+  }
+  if (healthProbes) {
+    return <RowResult label={`探针 ${healthReports}/${healthProbes}`} detail={message} icon={Activity} />;
+  }
+  if (['ready', 'in_service'].includes(phase) && message?.includes('验收通过')) {
+    return <RowResult label="验收通过" detail={message} icon={Check} tone="good" />;
+  }
+  return <RowResult label={message} detail={message} compact />;
+}
+
+function RowResult({ label, detail, icon: Icon, tone, compact, note }) {
+  return <div className="cloud-row-result" data-tone={tone} data-compact={compact || undefined} title={detail || undefined}>
+    {label && <>{Icon && <Icon size={14} aria-hidden="true" />}<span>{label}</span></>}
+    {note && <small>{note}</small>}
+  </div>;
+}
+
 function InstanceDetails({ instance, busy, onCopy, onAction, onManage, onCredential, onTerminal }) {
   const { usage, adoptRules = [], addresses, ruleName } = instance;
   const protectedAddress = usage.used;
@@ -499,11 +528,14 @@ function InstanceDetails({ instance, busy, onCopy, onAction, onManage, onCredent
   </div>;
 }
 
-function Badge({ phase }) {
-  const tone = ['online', 'ready', 'running', 'success'].includes(phase) ? 'good'
+function badgeTone(phase) {
+  return ['online', 'ready', 'running', 'success'].includes(phase) ? 'good'
     : ['bad_credentials', 'permission', 'failed', 'unhealthy', 'proxy_error', 'error'].includes(phase) ? 'bad'
       : ['stopped', 'disabled', 'deleted', 'missing', 'unknown'].includes(phase) ? 'muted' : 'pending';
-  return <span className={'cloud-badge ' + tone}>{stateName(phase)}</span>;
+}
+
+function Badge({ phase }) {
+  return <span className={'cloud-badge ' + badgeTone(phase)}>{stateName(phase)}</span>;
 }
 function DialogStatus({ label, error, onRetry }) {
   return <div className="cloud-dialog-status" role={error ? 'alert' : 'status'}>

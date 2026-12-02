@@ -265,6 +265,7 @@ test('an unfinished cloud creation stays unverified even when the provider repor
 
 test('a consumed IP remains protected and its pool receives a replacement', async t => {
   const f = fixture(t);
+  f.cloud.saveRule({ ...f.rule, targetMode: 'inventory' }, f.rule.id);
   f.enable(); await f.beginVerification(); f.reports(true); await f.advance();
   const vm = f.vms()[0];
   const [address] = vm.addresses;
@@ -281,6 +282,7 @@ test('a consumed IP remains protected and its pool receives a replacement', asyn
 
 test('sync adopts a matching running instance while preserving DNS references and manual opt-outs', async t => {
   const f = fixture(t);
+  f.cloud.saveRule({ ...f.rule, targetMode: 'inventory' }, f.rule.id);
   for (const [id, address, region] of [['idle', '178.128.12.11', 'sg-sin-2'], ['live', '178.128.12.12', 'sg-sin-2']]) {
     f.instances.set(id, { remoteId: id, resourceIdentity: id, name: id, region, status: 'running', addresses: [address] });
   }
@@ -335,6 +337,57 @@ test('enabling after syncing four existing instances verifies them before creati
   assert.equal(f.cloud.preview(f.rule.id).available, 4);
   assert.equal(f.cloud.inspect('queued-before-sync').phase, 'failed');
   assert.deepEqual(f.actions, []);
+});
+
+test('an already enabled machine rule counts four synced DNS-bound instances before sending a queued creation', async t => {
+  const f = fixture(t);
+  f.cloud.saveAccount({ ...f.account, maxInstances: 1 }, f.account.id);
+  f.cloud.saveRule({ ...f.rule, target: 4 }, f.rule.id);
+  for (const [index, region] of ['jp-tyo-3', 'ap-south', 'br-gru', 'us-ord'].entries()) {
+    const id = 'live-' + index, address = '178.128.12.' + (index + 1);
+    f.instances.set(id, { remoteId: id, name: id, region, status: 'running', addresses: [address] });
+    f.state.dnsBindings.push({ id, currentValues: [address] });
+  }
+  await f.cloud.syncAccount(f.account.id);
+  const rule = f.cloud.store.get('rules', f.rule.id);
+  f.cloud.store.save('rules', { ...rule, enabled: true, phase: 'online', due: f.deps.now() + 30000 });
+  f.cloud.store.save('instances', { id: 'queued-before-upgrade', provider: 'linode', accountId: f.account.id, ruleId: f.rule.id,
+    phase: 'creating', status: 'unknown', managed: true, due: f.deps.now() - 1, created: f.deps.now(), addresses: [],
+    region: 'jp-tyo-3', name: 'queued-before-upgrade', spec: f.rule.profiles[0].spec });
+  await f.advance();
+  for (let n = 0; n < 4; n++) await f.advance(1000);
+  assert.equal(f.cloud.preview(f.rule.id).waitingForSynced, 4);
+  const targets = f.cloud.targets('p1');
+  assert.equal(targets.length, 4);
+  f.cloud.reports('p1', targets.map(target => ({ targetId: target.id, checkMarker: target.checkNowAt, ok: true,
+    attempts: 1, successfulAddress: target.address, resolvedAddresses: [target.address] })));
+  for (let n = 0; n < 4; n++) await f.advance(1000);
+  await f.advance(30000);
+  assert.equal(f.cloud.preview(f.rule.id).available, 4);
+  assert.equal(f.cloud.preview(f.rule.id).monitored, 4);
+  assert.equal(f.cloud.inspect('queued-before-upgrade').phase, 'failed');
+  assert.deepEqual(f.state.ipAssets, []);
+  assert.equal(f.cloud.act([f.vms()[0].id], 'delete')[0].ok, false);
+  assert.deepEqual(f.actions, []);
+});
+
+test('a DNS-bound instance that fails rechecking drops out of the machine count and stays protected', async t => {
+  const f = fixture(t);
+  const remoteId = 'dns-live', address = '178.128.12.70';
+  f.instances.set(remoteId, { remoteId, name: remoteId, region: 'br-gru', status: 'running', addresses: [address] });
+  f.state.dnsBindings.push({ id: remoteId, currentValues: [address] });
+  f.enable();
+  assert.deepEqual(await f.cloud.syncAccount(f.account.id), { synced: 1, adopted: 1 });
+  await f.advance();
+  f.reports(true); await f.advance();
+  assert.equal(f.cloud.preview(f.rule.id).available, 1);
+  await f.advance(61000);
+  f.reports(false); await f.advance();
+  assert.equal(f.cloud.preview(f.rule.id).available, 0);
+  await f.advance(11000);
+  assert.deepEqual(f.actions.map(([kind]) => kind), ['create']);
+  assert.equal(f.instances.has(remoteId), true);
+  assert.deepEqual(f.state.ipAssets, []);
 });
 
 test('a synced instance outside the creation regions is retained if it fails acceptance', async t => {

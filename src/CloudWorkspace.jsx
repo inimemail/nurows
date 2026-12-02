@@ -266,7 +266,7 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
             <Select label="账号" hideLabel value={accountFilter} none="全部账号" items={filterOptions} onChange={value => { setAccountFilter(value); resetPage(); }} />
             <Select label="区域" hideLabel value={regionFilter} none="全部区域" items={choices.regions || []}
               onChange={value => { setRegionFilter(value); resetPage(); }} />
-            <Select label="虚拟机状态" hideLabel value={instanceStatus} none="全部状态" items={Object.entries(CLOUD_STATES).filter(([key]) => ['creating', 'provisioning', 'awaiting_verification', 'initializing', 'verifying', 'running', 'ready', 'allocated', 'waiting_release', 'held', 'stopped', 'uncertain', 'unhealthy', 'deleting', 'rotating', 'deleted'].includes(key)).map(([id, name]) => ({ id, name }))} onChange={value => { setInstanceStatus(value); resetPage(); }} />
+            <Select label="虚拟机状态" hideLabel value={instanceStatus} none="全部状态" items={Object.entries(CLOUD_STATES).filter(([key]) => ['creating', 'provisioning', 'awaiting_verification', 'initializing', 'verifying', 'running', 'ready', 'in_service', 'allocated', 'waiting_release', 'held', 'stopped', 'uncertain', 'unhealthy', 'deleting', 'rotating', 'deleted'].includes(key)).map(([id, name]) => ({ id, name }))} onChange={value => { setInstanceStatus(value); resetPage(); }} />
           </>}
           {section === 'accounts' && <button className="ghost" onClick={() => openEditor({ kind: 'import', value: { json: '', provider: provider || 'linode' } })}>批量导入</button>}
           {actionLabel && <button className="primary" onClick={() => openEditor({ kind: section, value: section === 'accounts' ? newAccount(provider) : section === 'rules' ? newRule(filterOptions[0]?.id) : {
@@ -313,7 +313,7 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
               {item.plan.reason ? <small className="cloud-rule-reason"><CircleAlert size={13} aria-hidden="true" />{item.plan.reason}</small>
                 : (item.message || item.regions) && <small>{item.message || item.regions}</small>}
             </div> : <div><strong>{rowName}</strong><span>{secondary}</span>
-              {section === 'instances' && <small>{item.addresses.join(' / ') || '等待公网地址'} {item.held ? '· 已保留' : item.ruleId ? '· 自动托管' : item.managed ? '· 手动创建' : '· 云端同步'}
+              {section === 'instances' && <small>{item.addresses.join(' / ') || '等待公网地址'} {item.held ? '· 已保留' : item.observationOnly ? '· 仅探针监测' : item.ruleId ? '· 自动托管' : item.managed ? '· 手动创建' : '· 云端同步'}
                 {item.addressInUse && ' · 公网 IP 已占用'}</small>}
               {item.message && section !== 'events' && <small>{item.message}</small>}
               {section === 'events' && <small>{[item.name, item.addresses.join(' / '), item.notification && item.notification !== 'skipped' ? 'TG ' + stateName(item.notification) : ''].filter(Boolean).join(' · ')}</small>}
@@ -325,6 +325,7 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
               {cooling ? '预计重试 ' + when(item.due) : '等待自动重试'}
             </small>}
             {section === 'rules' && <div className="cloud-stock"><b>{item.plan.available}/{item.target}</b> {item.plan.targetMode === 'instances' ? '台可用' : '个可分配 IP'}
+              {item.plan.monitored > 0 && ` · 其中 ${item.plan.monitored} 台仅监测`}
               {item.plan.waitingForSynced > 0 && ` · 同步实例待验收 ${item.plan.waitingForSynced}`}
               {item.plan.pending > (item.plan.waitingForSynced || 0) && ` · ${item.enabled ? '待处理' : '暂停待处理'} ${item.plan.pending - (item.plan.waitingForSynced || 0)}`}</div>}
             {section === 'instances' && item.healthProbes ? <small>探针 {item.healthReports}/{item.healthProbes}</small> : null}
@@ -464,7 +465,7 @@ function InstanceDetails({ instance, busy, onCopy, onAction, onManage, onCredent
         {adoptRules.length === 1 && <button type="button" className="ghost" disabled={busy} onClick={() => onManage('adopt', adoptRules[0].id)}>纳入 {adoptRules[0].name}</button>}
         {instance.canCancel && <button type="button" className="ghost" disabled={busy} onClick={() => onManage('cancel')}>取消排队创建</button>}
         {instance.remoteId && <button type="button" className="ghost" disabled={busy || canRelease && protectedAddress} onClick={() => onManage(canRelease ? 'release' : 'hold')}>{canRelease ? '解除保留' : '禁止自动回收'}</button>}
-        {instance.managed && instance.remoteId && !instance.cloudCreatePending && <button type="button" className="ghost" disabled={busy} onClick={() => onManage('detach')}>移出托管</button>}
+        {(instance.managed || instance.ruleId) && instance.remoteId && !instance.cloudCreatePending && <button type="button" className="ghost" disabled={busy} onClick={() => onManage('detach')}>{instance.observationOnly ? '移出监测' : '移出托管'}</button>}
       </div>
     </section>
     <section className="cloud-instance-controls">
@@ -509,7 +510,7 @@ function Plan({ plan, name }) {
     <section className="cloud-plan-overview">
       <div className="cloud-plan-heading"><span className="cloud-plan-icon"><Database size={18} /></span><div><h3>{name}</h3><p>{plan.poolName || '目标池不可用'}</p></div></div>
       <dl className="cloud-plan-counts">
-        <div><dt>{plan.targetMode === 'instances' ? '可用备用机' : '可分配 IP'}</dt><dd>{plan.available}<small> / {plan.target}</small></dd></div>
+        <div><dt>{plan.targetMode === 'instances' ? '探针验收通过的实例' : '可分配 IP'}</dt><dd>{plan.available}<small> / {plan.target}</small></dd></div>
         <div><dt>待处理</dt><dd>{plan.pending}</dd></div>
         <div><dt>本次可新建</dt><dd>{plan.starts}</dd></div>
       </dl>
@@ -519,6 +520,7 @@ function Plan({ plan, name }) {
     </section>
     {plan.existingToVerify > 0 && <p className="cloud-plan-notice"><ShieldCheck size={16} />已有 {plan.existingToVerify} 台已同步实例可纳入，启用后先进行探针验收。</p>}
     {plan.waitingForSynced > 0 && <p className="cloud-plan-notice"><ShieldCheck size={16} />有 {plan.waitingForSynced} 台已同步实例待验收，验收后按实际缺口补机。</p>}
+    {plan.monitored > 0 && <p className="cloud-plan-notice"><ShieldCheck size={16} />{plan.monitored} 台仅参加探针监测，验收通过后计入台数。</p>}
     {plan.syncing && <p className="cloud-plan-notice"><RefreshCw size={16} />等待云账号同步完成，再计算需要创建的实例。</p>}
     {plan.reason && <p className="cloud-plan-notice"><CircleAlert size={16} />{plan.reason}</p>}
     {accounts.size > 0 && <section className="cloud-plan-routes">
@@ -769,7 +771,7 @@ function RuleForm({ value, patch, choices, api }) {
       <h3>保持备用机</h3>
       <div className="cloud-form-grid">
         <Input label="规则名称" required value={value.name} onChange={name => patch({ name })} />
-        <Input label={value.targetMode === 'inventory' ? '目标可分配 IP 数' : '保持几台可用备用机'} required type="number" min={1} max={100} value={value.target ?? defaultTarget} onChange={target => patch({ target })} />
+        <Input label={value.targetMode === 'inventory' ? '目标可分配 IP 数' : '保持几台可用实例'} required type="number" min={1} max={100} value={value.target ?? defaultTarget} onChange={target => patch({ target })} />
         <Select label="通过检测后加入" required placeholder="请选择备用 IP 池" value={value.poolId} items={choices.pools} onChange={poolId => patch({ poolId, probeIds: [] })} />
         <Select label="地址类型" value={value.family} onChange={family => patch({ family: Number(family) })} items={[{ id: 4, name: 'IPv4' }, { id: 6, name: 'IPv6' }]} />
       </div>
@@ -845,7 +847,7 @@ function RuleForm({ value, patch, choices, api }) {
       <summary>通知、初始化和用量限制</summary>
       <div className="cloud-form-grid">
         <Select label="目标统计" value={value.targetMode} onChange={targetMode => patch({ targetMode })}
-          items={[{ id: 'instances', name: '按本规则的可用备用机' }, { id: 'inventory', name: '按整个池的可分配 IP' }]} />
+          items={[{ id: 'instances', name: '按本规则的可用实例（含在用实例）' }, { id: 'inventory', name: '按整个池的可分配 IP' }]} />
         <Input label="同时补机上限" min={1} max={5} type="number" value={value.parallel} onChange={parallel => patch({ parallel })} />
         <Input label="每日创建次数上限" min={1} max={100} type="number" placeholder="留空不限" value={value.dailyLimit} onChange={dailyLimit => patch({ dailyLimit })} />
         <Input label="估算月费上限（USD，可选）" type="number" min={0} step="0.01" value={value.monthlyBudget} onChange={monthlyBudget => patch({ monthlyBudget })} />

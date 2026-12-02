@@ -82,6 +82,8 @@ export function createCloudStore(db) {
     ruleChoices: () => sql(`SELECT id,json_extract(body,'$.name') AS name,
       json_extract(body,'$.family') AS family FROM cloud_rules ORDER BY created DESC LIMIT 10000`).all(),
     ruleInstances: id => sql(`SELECT phase, account_id AS accountId, json_extract(body,'$.status') AS status,
+      json_extract(body,'$.managed') AS managed, json_extract(body,'$.observationOnly') AS observationOnly,
+      json_extract(body,'$.verifiedAddress') AS verifiedAddress,
       json_extract(body,'$.syncedAdoption') AS syncedAdoption,
       json_extract(body,'$.lastPooledAddress') AS lastPooledAddress, json_extract(body,'$.monitoring') AS monitoring,
       json_extract(body,'$.operation.automatic') AS automaticOperation,

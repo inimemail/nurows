@@ -20,8 +20,12 @@ const CLOUD_INSTANCE_BUSY_PHASES = new Set(['creating', 'provisioning', 'initial
 export const CLOUD_INSTANCE_ACTIONS = [['start', '开机'], ['stop', '关机'], ['reboot', '重启'], ['rotate', '更换 IPv4'], ['delete', '删除']];
 
 export function cloudInstanceActionReason(instance, action, addressInUse = false) {
-  if (instance.operation || instance.operationPending || CLOUD_INSTANCE_BUSY_PHASES.has(instance.phase) || instance.status === 'provisioning') return '实例正在处理，请等待完成';
-  if (!instance.remoteId || ['deleted', 'missing'].includes(instance.phase)) return '当前没有可操作的云端实例';
+  const deleteDuringCreation = action === 'delete' && !instance.cloudCreatePending && (instance.creationUnconfirmed
+    || instance.remoteId && ['creating', 'provisioning', 'uncertain', 'unknown'].includes(instance.phase));
+  if (instance.operation || instance.operationPending || !deleteDuringCreation && (CLOUD_INSTANCE_BUSY_PHASES.has(instance.phase)
+    || instance.status === 'provisioning')) return '实例正在处理，请等待完成';
+  if (action === 'delete' && instance.cloudCreatePending) return '正在核对云商的创建任务，请等待完成';
+  if ((!instance.remoteId && !deleteDuringCreation) || ['deleted', 'missing'].includes(instance.phase)) return '当前没有可操作的云端实例';
   if (action === 'start' && instance.status === 'running') return '实例已开机';
   if (action === 'stop' && instance.status === 'stopped') return '实例已关机';
   if (action === 'reboot' && instance.status !== 'running') return '实例运行中才可重启';
@@ -41,8 +45,8 @@ export const CLOUD_PROVIDERS = {
 
 export const CLOUD_STATES = {
   untested: '待测活', online: '可用', bad_credentials: '凭证失效', permission: '权限不足', limited: '限流', proxy_error: '代理异常', error: '异常', disabled: '已停用',
-  queued: '排队中', creating: '创建中', provisioning: '开机中', initializing: '初始化中', verifying: '探针验收中',
+  queued: '排队中', creating: '创建中', provisioning: '开机中', awaiting_verification: '待验收', initializing: '初始化中', verifying: '探针验收中',
   ready: '可分配', allocated: '已领用', waiting_release: '等待解除占用', held: '已保留', unhealthy: '地址不可用', uncertain: '待确认',
   deleting: '回收中', deleted: '已删除', rotating: '换 IP 中', running: '运行中', stopped: '已关机',
-  failed: '失败', success: '成功', pending: '处理中', missing: '云端未找到'
+  failed: '失败', success: '成功', pending: '处理中', missing: '云端未找到', unknown: '状态未知'
 };

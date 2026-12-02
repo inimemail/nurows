@@ -142,6 +142,7 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
     const label = ACTIONS.find(([key]) => key === action)?.[1];
     ask('确认' + label, <><p>涉及 {rows.length} 台虚拟机。操作提交后可在运行记录查看结果。</p>
       {['delete', 'rotate'].includes(action) ? <p>执行前会重新检查所有地址的 DNS、任务和租约引用。</p> : null}
+      {action === 'delete' && rows.some(row => row.creationUnconfirmed) && <p>待确认的记录会先核对云端。找到实例就删除该实例，确认未创建后会清理记录。</p>}
       <ul className="cloud-confirm-list">{rows.map(row => <li key={row.id}>{row.name} · {row.region} · {row.addresses.join(' / ') || '无公网地址'}</li>)}</ul></>,
     async () => {
       const response = await request('/instances/action', 'POST', { ids: rows.map(row => row.id), action, confirm: true });
@@ -251,7 +252,7 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
             <Select label="账号" hideLabel value={accountFilter} none="全部账号" items={filterOptions} onChange={value => { setAccountFilter(value); resetPage(); }} />
             <Select label="区域" hideLabel value={regionFilter} none="全部区域" items={choices.regions || []}
               onChange={value => { setRegionFilter(value); resetPage(); }} />
-            <Select label="虚拟机状态" hideLabel value={instanceStatus} none="全部状态" items={Object.entries(CLOUD_STATES).filter(([key]) => ['creating', 'provisioning', 'initializing', 'verifying', 'running', 'ready', 'allocated', 'waiting_release', 'held', 'stopped', 'uncertain', 'unhealthy', 'deleting', 'rotating', 'deleted'].includes(key)).map(([id, name]) => ({ id, name }))} onChange={value => { setInstanceStatus(value); resetPage(); }} />
+            <Select label="虚拟机状态" hideLabel value={instanceStatus} none="全部状态" items={Object.entries(CLOUD_STATES).filter(([key]) => ['creating', 'provisioning', 'awaiting_verification', 'initializing', 'verifying', 'running', 'ready', 'allocated', 'waiting_release', 'held', 'stopped', 'uncertain', 'unhealthy', 'deleting', 'rotating', 'deleted'].includes(key)).map(([id, name]) => ({ id, name }))} onChange={value => { setInstanceStatus(value); resetPage(); }} />
           </>}
           {section === 'accounts' && <button className="ghost" onClick={() => openEditor({ kind: 'import', value: { json: '', provider: provider || 'linode' } })}>批量导入</button>}
           {actionLabel && <button className="primary" onClick={() => openEditor({ kind: section, value: section === 'accounts' ? newAccount(provider) : section === 'rules' ? newRule(filterOptions[0]?.id) : {
@@ -298,17 +299,20 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
               {item.plan.reason ? <small className="cloud-rule-reason"><CircleAlert size={13} aria-hidden="true" />{item.plan.reason}</small>
                 : (item.message || item.regions) && <small>{item.message || item.regions}</small>}
             </div> : <div><strong>{rowName}</strong><span>{secondary}</span>
-              {section === 'instances' && <small>{item.addresses.join(' / ') || '等待公网地址'} {item.held ? '· 已保留' : item.ruleId ? '· 自动托管' : item.managed ? '· 手动创建' : '· 云端同步'}</small>}
+              {section === 'instances' && <small>{item.addresses.join(' / ') || '等待公网地址'} {item.held ? '· 已保留' : item.ruleId ? '· 自动托管' : item.managed ? '· 手动创建' : '· 云端同步'}
+                {item.addressInUse && ' · 公网 IP 已占用'}</small>}
               {item.message && section !== 'events' && <small>{item.message}</small>}
               {section === 'events' && <small>{[item.name, item.addresses.join(' / '), item.notification && item.notification !== 'skipped' ? 'TG ' + stateName(item.notification) : ''].filter(Boolean).join(' · ')}</small>}
             </div>}
           </div>
           <div className="cloud-row-state">
-            <Badge phase={item.enabled === false ? 'disabled' : item.phase} />
+            <Badge phase={item.enabled === false ? 'disabled' : item.creationUnconfirmed ? 'uncertain' : item.phase} />
             {section === 'accounts' && item.enabled && item.phase === 'limited' && <small>
               {cooling ? '预计重试 ' + when(item.due) : '等待自动重试'}
             </small>}
-            {section === 'rules' && <div className="cloud-stock"><b>{item.plan.available}/{item.target}</b> {item.plan.targetMode === 'instances' ? '台可用' : '个可分配 IP'} {item.plan.pending ? '· 补充中 ' + item.plan.pending : ''}</div>}
+            {section === 'rules' && <div className="cloud-stock"><b>{item.plan.available}/{item.target}</b> {item.plan.targetMode === 'instances' ? '台可用' : '个可分配 IP'}
+              {item.plan.waitingForSynced > 0 && ` · 同步实例待验收 ${item.plan.waitingForSynced}`}
+              {item.plan.pending > (item.plan.waitingForSynced || 0) && ` · ${item.enabled ? '待处理' : '暂停待处理'} ${item.plan.pending - (item.plan.waitingForSynced || 0)}`}</div>}
             {section === 'instances' && item.healthProbes ? <small>探针 {item.healthReports}/{item.healthProbes}</small> : null}
           </div>
           <div className="cloud-row-actions">
@@ -424,7 +428,7 @@ function InstanceDetails({ instance, busy, onCopy, onAction, onManage, onCredent
     : instance.held ? '已设为人工保留' : adoptRules.length > 1 ? '匹配到多条规则，请选择归属'
       : adoptRules.length === 1 ? '可在账号同步时自动纳入' : '当前无可纳入的补机规则');
   return <div className="cloud-instance-detail">
-    <div className="cloud-detail-meta"><Badge phase={instance.phase} /><span>{[instance.accountName, instance.region, instance.remoteId].filter(Boolean).join(' · ')}</span></div>
+    <div className="cloud-detail-meta"><Badge phase={instance.creationUnconfirmed ? 'uncertain' : instance.phase} /><span>{[instance.accountName, instance.region, instance.remoteId].filter(Boolean).join(' · ')}</span></div>
     <section className="cloud-section cloud-instance-addresses">
       <h3>公网地址</h3>
       {addresses.length ? addresses.map(address => {
@@ -446,12 +450,13 @@ function InstanceDetails({ instance, busy, onCopy, onAction, onManage, onCredent
         {adoptRules.length === 1 && <button type="button" className="ghost" disabled={busy} onClick={() => onManage('adopt', adoptRules[0].id)}>纳入 {adoptRules[0].name}</button>}
         {instance.canCancel && <button type="button" className="ghost" disabled={busy} onClick={() => onManage('cancel')}>取消排队创建</button>}
         {instance.remoteId && <button type="button" className="ghost" disabled={busy || canRelease && protectedAddress} onClick={() => onManage(canRelease ? 'release' : 'hold')}>{canRelease ? '解除保留' : '禁止自动回收'}</button>}
-        {instance.managed && <button type="button" className="ghost" disabled={busy} onClick={() => onManage('detach')}>移出托管</button>}
+        {instance.managed && instance.remoteId && !instance.cloudCreatePending && <button type="button" className="ghost" disabled={busy} onClick={() => onManage('detach')}>移出托管</button>}
       </div>
     </section>
     <section className="cloud-instance-controls">
       <h3>实例操作</h3>
       {protectedAddress && <p className="cloud-instance-action-notice"><ShieldCheck size={15} />公网地址正在使用，关机、重启、换 IP 和删除受到保护。</p>}
+      {instance.creationUnconfirmed && <p className="cloud-instance-action-notice"><CircleAlert size={15} />创建结果待确认。点击删除可核对云端并处理这条记录。</p>}
       <div className="cloud-actions">
         {ACTIONS.filter(([id]) => id !== 'rotate' || instance.canRotate && instance.managed).map(([id, name]) => {
           const reason = cloudInstanceActionReason(instance, id, protectedAddress);
@@ -491,7 +496,7 @@ function Plan({ plan, name }) {
       <div className="cloud-plan-heading"><span className="cloud-plan-icon"><Database size={18} /></span><div><h3>{name}</h3><p>{plan.poolName || '目标池不可用'}</p></div></div>
       <dl className="cloud-plan-counts">
         <div><dt>{plan.targetMode === 'instances' ? '可用备用机' : '可分配 IP'}</dt><dd>{plan.available}<small> / {plan.target}</small></dd></div>
-        <div><dt>补充中</dt><dd>{plan.pending}</dd></div>
+        <div><dt>待处理</dt><dd>{plan.pending}</dd></div>
         <div><dt>本次可新建</dt><dd>{plan.starts}</dd></div>
       </dl>
       <progress aria-label="备用库存进度" max={Math.max(1, plan.target)} value={Math.min(plan.available, plan.target)} />
@@ -499,7 +504,8 @@ function Plan({ plan, name }) {
         {plan.monthlyBudget > 0 && <span>估算月费 ${plan.reservedMonthly.toFixed(2)} / ${plan.monthlyBudget.toFixed(2)} USD</span>}</div>
     </section>
     {plan.existingToVerify > 0 && <p className="cloud-plan-notice"><ShieldCheck size={16} />已有 {plan.existingToVerify} 台已同步实例可纳入，启用后先进行探针验收。</p>}
-    {plan.waitingForSynced > 0 && <p className="cloud-plan-notice"><ShieldCheck size={16} />正在验收 {plan.waitingForSynced} 台已同步实例，验收后按实际缺口补机。</p>}
+    {plan.waitingForSynced > 0 && <p className="cloud-plan-notice"><ShieldCheck size={16} />有 {plan.waitingForSynced} 台已同步实例待验收，验收后按实际缺口补机。</p>}
+    {plan.syncing && <p className="cloud-plan-notice"><RefreshCw size={16} />等待云账号同步完成，再计算需要创建的实例。</p>}
     {plan.reason && <p className="cloud-plan-notice"><CircleAlert size={16} />{plan.reason}</p>}
     {accounts.size > 0 && <section className="cloud-plan-routes">
       <h3>补机顺序</h3>

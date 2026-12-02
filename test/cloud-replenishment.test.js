@@ -5,7 +5,7 @@ import { EC2Client } from '@aws-sdk/client-ec2';
 import Database from 'better-sqlite3';
 import { createCloudService } from '../server/cloud/service.js';
 import { CloudError, createCloudProvider } from '../server/cloud/providers.js';
-import { cloudRepairAction } from '../shared/cloud-providers.js';
+import { cloudInstanceActionReason, cloudRepairAction } from '../shared/cloud-providers.js';
 
 function fixture(t) {
   const db = new Database(':memory:');
@@ -42,7 +42,11 @@ function fixture(t) {
         if (outcome === 'lost') throw new CloudError(0);
         return vm;
       },
-      list: async region => [...instances.values()].filter(vm => !region || vm.region === region),
+      list: async region => {
+        const pending = delays.get('sync:' + credentials.token);
+        if (pending) await pending;
+        return [...instances.values()].filter(vm => !region || vm.region === region);
+      },
       get: async vm => instances.get(vm.remoteId),
       rotate: async (vm, beforeMutation) => {
         await delays.get('rotate:' + vm.region);
@@ -197,6 +201,43 @@ test('a public IP is first probed in the same tick that the instance becomes run
   assert.deepEqual(f.state.ipAssets, []);
 });
 
+test('a running instance from a paused rule can be deleted manually with address protection', async t => {
+  const f = fixture(t);
+  f.enable(); await f.advance();
+  const vm = f.vms()[0];
+  f.cloud.enable(f.rule.id, false);
+  const saved = f.cloud.store.get('instances', vm.id);
+  f.cloud.store.save('instances', { ...saved, status: 'running', message: '云端实例已就绪，规则暂停中', due: f.deps.now() + 30000 });
+  await f.cloud.syncAccount(f.account.id);
+  assert.equal(f.cloud.inspect(vm.id).phase, 'awaiting_verification');
+  assert.equal(f.cloud.inspect(vm.id).status, 'running');
+  assert.deepEqual(f.cloud.targets('p1'), []);
+  const binding = { id: 'dns', currentValues: [...vm.addresses] };
+  f.state.dnsBindings.push(binding);
+  assert.match(f.cloud.act([vm.id], 'delete')[0].message, /公网地址仍在使用/);
+  f.state.dnsBindings.pop();
+  assert.equal(f.cloud.act([vm.id], 'delete')[0].ok, true);
+  await f.advance();
+  await f.advance(8000);
+  await f.advance(15000);
+  assert.equal(f.cloud.inspect(vm.id).phase, 'deleted');
+  assert.deepEqual(f.actions.map(([kind]) => kind), ['create', 'delete']);
+});
+
+test('resuming a paused rule checks its running instance immediately without creating a replacement', async t => {
+  const f = fixture(t);
+  f.enable(); await f.advance();
+  const vm = f.vms()[0];
+  f.cloud.enable(f.rule.id, false);
+  await f.advance(6000);
+  assert.equal(f.cloud.inspect(vm.id).phase, 'awaiting_verification');
+  f.enable(); await f.advance();
+  assert.equal(f.cloud.inspect(vm.id).phase, 'verifying');
+  f.reports(true); await f.advance();
+  assert.equal(f.cloud.preview(f.rule.id).available, 1);
+  assert.deepEqual(f.actions.map(([kind]) => kind), ['create']);
+});
+
 test('an unfinished cloud creation stays unverified even when the provider reports a running VM', async t => {
   const f = fixture(t);
   const factory = f.deps.factory;
@@ -210,6 +251,7 @@ test('an unfinished cloud creation stays unverified even when the provider repor
   const vm = f.vms()[0];
   f.moveClock(6000); await cloud.tick();
   assert.equal(cloud.inspect(vm.id).phase, 'provisioning');
+  assert.equal(cloud.act([vm.id], 'delete')[0].ok, false);
   assert.deepEqual(cloud.targets('p1'), []);
   f.moveClock(720000); await cloud.tick();
   assert.equal(cloud.inspect(vm.id).phase, 'uncertain');
@@ -235,21 +277,20 @@ test('a consumed IP remains protected and its pool receives a replacement', asyn
 
 test('sync adopts a matching running instance while preserving DNS references and manual opt-outs', async t => {
   const f = fixture(t);
-  for (const [id, address, region] of [['idle', '178.128.12.11', 'sg-sin-2'], ['live', '178.128.12.12', 'sg-sin-2'], ['outside', '178.128.12.13', 'us-east']]) {
+  for (const [id, address, region] of [['idle', '178.128.12.11', 'sg-sin-2'], ['live', '178.128.12.12', 'sg-sin-2']]) {
     f.instances.set(id, { remoteId: id, resourceIdentity: id, name: id, region, status: 'running', addresses: [address] });
   }
   f.state.dnsBindings.push({ id: 'dns', currentValues: ['178.128.12.12'] });
-  assert.deepEqual(await f.cloud.syncAccount(f.account.id, ''), { synced: 3, adopted: 0 });
+  assert.deepEqual(await f.cloud.syncAccount(f.account.id, ''), { synced: 2, adopted: 0 });
   assert.equal(f.cloud.preview(f.rule.id).existingToVerify, 1);
   f.enable();
-  assert.deepEqual(await f.cloud.syncAccount(f.account.id, ''), { synced: 3, adopted: 0 });
+  assert.deepEqual(await f.cloud.syncAccount(f.account.id, ''), { synced: 2, adopted: 0 });
   const idle = f.vms().find(vm => vm.remoteId === 'idle');
   const live = f.vms().find(vm => vm.remoteId === 'live');
   assert.equal(idle.ruleId, f.rule.id);
   assert.equal(live.managed, false);
   assert.equal(f.cloud.inspect(live.id).usage.used, true);
   assert.deepEqual(f.cloud.inspect(live.id).adoptRules, []);
-  assert.equal(f.vms().find(vm => vm.remoteId === 'outside').managed, false);
   assert.deepEqual(f.state.ipAssets, []);
   await f.advance();
   assert.equal(f.cloud.targets('p1')[0].address, idle.addresses[0]);
@@ -257,7 +298,7 @@ test('sync adopts a matching running instance while preserving DNS references an
   assert.equal(f.cloud.preview(f.rule.id).available, 1);
   assert.deepEqual(f.actions, []);
   f.cloud.manage(idle.id, 'detach');
-  assert.deepEqual(await f.cloud.syncAccount(f.account.id, ''), { synced: 3, adopted: 0 });
+  assert.deepEqual(await f.cloud.syncAccount(f.account.id, ''), { synced: 2, adopted: 0 });
   assert.equal(f.cloud.inspect(idle.id).held, true);
 });
 
@@ -268,7 +309,8 @@ test('enabling after syncing four existing instances verifies them before creati
   f.cloud.saveRule({ ...f.rule, target: 4, profiles, monthlyBudget: 20 }, f.rule.id);
   for (let n = 1; n <= 4; n++) {
     const id = 'synced-' + n;
-    f.instances.set(id, { remoteId: id, name: id, region: 'sg-sin-2', status: 'running', addresses: ['178.128.12.' + n] });
+    const region = ['sg-sin-2', 'jp-tyo-3', 'br-gru', 'us-ord'][n - 1];
+    f.instances.set(id, { remoteId: id, name: id, region, status: 'running', addresses: ['178.128.12.' + n] });
   }
   assert.deepEqual(await f.cloud.syncAccount(f.account.id), { synced: 4, adopted: 0 });
   f.cloud.store.save('instances', { id: 'queued-before-sync', provider: 'linode', accountId: f.account.id, ruleId: f.rule.id,
@@ -288,6 +330,39 @@ test('enabling after syncing four existing instances verifies them before creati
   await f.advance(20000);
   assert.equal(f.cloud.preview(f.rule.id).available, 4);
   assert.equal(f.cloud.inspect('queued-before-sync').phase, 'failed');
+  assert.deepEqual(f.actions, []);
+});
+
+test('a synced instance outside the creation regions is retained if it fails acceptance', async t => {
+  const f = fixture(t);
+  f.instances.set('outside', { remoteId: 'outside', name: 'outside', region: 'br-gru', status: 'running', addresses: ['178.128.12.74'] });
+  await f.cloud.syncAccount(f.account.id);
+  f.enable(); await f.advance();
+  f.reports(false); await f.advance();
+  const vm = f.vms()[0];
+  assert.equal(vm.phase, 'unhealthy');
+  assert.match(vm.message, /已保留/);
+  await f.advance(120000);
+  assert.equal(f.instances.has('outside'), true);
+  assert.deepEqual(f.actions.map(([, region]) => region), ['sg-sin-2']);
+});
+
+test('a rule waits for a syncing account before creating through a different account', async t => {
+  const f = fixture(t);
+  const backup = f.cloud.saveAccount({ provider: 'linode', name: '备用账号', credentials: { token: 'backup' } });
+  const [profile] = f.rule.profiles;
+  f.cloud.saveRule({ ...f.rule, profiles: [profile, { ...profile, accountId: backup.id }] }, f.rule.id);
+  f.instances.set('existing', { remoteId: 'existing', name: 'existing', region: 'us-ord', status: 'running', addresses: ['178.128.12.75'] });
+  const pending = Promise.withResolvers();
+  f.delays.set('sync:fake-token', pending.promise);
+  const sync = f.cloud.syncAccount(f.account.id);
+  f.enable(); await f.advance();
+  assert.deepEqual(f.actions, []);
+  pending.resolve();
+  assert.deepEqual(await sync, { synced: 1, adopted: 1 });
+  await f.advance(11000);
+  f.reports(true); await f.advance();
+  assert.equal(f.cloud.preview(f.rule.id).available, 1);
   assert.deepEqual(f.actions, []);
 });
 
@@ -354,6 +429,96 @@ test('recovery finds a submitted creation after restart and does not create a se
   await restarted.tick();
   assert.equal(f.actions.filter(([kind]) => kind === 'create').length, 1);
   assert.equal(restarted.list('instances', {}).items[0].remoteId, 'vm-10');
+});
+
+test('account sync reconciles a submitted creation while its rule is paused', async t => {
+  const f = fixture(t);
+  f.outcomes.set('sg-sin-2', 'lost');
+  f.enable(); await f.advance();
+  const vm = f.vms()[0];
+  assert.equal(vm.creationUnconfirmed, true);
+  f.cloud.enable(f.rule.id, false);
+  await f.cloud.syncAccount(f.account.id);
+  const synced = f.cloud.inspect(vm.id);
+  assert.ok(synced.remoteId);
+  assert.equal(synced.creationUnconfirmed, false);
+  await f.advance();
+  assert.equal(f.cloud.inspect(vm.id).phase, 'awaiting_verification');
+  assert.deepEqual(f.actions.map(([kind]) => kind), ['create']);
+});
+
+test('an old detached creation can be deleted by resolving its cloud ID after sync', async t => {
+  const f = fixture(t);
+  f.outcomes.set('sg-sin-2', 'lost');
+  f.enable(); await f.advance();
+  const vm = f.vms()[0];
+  f.cloud.enable(f.rule.id, false);
+  assert.throws(() => f.cloud.manage(vm.id, 'detach'), /先核对云端创建结果/);
+  const saved = f.cloud.store.get('instances', vm.id);
+  f.cloud.store.save('instances', { ...saved, phase: 'unknown', managed: false, ruleId: '', held: true, due: 0 });
+  const detached = f.cloud.inspect(vm.id);
+  assert.equal(detached.creationUnconfirmed, true);
+  assert.equal(cloudInstanceActionReason(detached, 'delete'), '');
+  assert.notEqual(cloudInstanceActionReason(detached, 'start'), '');
+  assert.equal(f.cloud.act([vm.id], 'delete')[0].ok, true);
+  await f.cloud.syncAccount(f.account.id);
+  assert.equal(f.vms().length, 1);
+  assert.equal(f.cloud.inspect(vm.id).remoteId, 'vm-10');
+  await f.advance();
+  await f.advance(8000);
+  await f.advance(15000);
+  assert.equal(f.cloud.inspect(vm.id).phase, 'deleted');
+  assert.deepEqual(f.actions.map(([kind]) => kind), ['create', 'delete']);
+});
+
+test('deleting an unconfirmed creation checks DNS usage on the recovered cloud address', async t => {
+  const f = fixture(t);
+  f.outcomes.set('sg-sin-2', 'lost');
+  f.enable(); await f.advance();
+  const vm = f.vms()[0];
+  f.cloud.enable(f.rule.id, false);
+  f.state.dnsBindings.push({ id: 'dns', currentValues: f.instances.get('vm-10').addresses });
+  assert.equal(f.cloud.act([vm.id], 'delete')[0].ok, true);
+  await f.advance();
+  assert.equal(f.cloud.inspect(vm.id).phase, 'allocated');
+  assert.deepEqual(f.actions.map(([kind]) => kind), ['create']);
+});
+
+test('a confirmed deletion clears an absent creation after the grace period and a second lookup', async t => {
+  const f = fixture(t);
+  f.outcomes.set('sg-sin-2', 'lost');
+  f.enable(); await f.advance();
+  const vm = f.vms()[0];
+  f.instances.clear();
+  f.cloud.enable(f.rule.id, false);
+  assert.equal(f.cloud.act([vm.id], 'delete')[0].ok, true);
+  await f.advance();
+  await f.advance(21000);
+  assert.equal(f.cloud.inspect(vm.id).phase, 'deleting');
+  await f.advance(600000);
+  assert.equal(f.cloud.inspect(vm.id).phase, 'deleting');
+  await f.advance(15000);
+  assert.equal(f.cloud.inspect(vm.id).phase, 'deleted');
+  assert.equal(f.vms().length, 0);
+  assert.deepEqual(f.actions.map(([kind]) => kind), ['create']);
+});
+
+test('a paused rule allows deletion of an identified VM still in provisioning', async t => {
+  const f = fixture(t);
+  f.enable(); await f.advance();
+  const vm = f.vms()[0];
+  f.cloud.enable(f.rule.id, false);
+  f.instances.get(vm.remoteId).status = 'provisioning';
+  await f.advance(6000);
+  const pending = f.cloud.inspect(vm.id);
+  assert.equal(pending.phase, 'provisioning');
+  assert.equal(pending.status, 'provisioning');
+  assert.equal(f.cloud.act([vm.id], 'delete')[0].ok, true);
+  await f.advance();
+  await f.advance(8000);
+  await f.advance(15000);
+  assert.equal(f.cloud.inspect(vm.id).phase, 'deleted');
+  assert.deepEqual(f.actions.map(([kind]) => kind), ['create', 'delete']);
 });
 
 test('a definite region capacity error advances to the configured fallback region', async t => {

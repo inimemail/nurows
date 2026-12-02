@@ -61,7 +61,23 @@ test('incomplete cloud inventory fails closed and HTTP throttling retains its cl
   }));
   await assert.rejects(limited.test, { kind: 'limited', retryAfterMs: 120000 });
   assert.equal(new CloudError(503, 'InstanceNotFound').kind, 'uncertain');
+  assert.equal(new CloudError(503).message, '云 API 返回 HTTP 503');
+  assert.equal(new CloudError(408).kind, 'uncertain');
   assert.equal(new CloudError(400, 'Account limit reached').kind, 'quota');
+});
+
+test('Linode reconciles a create by exact label and region with a filtered read', async () => {
+  const provider = createCloudProvider('linode', { token: 'fixture' }, '', async (url, request) => {
+    assert.equal(new URL(url).pathname, '/v4/linode/instances');
+    assert.equal(request.method, 'GET');
+    assert.deepEqual(JSON.parse(request.headers['X-Filter']), { label: 'nr-original' });
+    return response({ pages: 1, data: [
+      { id: 1, label: 'nr-original', region: 'sg-sin-2' },
+      { id: 2, label: 'nr-original', region: 'jp-tyo-3', status: 'running' },
+      { id: 3, label: 'nr-original-2', region: 'jp-tyo-3' }
+    ] });
+  });
+  assert.equal((await provider.findCreated({ name: 'nr-original', region: 'jp-tyo-3' })).remoteId, '2');
 });
 
 test('Linode adapter sends region, image and password, follows instance pages and handles lifecycle actions', async () => {

@@ -14,7 +14,7 @@ export class CloudError extends Error {
     const kind = status === 401 || /unauthorizedclient|invalidclient|invalidgrant|authfailure|invalidclienttoken|invalidauthentication|unrecognizedclient|expiredtoken|signaturedoesnotmatch/.test(key) ? 'bad_credentials'
       : status === 429 || /throttl|ratelimit|requestlimitexceeded|toomanyrequests/.test(key) ? 'limited'
       : status === 403 ? 'permission'
-      : status >= 500 || status === 0 ? 'uncertain'
+      : status >= 500 || status === 0 || status === 408 ? 'uncertain'
       : status === 404 ? 'missing' : status === 409 ? 'conflict'
       : key === 'rotationunsupported' ? 'rotation_unsupported' : key === 'instanceidentitychanged' ? 'identity_changed'
       : key === 'ipv6subnet' ? 'ipv6_subnet' : key === 'ipv6subnetselection' ? 'ipv6_subnet_selection'
@@ -28,7 +28,11 @@ export class CloudError extends Error {
     super({
       quota: '云账号配额不足', capacity: '所选区域或机型容量不足', bad_credentials: '云账号凭证无效或已过期',
       permission: '云账号缺少该操作权限', conflict: '云资源状态冲突，请等待当前操作完成后同步',
-      missing: '云端资源不存在', limited: '云 API 限流，稍后重试', uncertain: '云端结果暂未确认',
+      missing: '云端资源不存在', limited: '云 API 限流，稍后重试',
+      uncertain: key === 'requesttimeout' || status === 408 ? '云 API 请求超时'
+        : status >= 500 ? '云 API 返回 HTTP ' + status
+        : key === 'invalidresponse' ? '云 API 响应格式异常'
+        : key === 'connectionfailed' ? '云 API 连接中断' : '云端结果暂未确认',
       rotation_unsupported: '该实例的网络配置不支持自动更换 IPv4',
       identity_changed: '云端同名实例的资源 ID 已变化，已保留待核对',
       ipv6_subnet: '所用子网不支持本次配置要求的公网 IPv4 和 IPv6，请选择兼容的双栈子网',
@@ -49,17 +53,18 @@ export class CloudError extends Error {
 }
 
 export async function cloudRequest(url, { token, body, method = 'GET', fetchImpl = fetch, includeHeaders = false, headers = {} } = {}) {
+  const signal = AbortSignal.timeout(12000);
   let response;
   try {
     response = await fetchImpl(url, {
-      method, redirect: 'error', signal: AbortSignal.timeout(12000),
+      method, redirect: 'error', signal,
       headers: { ...headers, ...(token ? { Authorization: 'Bearer ' + token } : {}),
         ...(body !== undefined ? { 'Content-Type': body instanceof URLSearchParams ? 'application/x-www-form-urlencoded' : 'application/json' } : {}) },
       body: body === undefined ? undefined : body instanceof URLSearchParams ? body : JSON.stringify(body)
     });
   } catch (error) {
     if (error instanceof CloudProxyConnectionError) throw new CloudError(400, 'proxy_connect');
-    throw new CloudError(0);
+    throw new CloudError(0, signal.aborted || error.name === 'TimeoutError' ? 'request_timeout' : 'connection_failed');
   }
   let data;
   try {
@@ -67,7 +72,7 @@ export async function cloudRequest(url, { token, body, method = 'GET', fetchImpl
     data = raw ? JSON.parse(raw) : {};
     if (!data || typeof data !== 'object') throw new Error('Invalid provider response');
   } catch {
-    if (response.ok) throw new CloudError(0);
+    if (response.ok) throw new CloudError(0, signal.aborted ? 'request_timeout' : 'invalid_response');
     data = {};
   }
   if (!response.ok) {
@@ -146,6 +151,12 @@ function linode(credentials, fetchImpl, dispatch) {
     },
     get: async vm => map(await request('/linode/instances/' + enc(vm.remoteId))),
     list: async () => (await list('/linode/instances')).map(map),
+    findCreated: async vm => {
+      const rows = await list('/linode/instances', 'data', { 'X-Filter': JSON.stringify({ label: vm.name }) });
+      const matches = rows.filter(row => row.label === vm.name && row.region === vm.region);
+      if (matches.length > 1) throw new CloudError(0, 'invalid_response');
+      return matches[0] ? map(matches[0]) : null;
+    },
     catalogs: async (region, { instanceType } = {}) => {
       if (!region) {
         const rows = await list('/regions');
@@ -590,12 +601,14 @@ function aws(credentials, defaultRegion, transport, dispatch) {
       region: selected, credentials, maxAttempts: 1,
       ...(transport ? { requestHandler: { httpsAgent: transport.agent, httpAgent: transport.httpAgent, connectionTimeout: 12000 } } : {})
     }));
+    const signal = AbortSignal.timeout(12000);
     beforeMutation?.();
     try {
-      return await clients.get(selected).send(new sdk[command + 'Command'](input), { abortSignal: AbortSignal.timeout(12000) });
+      return await clients.get(selected).send(new sdk[command + 'Command'](input), { abortSignal: signal });
     } catch (error) {
       if (error instanceof CloudProxyConnectionError) throw new CloudError(400, 'proxy_connect');
-      throw new CloudError(error.$metadata?.httpStatusCode || 0, error.name, error.$response?.headers?.['retry-after']);
+      const code = signal.aborted || error.name === 'TimeoutError' ? 'request_timeout' : error.name;
+      throw new CloudError(error.$metadata?.httpStatusCode || 0, code, error.$response?.headers?.['retry-after']);
     }
   });
   const regions = async () => (await call('', 'DescribeRegions', {})).Regions || [];

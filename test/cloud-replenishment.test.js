@@ -241,10 +241,11 @@ test('resuming a paused rule checks its running instance immediately without cre
 test('an unfinished cloud creation stays unverified even when the provider reports a running VM', async t => {
   const f = fixture(t);
   const factory = f.deps.factory;
+  let done = false;
   f.deps.factory = (...args) => {
     const api = factory(...args);
     return { ...api, create: async (...spec) => ({ ...await api.create(...spec), cloudOperation: 'create-op' }),
-      creationStatus: async () => false };
+      creationStatus: async () => done };
   };
   const cloud = createCloudService(f.deps);
   f.enable(); await cloud.tick();
@@ -256,6 +257,9 @@ test('an unfinished cloud creation stays unverified even when the provider repor
   f.moveClock(720000); await cloud.tick();
   assert.equal(cloud.inspect(vm.id).phase, 'uncertain');
   assert.deepEqual(cloud.targets('p1'), []);
+  done = true;
+  f.moveClock(300000); await cloud.tick();
+  assert.equal(cloud.inspect(vm.id).phase, 'verifying');
   assert.deepEqual(f.actions.map(([kind]) => kind), ['create']);
 });
 
@@ -373,7 +377,7 @@ test('pausing a rule while a creation waits to reach the provider keeps it unsub
   f.enable();
   const tick = f.advance();
   const vm = f.vms()[0];
-  assert.equal(f.cloud.store.get('instances', vm.id).submitted, true);
+  assert.equal(f.cloud.store.get('instances', vm.id).submitted, false);
   f.cloud.enable(f.rule.id, false);
   preflight.resolve();
   await tick;
@@ -429,6 +433,52 @@ test('recovery finds a submitted creation after restart and does not create a se
   await restarted.tick();
   assert.equal(f.actions.filter(([kind]) => kind === 'create').length, 1);
   assert.equal(restarted.list('instances', {}).items[0].remoteId, 'vm-10');
+});
+
+test('a preflight timeout retries a queued creation without starting a cloud result lookup', async t => {
+  const f = fixture(t);
+  const factory = f.deps.factory;
+  let preflights = 0, lookups = 0;
+  const cloud = createCloudService({ ...f.deps, factory: (...args) => {
+    const api = factory(...args);
+    return { ...api,
+      create: async (...input) => {
+        if (++preflights === 1) throw new CloudError(0, 'request_timeout');
+        return api.create(...input);
+      },
+      findCreated: async () => { lookups++; return null; }
+    };
+  } });
+  f.enable(); await cloud.tick();
+  const [vm] = f.vms();
+  assert.equal(vm.canCancel, true);
+  assert.equal(vm.creationUnconfirmed, false);
+  assert.match(vm.message, /创建准备失败.*请求超时/);
+  assert.deepEqual(f.actions, []);
+  f.moveClock(20000); await cloud.tick();
+  assert.equal(cloud.inspect(vm.id).remoteId, 'vm-10');
+  assert.equal(lookups, 0);
+  assert.deepEqual(f.actions.map(([kind]) => kind), ['create']);
+});
+
+test('a timed-out creation keeps checking after restart and while the rule is paused', async t => {
+  const f = fixture(t);
+  f.outcomes.set('sg-sin-2', 'lost');
+  f.enable(); await f.advance();
+  const [vm] = f.vms();
+  const late = f.instances.get('vm-10');
+  f.instances.clear();
+  f.cloud.enable(f.rule.id, false);
+  await f.advance(600000);
+  assert.equal(f.cloud.inspect(vm.id).phase, 'uncertain');
+  f.instances.set(late.remoteId, late);
+  const restarted = createCloudService(f.deps);
+  f.moveClock(299000); await restarted.tick();
+  assert.equal(restarted.inspect(vm.id).phase, 'uncertain');
+  f.moveClock(1000); await restarted.tick(); await restarted.tick();
+  assert.equal(restarted.inspect(vm.id).phase, 'awaiting_verification');
+  assert.equal(restarted.inspect(vm.id).remoteId, late.remoteId);
+  assert.deepEqual(f.actions.map(([kind]) => kind), ['create']);
 });
 
 test('account sync reconciles a submitted creation while its rule is paused', async t => {
@@ -907,7 +957,11 @@ test('partial Azure creation is cleaned after cooldown even when the panel resta
   let createAttempts = 0;
   f.deps.factory = (provider, ...args) => ({
     ...factory(provider, ...args),
-    create: async () => { createAttempts++; throw new CloudError(429, '', '60'); },
+    create: async (_spec, _name, _password, _id, beforeMutation) => {
+      beforeMutation();
+      createAttempts++;
+      throw new CloudError(429, '', '60');
+    },
     cleanupCreate: async () => ++cleanupAttempts > 1
   });
   let cloud = createCloudService(f.deps);

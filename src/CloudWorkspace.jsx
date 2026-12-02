@@ -17,6 +17,10 @@ const sections = [
 ];
 const providerName = id => CLOUD_PROVIDERS[id]?.label || id;
 const stateName = phase => CLOUD_STATES[phase] || phase || '—';
+function instanceBadgePhase(item) {
+  if (item.creationUnconfirmed) return item.phase === 'creating' ? 'confirming' : 'uncertain';
+  return item.canCancel ? 'queued' : item.phase;
+}
 const when = date => date ? new Date(date).toLocaleString('zh-CN', { hour12: false }) : '—';
 const syncedInstances = ({ synced, adopted }) => `已同步 ${synced} 台${adopted === undefined ? '' : ` · 纳入补机 ${adopted} 台`}`;
 const PROVIDERS = Object.entries(CLOUD_PROVIDERS).map(([id, info]) => ({ id, name: info.label }));
@@ -61,6 +65,9 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
   const mounted = useRef(false);
   const catalogCache = cache.catalogs;
   const dialogOpen = Boolean(editor || confirm || details || result || credential || preview);
+  const detailId = details?.id;
+  const refreshDetails = Boolean(detailId && !details.loading && !confirm && !credential && !busy
+    && (details.creationUnconfirmed || details.pollCreation || ['creating', 'provisioning'].includes(details.phase)));
   const listPath = '/list/' + section + '?' + new URLSearchParams({ provider, accountId: section === 'instances' ? accountFilter : '',
     region: section === 'instances' ? regionFilter : '', status: section === 'instances' ? instanceStatus : '', search: query, page, summary: '1' });
   const data = cache.lists.get(listPath)?.data;
@@ -98,6 +105,13 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
     }, () => interval, { onError: err => { interval = 20000; setError(err.message); } });
     return stop;
   }, [api, cache, listPath, revision, dialogOpen]);
+  useEffect(() => {
+    if (!refreshDetails) return;
+    return startPolling(async signal => {
+      const next = await api(ROOT + '/instances/' + detailId, { signal });
+      if (!signal.aborted) setDetails(current => current?.id === detailId && !current.loading ? next : current);
+    }, 10000);
+  }, [api, detailId, refreshDetails]);
   useEffect(() => {
     if (cache.choices?.expires > Date.now()) return;
     const controller = new AbortController();
@@ -306,7 +320,7 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
             </div>}
           </div>
           <div className="cloud-row-state">
-            <Badge phase={item.enabled === false ? 'disabled' : item.creationUnconfirmed ? 'uncertain' : item.phase} />
+            <Badge phase={item.enabled === false ? 'disabled' : section === 'instances' ? instanceBadgePhase(item) : item.phase} />
             {section === 'accounts' && item.enabled && item.phase === 'limited' && <small>
               {cooling ? '预计重试 ' + when(item.due) : '等待自动重试'}
             </small>}
@@ -428,7 +442,7 @@ function InstanceDetails({ instance, busy, onCopy, onAction, onManage, onCredent
     : instance.held ? '已设为人工保留' : adoptRules.length > 1 ? '匹配到多条规则，请选择归属'
       : adoptRules.length === 1 ? '可在账号同步时自动纳入' : '当前无可纳入的补机规则');
   return <div className="cloud-instance-detail">
-    <div className="cloud-detail-meta"><Badge phase={instance.creationUnconfirmed ? 'uncertain' : instance.phase} /><span>{[instance.accountName, instance.region, instance.remoteId].filter(Boolean).join(' · ')}</span></div>
+    <div className="cloud-detail-meta"><Badge phase={instanceBadgePhase(instance)} /><span>{[instance.accountName, instance.region, instance.remoteId].filter(Boolean).join(' · ')}</span></div>
     <section className="cloud-section cloud-instance-addresses">
       <h3>公网地址</h3>
       {addresses.length ? addresses.map(address => {
@@ -456,7 +470,7 @@ function InstanceDetails({ instance, busy, onCopy, onAction, onManage, onCredent
     <section className="cloud-instance-controls">
       <h3>实例操作</h3>
       {protectedAddress && <p className="cloud-instance-action-notice"><ShieldCheck size={15} />公网地址正在使用，关机、重启、换 IP 和删除受到保护。</p>}
-      {instance.creationUnconfirmed && <p className="cloud-instance-action-notice"><CircleAlert size={15} />创建结果待确认。点击删除可核对云端并处理这条记录。</p>}
+      {instance.creationUnconfirmed && <p className="cloud-instance-action-notice"><CircleAlert size={15} />后台会继续核对创建结果。需要撤销时可以点击删除。</p>}
       <div className="cloud-actions">
         {ACTIONS.filter(([id]) => id !== 'rotate' || instance.canRotate && instance.managed).map(([id, name]) => {
           const reason = cloudInstanceActionReason(instance, id, protectedAddress);

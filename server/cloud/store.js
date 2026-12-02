@@ -117,12 +117,21 @@ export function createCloudStore(db) {
       AND json_extract(body,'$.check.id') IS NOT NULL AND json_extract(body,'$.check.id')=?`).get(id)),
     dueJobs: (phases, now, busy, limit) => {
       const excluded = busy.length ? `AND account_id NOT IN (${busy.map(() => '?').join(',')})` : '';
+      const working = alias => `${alias}.phase IN (${phases.map(() => '?').join(',')},'uncertain','unknown')
+        AND (${alias}.phase NOT IN ('uncertain','unknown') OR (
+          json_extract(${alias}.body,'$.operation') IS NULL AND json_extract(${alias}.body,'$.createCleanup') IS NULL
+          AND (json_extract(${alias}.body,'$.pollCreation')=1 OR coalesce(json_extract(${alias}.body,'$.cloudOperation'),'')<>''
+            OR (coalesce(json_extract(${alias}.body,'$.remoteId'),'')='' AND (json_extract(${alias}.body,'$.submitted')=1
+              OR (${alias}.phase='unknown' AND json_extract(${alias}.body,'$.held')=1
+                AND json_extract(${alias}.body,'$.managed')=0 AND json_type(${alias}.body,'$.spec')='object')))
+          )
+        ))`;
       const query = `SELECT body FROM cloud_instances AS item
-        WHERE phase IN (${phases.map(() => '?').join(',')}) AND due<=? ${excluded}
+        WHERE ${working('item')} AND due<=? ${excluded}
         AND NOT EXISTS (SELECT 1 FROM cloud_accounts WHERE id=item.account_id AND phase IN ('limited','proxy_error'))
         AND NOT EXISTS (
           SELECT 1 FROM cloud_instances AS earlier WHERE earlier.account_id=item.account_id
-            AND earlier.phase IN (${phases.map(() => '?').join(',')})
+            AND ${working('earlier')}
             AND (earlier.due<item.due OR (earlier.due=item.due AND earlier.rowid<item.rowid))
         ) ORDER BY due, rowid LIMIT ?`;
       return sql(query).all(...phases, now, ...busy, ...phases, limit).map(decode);

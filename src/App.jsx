@@ -415,6 +415,7 @@ export default function App() {
   // In-memory, login-scoped list cache; never persist task/API data in browser storage.
   const dynamicGuardCache = useRef(null);
   const webhookCache = useRef(null);
+  const cloudCache = useMemo(() => ({ lists: new Map(), catalogs: new Map(), choices: null }), [auth.authenticated, auth.username]);
   const [authForm, setAuthForm] = useState({ username: '', password: '', confirmPassword: '' });
   const [authError, setAuthError] = useState('');
   const [settingsDialogOpen, setSettingsDialogOpen] = useState(false);
@@ -2748,7 +2749,7 @@ export default function App() {
             </Suspense>
           ) : null}
           {tab === 'cloud' ? <Suspense fallback={<div className="ops-empty">正在加载自动补机…</div>}>
-            <CloudWorkspace api={api} toast={toast} Dialog={Dialog} username={auth.username} search={search} initialSection={initialSection}
+            <CloudWorkspace api={api} toast={toast} Dialog={Dialog} cache={cloudCache} username={auth.username} search={search} initialSection={initialSection}
               onSearchScopeChange={setWorkspaceSearchScope} onSectionChange={section => saveWorkspaceLocation(auth.username, 'cloud', { section })}
               onConnect={server => {
                 setState(current => current.servers.some(item => item.id === server.id) ? current : { ...current, servers: [...current.servers, server] });

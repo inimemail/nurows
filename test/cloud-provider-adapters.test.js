@@ -330,17 +330,24 @@ test('GCP exposes asynchronous insert errors and rejects a partial inventory', a
   await assert.rejects(() => provider.list(), { kind: 'uncertain' });
 });
 
-test('Linode selector respects region capacity and filters unavailable images', async () => {
-  const provider = createCloudProvider('linode', {}, '', async url => {
+test('Linode selector respects region capacity, regional pricing and image availability', async () => {
+  const provider = createCloudProvider('linode', {}, '', async (url, request) => {
     const path = new URL(url).pathname;
+    if (path === '/v4/regions/availability') {
+      assert.deepEqual(JSON.parse(request.headers['X-Filter']), { plan: 'g6-nanode-1' });
+      return response({ data: [{ region: 'sg-sin-2', plan: 'g6-nanode-1', available: true }, { region: 'jp-tyo-3', plan: 'g6-nanode-1', available: false }], pages: 1 });
+    }
     if (path.endsWith('/availability')) return response([{ plan: 'g6-nanode-1', available: true }, { plan: 'g6-standard-1', available: false }]);
-    const data = path.endsWith('/regions') ? [{ id: 'sg-sin-2', label: 'Singapore 2' }]
-      : path.endsWith('/types') ? [{ id: 'g6-nanode-1', label: 'Nanode' }, { id: 'g6-standard-1', label: 'Standard' }]
+    const data = path.endsWith('/regions') ? [{ id: 'sg-sin-2', label: 'Singapore 2' }, { id: 'jp-tyo-3', label: 'Tokyo' }]
+      : path.endsWith('/types') ? [{ id: 'g6-nanode-1', label: 'Nanode', price: { monthly: 5 }, region_prices: [{ id: 'sg-sin-2', monthly: 6, hourly: 0.009 }] }, { id: 'g6-standard-1', label: 'Standard' }]
       : [{ id: 'linode/debian12', status: 'available' }, { id: 'linode/old', deprecated: true },
         { id: 'private/22', regions: [{ region: 'us-east', status: 'available' }] }];
     return response({ data, pages: 1 });
   });
   const catalog = await provider.catalogs('sg-sin-2');
   assert.deepEqual(catalog.sizes.map(item => item.id), ['g6-nanode-1']);
+  assert.deepEqual(catalog.sizes[0].price, { monthly: 6, hourly: 0.009 });
   assert.deepEqual(catalog.images.map(item => item.id), ['linode/debian12']);
+  const { regions } = await provider.catalogs('', { instanceType: 'g6-nanode-1' });
+  assert.deepEqual(regions.map(item => [item.id, item.disabled === true]), [['sg-sin-2', false], ['jp-tyo-3', true]]);
 });

@@ -230,6 +230,44 @@ test('a consumed IP remains protected and its pool receives a replacement', asyn
   assert.equal(f.cloud.inspect(vm.id).phase, 'allocated');
 });
 
+test('sync adopts a matching running instance while preserving DNS references and manual opt-outs', async t => {
+  const f = fixture(t);
+  for (const [id, address, region] of [['idle', '178.128.12.11', 'sg-sin-2'], ['live', '178.128.12.12', 'sg-sin-2'], ['outside', '178.128.12.13', 'us-east']]) {
+    f.instances.set(id, { remoteId: id, resourceIdentity: id, name: id, region, status: 'running', addresses: [address] });
+  }
+  f.state.dnsBindings.push({ id: 'dns', currentValues: ['178.128.12.12'] });
+  assert.deepEqual(await f.cloud.syncAccount(f.account.id, ''), { synced: 3, adopted: 0 });
+  f.enable();
+  assert.deepEqual(await f.cloud.syncAccount(f.account.id, ''), { synced: 3, adopted: 1 });
+  const idle = f.vms().find(vm => vm.remoteId === 'idle');
+  const live = f.vms().find(vm => vm.remoteId === 'live');
+  assert.equal(idle.ruleId, f.rule.id);
+  assert.equal(live.managed, false);
+  assert.equal(f.cloud.inspect(live.id).usage.used, true);
+  assert.deepEqual(f.cloud.inspect(live.id).adoptRules, []);
+  assert.equal(f.vms().find(vm => vm.remoteId === 'outside').managed, false);
+  assert.deepEqual(f.state.ipAssets, []);
+  await f.advance();
+  assert.equal(f.cloud.targets('p1')[0].address, idle.addresses[0]);
+  f.reports(true); await f.advance();
+  assert.equal(f.cloud.preview(f.rule.id).available, 1);
+  assert.deepEqual(f.actions, []);
+  f.cloud.manage(idle.id, 'detach');
+  assert.deepEqual(await f.cloud.syncAccount(f.account.id, ''), { synced: 3, adopted: 0 });
+  assert.equal(f.cloud.inspect(idle.id).held, true);
+});
+
+test('sync leaves the rule choice open when more than one pool matches an instance', async t => {
+  const f = fixture(t);
+  f.state.ipPools.push({ id: 'pool6', name: 'IPv6', enabled: true, assetIds: [], probeIds: ['p1', 'p2'] });
+  const ipv6 = f.cloud.saveRule({ ...f.rule, family: 6, poolId: 'pool6' });
+  f.enable();
+  f.cloud.enable(ipv6.id, true, f.cloud.preview(ipv6.id).revision);
+  f.instances.set('dual', { remoteId: 'dual', name: 'dual', region: 'sg-sin-2', status: 'running', addresses: ['178.128.12.20', '2001:4860::8888'] });
+  assert.deepEqual(await f.cloud.syncAccount(f.account.id, ''), { synced: 1, adopted: 0 });
+  assert.deepEqual(f.cloud.inspect(f.vms()[0].id).adoptRules.map(rule => rule.family).sort(), [4, 6]);
+});
+
 test('recovery finds a submitted creation after restart and does not create a second VM', async t => {
   const f = fixture(t);
   f.outcomes.set('sg-sin-2', 'lost');
@@ -296,13 +334,13 @@ test('an account cooldown stops pending catalog calls and survives a proxy edit'
   });
   const catalog = cloud.catalog(f.account.id, { region: 'sg-sin-2' });
   await assert.rejects(catalog, /限流/);
-  assert.deepEqual(calls, ['/v4/regions', '/v4/linode/types']);
+  assert.deepEqual(calls, ['/v4/linode/types']);
   const changed = cloud.saveAccount({ ...f.account, proxyId: proxy.id }, f.account.id);
   assert.equal(changed.phase, 'limited');
   assert.equal(changed.due, f.deps.now() + 180000);
   await assert.rejects(cloud.discoverAccount({ id: f.account.id, proxyId: '' }), { statusCode: 429 });
   await assert.rejects(cloud.syncAccount(f.account.id, ''), { statusCode: 429 });
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 1);
   f.moveClock(180000);
   await cloud.tick();
   assert.equal(cloud.list('accounts', {}).items[0].phase, 'online');
@@ -846,6 +884,15 @@ test('rule defaults depend on the primary provider and an empty daily cap allows
   assert.equal(f.cloud.saveRule({ ...limited, dailyLimit: '' }, limited.id).dailyLimit, null);
   assert.equal(f.cloud.preview(linode.id).attempts, 7);
   assert.equal(f.cloud.preview(linode.id).starts, 1);
+});
+
+test('a rule preserves the preferred region and all selected backup regions beyond the former limit', t => {
+  const f = fixture(t);
+  const regions = ['sg-sin-2', ...Array.from({ length: 20 }, (_, index) => 'fixture-region-' + index)];
+  const rule = f.cloud.saveRule({ ...f.rule, profiles: [{ ...f.rule.profiles[0], regions }] }, f.rule.id);
+  assert.deepEqual(rule.profiles[0].regions, regions);
+  assert.deepEqual(f.cloud.preview(rule.id).routes.map(route => route.region), regions);
+  assert.equal(f.cloud.list('rules', { summary: '1' }).items[0].regions, 'sg-sin-2 +20');
 });
 
 test('cloud account proxies are isolated, follow proxy edits, and never fall back to a direct connection', async t => {

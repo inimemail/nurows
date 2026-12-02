@@ -1,4 +1,5 @@
 export const MAX_CLOUD_RULE_ACCOUNTS = 10;
+export const MAX_CLOUD_RULE_REGIONS = 500;
 export const DEFAULT_CLOUD_CHECK_INTERVAL = 60;
 export const DEFAULT_LINODE_RULE_TARGET = 4;
 

@@ -1,7 +1,7 @@
-import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, CircleAlert, Cloud, Copy, Database, Eye, EyeOff, History, Layers, Plus, RefreshCw, Server, ShieldCheck, X } from 'lucide-react';
+import { createContext, useContext, useEffect, useRef, useState } from 'react';
+import { Activity, ChevronDown, CircleAlert, Cloud, Copy, Database, Eye, EyeOff, History, Layers, Plus, RefreshCw, Server, ShieldCheck, X } from 'lucide-react';
 import { startPolling } from '../shared/polling.js';
-import { CLOUD_NETWORK, CLOUD_PROVIDERS, CLOUD_STATES, DEFAULT_CLOUD_CHECK_INTERVAL, DEFAULT_LINODE_RULE_TARGET, MAX_CLOUD_RULE_ACCOUNTS, cloudRepairAction } from '../shared/cloud-providers.js';
+import { CLOUD_NETWORK, CLOUD_PROVIDERS, CLOUD_STATES, DEFAULT_CLOUD_CHECK_INTERVAL, DEFAULT_LINODE_RULE_TARGET, MAX_CLOUD_RULE_ACCOUNTS, MAX_CLOUD_RULE_REGIONS, cloudRepairAction } from '../shared/cloud-providers.js';
 import { copyNoteText } from './note-clipboard.js';
 import { readWorkspaceLocation, saveWorkspaceLocation } from './workspace-location.js';
 import Select from './CloudSelect.jsx';
@@ -17,6 +17,7 @@ const sections = [
 const providerName = id => CLOUD_PROVIDERS[id]?.label || id;
 const stateName = phase => CLOUD_STATES[phase] || phase || '—';
 const when = date => date ? new Date(date).toLocaleString('zh-CN', { hour12: false }) : '—';
+const syncedInstances = ({ synced, adopted }) => `已同步 ${synced} 台${adopted === undefined ? '' : ` · 纳入补机 ${adopted} 台`}`;
 const PROVIDERS = Object.entries(CLOUD_PROVIDERS).map(([id, info]) => ({ id, name: info.label }));
 const EMPTY = { accounts: [], pools: [], probes: [], bots: [], tasks: [], rules: [], proxies: [] };
 const ACTIONS = [['start', '开机'], ['stop', '关机'], ['reboot', '重启'], ['rotate', '更换 IPv4'], ['delete', '删除']];
@@ -31,11 +32,11 @@ const editRule = item => ({ ...item, targetMode: item.targetMode ?? 'inventory',
   attemptsPerRound: item.attemptsPerRound ?? (item.checkType === 'ping' ? 3 : 2), failuresRequired: item.failuresRequired ?? 2,
   profiles: item.profiles.map(p => ({ ...p, spec: { ...p.spec, password: '' } })) });
 
-export default function CloudWorkspace({ api, toast, Dialog, username, search = '', initialSection, onSectionChange, onSearchScopeChange, onConnect }) {
+export default function CloudWorkspace({ api, toast, Dialog, cache, username, search = '', initialSection, onSectionChange, onSearchScopeChange, onConnect }) {
   const [saved] = useState(() => readWorkspaceLocation(username, 'cloud-filters') || {});
   const [section, setSection] = useState(() => sections.some(([id]) => id === initialSection) ? initialSection : 'rules');
-  const [data, setData] = useState(null);
-  const [choices, setChoices] = useState(EMPTY);
+  const [, refreshList] = useState(0);
+  const [choices, setChoices] = useState(() => cache.choices?.data || EMPTY);
   const [provider, setProvider] = useState(saved.provider || '');
   const [accountFilter, setAccountFilter] = useState(saved.accountFilter || '');
   const [regionFilter, setRegionFilter] = useState(saved.regionFilter || '');
@@ -47,19 +48,24 @@ export default function CloudWorkspace({ api, toast, Dialog, username, search = 
   const [editor, setEditor] = useState(null);
   const [confirm, setConfirm] = useState(null);
   const [details, setDetails] = useState(null);
+  const [preview, setPreview] = useState(null);
   const [result, setResult] = useState(null);
   const [credential, setCredential] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [choicesError, setChoicesError] = useState('');
   const [formError, setFormError] = useState('');
   const lock = useRef(false);
   const version = useRef(0);
-  const latest = useRef('');
+  const dialogRequest = useRef(null);
   const mounted = useRef(false);
-  const catalogCache = useMemo(() => new Map(), [username]);
-  const dialogOpen = Boolean(editor || confirm || details || result || credential);
+  const catalogCache = cache.catalogs;
+  const dialogOpen = Boolean(editor || confirm || details || result || credential || preview);
+  const listPath = '/list/' + section + '?' + new URLSearchParams({ provider, accountId: section === 'instances' ? accountFilter : '',
+    region: section === 'instances' ? regionFilter : '', status: section === 'instances' ? instanceStatus : '', search: query, page, summary: '1' });
+  const data = cache.lists.get(listPath)?.data;
 
-  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; dialogRequest.current?.abort(); }; }, []);
   useEffect(() => { onSearchScopeChange?.({ tab: 'cloud', section: 'cloud' }); }, [onSearchScopeChange]);
   useEffect(() => {
     saveWorkspaceLocation(username, 'cloud-filters', { provider, accountFilter, regionFilter, instanceStatus, page });
@@ -71,38 +77,51 @@ export default function CloudWorkspace({ api, toast, Dialog, username, search = 
   }, [search, query]);
   useEffect(() => {
     if (dialogOpen) return;
-    const qs = new URLSearchParams({ provider, accountId: section === 'instances' ? accountFilter : '', region: section === 'instances' ? regionFilter : '',
-      status: section === 'instances' ? instanceStatus : '', search: query, page, summary: '1' });
-    let active = true;
+    setError('');
     let interval = 20000;
     const stop = startPolling(async signal => {
       if (lock.current) return;
+      const cached = cache.lists.get(listPath);
+      const age = Date.now() - (cached?.updated || 0);
+      const refreshAfter = cached?.data.active ? 5000 : 20000;
+      if (age < refreshAfter) { interval = refreshAfter - age; return; }
       const before = version.current;
-      const next = await api(ROOT + '/list/' + section + '?' + qs, { signal });
-      if (!active || signal.aborted || before !== version.current) return;
+      const next = await api(ROOT + listPath, { signal });
+      if (signal.aborted || before !== version.current) return;
       interval = next.active ? 5000 : 20000;
       const signature = JSON.stringify(next);
-      if (latest.current !== signature) { latest.current = signature; setData(next); }
+      cache.lists.delete(listPath);
+      if (cache.lists.size >= 12) cache.lists.delete(cache.lists.keys().next().value);
+      cache.lists.set(listPath, { data: cached?.signature === signature ? cached.data : next, signature, updated: Date.now() });
+      if (cached?.signature !== signature) refreshList(value => value + 1);
       setError('');
-    }, () => interval, { onError: err => { interval = 20000; if (active) setError(err.message); } });
-    return () => { active = false; stop(); };
-  }, [api, section, provider, accountFilter, regionFilter, instanceStatus, query, page, revision, dialogOpen]);
+    }, () => interval, { onError: err => { interval = 20000; setError(err.message); } });
+    return stop;
+  }, [api, cache, listPath, revision, dialogOpen]);
   useEffect(() => {
+    if (cache.choices?.expires > Date.now()) return;
     const controller = new AbortController();
     api(ROOT + '/choices', { signal: controller.signal }).then(value => {
-      if (!controller.signal.aborted) setChoices(value);
-    }).catch(err => { if (!controller.signal.aborted) setError(err.message); });
+      if (controller.signal.aborted) return;
+      cache.choices = { data: value, expires: Date.now() + 30000 };
+      setChoices(value);
+      setChoicesError('');
+    }).catch(err => { if (!controller.signal.aborted) setChoicesError(err.message); });
     return () => controller.abort();
-  }, [api, revision]);
+  }, [api, cache, revision, section]);
 
-  function resetPage() { setData(null); latest.current = ''; setPage(1); setSelected([]); }
+  function resetPage() { setPage(1); setSelected([]); }
   function openEditor(value) { setFormError(''); setEditor(value); }
   function switchSection(next) {
     if (next === section) return;
     setSection(next); resetPage(); setProvider(''); setAccountFilter(''); setRegionFilter(''); setInstanceStatus('');
     onSectionChange?.(next);
   }
-  const reload = () => setRevision(value => value + 1);
+  const reload = () => {
+    cache.choices = null;
+    for (const entry of cache.lists.values()) entry.updated = 0;
+    setRevision(value => value + 1);
+  };
   const request = (path, method = 'GET', body) => api(ROOT + path, {
     method, ...(body === undefined ? {} : { body: JSON.stringify(body) })
   });
@@ -132,22 +151,28 @@ export default function CloudWorkspace({ api, toast, Dialog, username, search = 
       setSelected([]);
     }, action === 'delete');
   }
-  async function showPreview(item, enable = false) {
-    await run(async () => {
-      const plan = await request('/rules/' + item.id + '/preview');
-      const content = <Plan plan={plan} />;
-      if (enable) ask('确认启用 · ' + item.name, <>{content}<p>确认后按这条规则自动创建实例，并按替换策略处理故障机。云资源可能产生费用。</p></>, async () => {
-        await request('/rules/' + item.id + '/enable', 'POST', { enabled: true, confirm: true, revision: plan.revision });
-        toast('自动补机已启用');
-      });
-      else setResult({ title: '补机预演 · ' + item.name, content });
-    }, false);
+  function readDialog(path, apply, onError) {
+    dialogRequest.current?.abort();
+    const controller = new AbortController();
+    dialogRequest.current = controller;
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
+    api(ROOT + path, { signal }).then(value => {
+      if (!signal.aborted) apply(value);
+    }).catch(error => {
+      if (!controller.signal.aborted) onError(signal.aborted ? '读取超时，请重试' : error.message);
+    });
+  }
+  function showPreview(item, enable = false) {
+    setFormError('');
+    const pending = { item, enable };
+    setPreview(pending);
+    readDialog('/rules/' + item.id + '/preview', plan => setPreview({ ...pending, plan }), error => setPreview({ ...pending, error }));
   }
   function openRule(item, duplicate = false) {
-    return run(async () => {
-      const rule = await request('/rules/' + item.id);
-      openEditor({ kind: 'rules', value: editRule(duplicate ? { ...rule, id: undefined, enabled: false, name: rule.name + ' 副本' } : rule) });
-    }, false);
+    const pending = { kind: 'rules', value: item, loading: true, duplicate };
+    openEditor(pending);
+    readDialog('/rules/' + item.id, rule => openEditor({ kind: 'rules', duplicate, value: editRule(duplicate ? { ...rule, id: undefined, enabled: false, name: rule.name + ' 副本' } : rule) }),
+      error => setEditor({ ...pending, error }));
   }
   function saveEditor() {
     return run(async () => {
@@ -190,7 +215,11 @@ export default function CloudWorkspace({ api, toast, Dialog, username, search = 
   const actionLabel = { rules: '新建规则', accounts: '添加账号', instances: '创建实例' }[section];
   const filterOptions = choices.accounts.filter(item => !provider || item.provider === provider);
   const copy = value => copyNoteText(value).then(() => toast('已复制')).catch(err => toast(err.message));
-  const openDetails = row => run(async () => { setDetails(await request('/instances/' + row.id)); }, false);
+  function openDetails(row) {
+    const pending = { ...row, loading: true };
+    setDetails(pending);
+    readDialog('/instances/' + row.id, setDetails, error => setDetails({ ...pending, error }));
+  }
   function manage(row, action, ruleId) {
     const label = { hold: '禁止自动回收', release: '解除保留', detach: '移出托管', adopt: '纳入补机规则', cancel: '取消排队创建' }[action];
     ask(label, <p>{row.name} · {row.addresses.join(' / ')}</p>, async () => {
@@ -198,7 +227,7 @@ export default function CloudWorkspace({ api, toast, Dialog, username, search = 
       setDetails(null); toast('已更新托管设置');
     });
   }
-  const closeEditor = () => { if (!busy) setEditor(null); };
+  const closeEditor = () => { if (!busy) { dialogRequest.current?.abort(); setEditor(null); } };
   const openAccountToken = () => {
     setFormError('');
     setCredential({ kind: 'token', accountId: editor.value.id, input: '', value: '' });
@@ -230,7 +259,7 @@ export default function CloudWorkspace({ api, toast, Dialog, username, search = 
           } })}><Plus size={16} />{actionLabel}</button>}
         </div>
       </div>
-      {error && <p className="auth-error" role="alert">{error}</p>}
+      {(error || choicesError) && <p className="auth-error" role="alert">{error || choicesError}</p>}
       {rows.length > 0 && ['accounts', 'instances'].includes(section) &&
         <div className={'cloud-bulk ' + (picked.length ? 'has-selection' : '')}>
           <label><input type="checkbox" checked={picked.length === rows.length} onChange={() => setSelected(picked.length === rows.length ? [] : rows.map(row => row.id))} /> 全选本页</label>
@@ -240,7 +269,7 @@ export default function CloudWorkspace({ api, toast, Dialog, username, search = 
             setResult({ title: '批量测活', rows: response.results.map(entry => ({ label: picked.find(row => row.id === entry.id)?.name, message: entry.result?.message || entry.message })) });
           })}>批量测活</button><button className="ghost" disabled={busy || !picked.length || picked.length > 20} onClick={() => run(async () => {
             const response = await request('/accounts/sync', 'POST', { ids: picked.map(row => row.id) });
-            setResult({ title: '批量同步实例', rows: response.results.map(entry => ({ label: picked.find(row => row.id === entry.id)?.name, message: entry.message || '已同步 ' + entry.synced + ' 台' })) });
+            setResult({ title: '批量同步实例', rows: response.results.map(entry => ({ label: picked.find(row => row.id === entry.id)?.name, message: entry.message || syncedInstances(entry) })) });
           })}>同步所选账号</button></> : ACTIONS.filter(([id]) => id !== 'rotate' || rows.some(row => row.canRotate && row.managed))
             .map(([id, label]) => <button key={id} className={'ghost ' + (id === 'delete' ? 'danger-text-button' : '')} disabled={busy || id === 'rotate' && picked.some(row => !row.canRotate || !row.managed)} onClick={() => askAction(id, picked)}>批量{label}</button>))}
         </div>}
@@ -312,16 +341,17 @@ export default function CloudWorkspace({ api, toast, Dialog, username, search = 
       </div>}
     </div>
 
-    {editor && <Dialog className="cloud-editor-dialog" title={editor.kind === 'import' ? '批量导入云账号' : editor.kind === 'sync' ? '同步云端虚拟机' : editor.value.id ? '编辑' + title : actionLabel} wide onClose={closeEditor}
-      footer={<><span /><div className="dialog-actions"><button className="ghost" disabled={busy} onClick={closeEditor}>取消</button><button className="primary" type="submit" form="cloud-editor" disabled={busy}>{busy ? '处理中…' : editor.kind === 'sync' ? '同步' : editor.kind === 'instances' ? '确认创建' : '保存'}</button></div></>}>
-      <form id="cloud-editor" className="cloud-form" onSubmit={e => { e.preventDefault(); if (editor.kind === 'sync') run(async () => {
+    {editor && <Dialog className={'cloud-dialog cloud-editor-dialog' + (['rules', 'instances'].includes(editor.kind) ? ' cloud-form-dialog' : '')}
+      title={editor.duplicate ? '复制补机规则' : editor.kind === 'import' ? '批量导入云账号' : editor.kind === 'sync' ? '同步云端虚拟机' : editor.value.id ? '编辑' + title : actionLabel} onClose={closeEditor}
+      footer={<div className="dialog-actions"><button className="ghost" disabled={busy} onClick={closeEditor}>{editor.loading ? '关闭' : '取消'}</button>{!editor.loading && <button className="primary" type="submit" form="cloud-editor" disabled={busy}>{busy ? '处理中…' : editor.kind === 'sync' ? '同步' : editor.kind === 'instances' ? '确认创建' : '保存'}</button>}</div>}>
+      {editor.loading ? <DialogStatus label="正在读取规则设置…" error={editor.error} onRetry={() => openRule(editor.value, editor.duplicate)} /> : <form id="cloud-editor" className="cloud-form" onSubmit={e => { e.preventDefault(); if (editor.kind === 'sync') run(async () => {
         const response = await request('/accounts/' + editor.value.id + '/sync', 'POST', { region: editor.value.region });
-        toast('已同步 ' + response.synced + ' 台实例'); setEditor(null);
+        toast(syncedInstances(response)); setEditor(null);
       }); else saveEditor(); }}>
         {editor.kind === 'accounts' && <AccountForm value={editor.value} patch={patch} bots={choices.bots} proxies={choices.proxies || []} api={api} onViewToken={openAccountToken} />}
         {editor.kind === 'rules' && <RuleForm value={editor.value} patch={patch} choices={choices} api={api} />}
         {editor.kind === 'instances' && <InstanceForm value={editor.value} patch={patch} accounts={choices.accounts} api={api} />}
-        {editor.kind === 'sync' && <><p>{editor.value.name}</p>{editor.value.provider === 'aws' && <SyncRegion value={editor.value} patch={patch} api={api} />}</>}
+        {editor.kind === 'sync' && <><p>{editor.value.name} · 符合唯一已启用补机规则的空闲实例会自动纳入。</p>{editor.value.provider === 'aws' && <SyncRegion value={editor.value} patch={patch} api={api} />}</>}
         {editor.kind === 'import' && <>
           <Select label="未指定 provider 时使用" items={Object.entries(CLOUD_PROVIDERS).map(([id, info]) => ({ id, name: info.label }))} value={editor.value.provider} onChange={provider => patch({ provider })} />
           <label className="cloud-field"><span>{['linode', 'digitalocean'].includes(editor.value.provider)
@@ -330,44 +360,43 @@ export default function CloudWorkspace({ api, toast, Dialog, username, search = 
             <textarea rows={8} autoComplete="off" spellCheck={false} placeholder={'[{"name":"账号一","credentials":{"token":"本地填入"}}]'} value={editor.value.json} onChange={e => patch({ json: e.target.value })} required /></label>
         </>}
         {!credential && formError && <p className="auth-error" role="alert">{formError}</p>}
-      </form>
+      </form>}
     </Dialog>}
 
-    {details && !confirm && !credential && <Dialog title={details.name} wide onClose={() => setDetails(null)}>
-      <div className="cloud-detail">
-        <div className="cloud-detail-meta"><Badge phase={details.phase} /><span>{details.accountName} · {details.region} · {details.remoteId || '尚无云端 ID'}</span></div>
-        <div>{details.addresses.join(' / ') || '暂无公网地址'}</div>
-        {details.message && <p>{details.message}</p>}
-        {details.usage.details?.some(ip => ip.references.length) && <ul className="cloud-confirm-list">{details.usage.details.flatMap(ip => ip.references.map(ref => <li key={ip.address + ref.id}>{ip.address} · {ref.name} · {ref.detail}</li>))}</ul>}
-        <div className="cloud-actions">{ACTIONS.filter(([id]) => id !== 'rotate' || details.canRotate && details.managed).map(([id, name]) => <button className={'ghost ' + (id === 'delete' ? 'danger-text-button' : '')}
-          key={id} disabled={busy || !details.remoteId || id !== 'start' && details.usage.used || id === 'rotate' && (!details.canRotate || !details.managed)} onClick={() => askAction(id, [details])}>{name}</button>)}</div>
-        <div className="cloud-actions">
-          {details.canCancel && <button className="ghost" onClick={() => manage(details, 'cancel')}>取消排队创建</button>}
-          <button className="ghost" onClick={() => manage(details, details.held || details.phase === 'allocated' ? 'release' : 'hold')}>{details.held || details.phase === 'allocated' ? '解除保留' : '禁止自动回收'}</button>
-          {details.managed && <button className="ghost" onClick={() => manage(details, 'detach')}>移出托管</button>}
-          {details.passwordConfigured && <button className="ghost" onClick={() => setCredential({ kind: 'password', input: '', value: '' })}>查看实例密码</button>}
-          {details.privateKeyAvailable && <button className="ghost" onClick={() => setCredential({ kind: 'private-key', input: '', value: '' })}>查看连接私钥</button>}
-          {details.passwordConfigured && details.status === 'running' && details.addresses.length > 0 && <button className="ghost" onClick={() =>
-            ask('连接网页终端', <p>将 {details.addresses[0]} 加入服务器列表并打开 SSH 终端。</p>, async () => {
-              const { server } = await request('/instances/' + details.id + '/ssh', 'POST', { address: details.addresses[0], confirm: true });
-              onConnect?.(server);
-            })}>连接网页终端</button>}
-        </div>
-        {!details.ruleId && <Select label="纳入补机规则" none="请选择" items={choices.rules} value="" onChange={ruleId => { if (ruleId) manage(details, 'adopt', ruleId); }} />}
-      </div>
+    {details && !confirm && !credential && <Dialog title={details.name} className="cloud-dialog cloud-instance-dialog" onClose={() => { dialogRequest.current?.abort(); setDetails(null); }}>
+      {details.loading ? <DialogStatus label="正在读取实例状态和地址引用…" error={details.error} onRetry={() => openDetails(details)} /> : <InstanceDetails instance={details} busy={busy} onCopy={copy} onAction={action => askAction(action, [details])}
+        onManage={(action, ruleId) => manage(details, action, ruleId)} onCredential={kind => setCredential({ kind, input: '', value: '' })}
+        onTerminal={() => ask('连接网页终端', <p>将 {details.addresses[0]} 加入服务器列表并打开 SSH 终端。</p>, async () => {
+          const { server } = await request('/instances/' + details.id + '/ssh', 'POST', { address: details.addresses[0], confirm: true });
+          onConnect?.(server);
+        })} />}
     </Dialog>}
-    {confirm && <Dialog title={confirm.title} onClose={() => { if (!busy) setConfirm(null); }} footer={<><span /><div className="dialog-actions">
+    {preview && <Dialog title={preview.enable ? '启用补机规则' : '补机预演'} className="cloud-dialog cloud-preview-dialog"
+      onClose={() => { if (!busy) { dialogRequest.current?.abort(); setPreview(null); } }}
+      footer={<div className="dialog-actions">
+        <button className="ghost" disabled={busy} onClick={() => { dialogRequest.current?.abort(); setPreview(null); }}>{preview.enable ? '取消' : '关闭'}</button>
+        {preview.enable && <button className="primary" disabled={busy || !preview.plan} onClick={() => run(async () => {
+          await request('/rules/' + preview.item.id + '/enable', 'POST', { enabled: true, confirm: true, revision: preview.plan.revision });
+          setPreview(null);
+          toast('自动补机已启用');
+        })}>{busy ? '正在启用…' : '确认启用'}</button>}
+      </div>}>
+      {preview.plan ? <Plan plan={preview.plan} name={preview.item.name} /> : <DialogStatus label="正在计算补机预演…" error={preview.error} onRetry={() => showPreview(preview.item, preview.enable)} />}
+      {preview.enable && preview.plan && <p className="cloud-preview-note">启用后会按规则创建和替换实例，可能产生云资源费用。</p>}
+      {formError && <p className="auth-error" role="alert">{formError}</p>}
+    </Dialog>}
+    {confirm && <Dialog title={confirm.title} className="cloud-dialog" onClose={() => { if (!busy) setConfirm(null); }} footer={<div className="dialog-actions">
       <button className="ghost" disabled={busy} onClick={() => setConfirm(null)}>取消</button>
       <button className={'primary ' + (confirm.danger ? 'danger-action' : '')} disabled={busy} onClick={() => run(async () => {
         await confirm.accept(); setConfirm(null); setDetails(null);
       })}>{busy ? '提交中…' : '确认执行'}</button>
-    </div></>}>
+    </div>}>
       <div className="cloud-detail">{confirm.content}{formError && <p className="auth-error" role="alert">{formError}</p>}</div>
     </Dialog>}
-    {result && <Dialog title={result.title} wide onClose={() => setResult(null)}>
-      <div className="cloud-detail">{result.content || <ul className="cloud-confirm-list">{result.rows.map((row, index) => <li key={index}>{row.label} · {row.message}</li>)}</ul>}</div>
+    {result && <Dialog title={result.title} className="cloud-dialog" onClose={() => setResult(null)}>
+      <ul className="cloud-result-list">{result.rows.map((row, index) => <li key={index}><strong>{row.label}</strong><span>{row.message}</span></li>)}</ul>
     </Dialog>}
-    {credential && <Dialog title={credential.kind === 'token' ? '查看已保存的 API Token' : credential.kind === 'private-key' ? '实例连接私钥' : '实例密码'}
+    {credential && <Dialog className="cloud-dialog" title={credential.kind === 'token' ? '查看已保存的 API Token' : credential.kind === 'private-key' ? '实例连接私钥' : '实例密码'}
       onClose={() => { if (!busy) { setCredential(null); setFormError(''); } }}>
       <form className="cloud-form" onSubmit={e => { e.preventDefault(); run(async () => {
         const path = credential.kind === 'token' ? '/accounts/' + credential.accountId + '/token' : '/instances/' + details.id + '/' + credential.kind;
@@ -383,25 +412,104 @@ export default function CloudWorkspace({ api, toast, Dialog, username, search = 
   </section></CatalogCache.Provider>;
 }
 
+function InstanceDetails({ instance, busy, onCopy, onAction, onManage, onCredential, onTerminal }) {
+  const { usage, adoptRules = [], addresses, ruleName } = instance;
+  const protectedAddress = usage.used;
+  const canRelease = instance.held || instance.phase === 'allocated';
+  const ruleStatus = ruleName || (protectedAddress ? '地址正在使用，保留现有实例'
+    : instance.held ? '已设为人工保留' : adoptRules.length > 1 ? '匹配到多条规则，请选择归属'
+      : adoptRules.length === 1 ? '可在账号同步时自动纳入' : '当前无可纳入的补机规则');
+  return <div className="cloud-instance-detail">
+    <div className="cloud-detail-meta"><Badge phase={instance.phase} /><span>{[instance.accountName, instance.region, instance.remoteId].filter(Boolean).join(' · ')}</span></div>
+    <section className="cloud-section cloud-instance-addresses">
+      <h3>公网地址</h3>
+      {addresses.length ? addresses.map(address => {
+        const refs = usage.details?.find(ip => ip.address === address)?.references || [];
+        return <div className="cloud-instance-address" key={address}>
+          <div><span className="cloud-instance-family">IPv{address.includes(':') ? 6 : 4}</span><code>{address}</code>
+            <button type="button" className="ghost icon-button" aria-label={'复制 ' + address} onClick={() => onCopy(address)}><Copy size={15} /></button></div>
+          {refs.length > 0 && <ul>{refs.map(ref => <li key={ref.type + ':' + ref.id}><strong>{ref.name}</strong><span>{ref.detail}</span></li>)}</ul>}
+        </div>;
+      }) : <p>暂无公网地址</p>}
+    </section>
+    <section className="cloud-section">
+      <h3>补机托管</h3>
+      <p>{ruleStatus}</p>
+      {instance.message && <p>{instance.message}</p>}
+      {adoptRules.length > 1 && <Select label="选择补机规则" hideLabel placeholder="选择补机规则" items={adoptRules.map(rule => ({ ...rule, detail: 'IPv' + rule.family }))}
+        value="" onChange={ruleId => onManage('adopt', ruleId)} />}
+      <div className="cloud-actions">
+        {adoptRules.length === 1 && <button type="button" className="ghost" disabled={busy} onClick={() => onManage('adopt', adoptRules[0].id)}>纳入 {adoptRules[0].name}</button>}
+        {instance.canCancel && <button type="button" className="ghost" disabled={busy} onClick={() => onManage('cancel')}>取消排队创建</button>}
+        {instance.remoteId && <button type="button" className="ghost" disabled={busy || canRelease && protectedAddress} onClick={() => onManage(canRelease ? 'release' : 'hold')}>{canRelease ? '解除保留' : '禁止自动回收'}</button>}
+        {instance.managed && <button type="button" className="ghost" disabled={busy} onClick={() => onManage('detach')}>移出托管</button>}
+      </div>
+    </section>
+    <section className="cloud-instance-controls">
+      <h3>实例操作</h3>
+      <div className="cloud-actions">
+        {ACTIONS.filter(([id]) => id !== 'rotate' || instance.canRotate && instance.managed).map(([id, name]) => <button type="button" key={id}
+          className={'ghost ' + (id === 'delete' ? 'danger-text-button cloud-instance-delete' : '')}
+          disabled={busy || !instance.remoteId || id !== 'start' && protectedAddress}
+          title={id !== 'start' && protectedAddress ? '公网地址仍在使用' : undefined} onClick={() => onAction(id)}>{name}</button>)}
+        {instance.passwordConfigured && <button type="button" className="ghost" onClick={() => onCredential('password')}>查看实例密码</button>}
+        {instance.privateKeyAvailable && <button type="button" className="ghost" onClick={() => onCredential('private-key')}>查看连接私钥</button>}
+        {instance.passwordConfigured && instance.status === 'running' && addresses.length > 0 && <button type="button" className="ghost" onClick={onTerminal}>连接网页终端</button>}
+      </div>
+    </section>
+  </div>;
+}
+
 function Badge({ phase }) {
   const tone = ['online', 'ready', 'running', 'success'].includes(phase) ? 'good'
     : ['bad_credentials', 'permission', 'failed', 'unhealthy', 'proxy_error', 'error'].includes(phase) ? 'bad'
       : ['stopped', 'disabled', 'deleted', 'missing', 'unknown'].includes(phase) ? 'muted' : 'pending';
   return <span className={'cloud-badge ' + tone}>{stateName(phase)}</span>;
 }
-function Plan({ plan }) {
-  return <div className="cloud-plan">
-    <div><ShieldCheck size={18} /><strong>{plan.poolName || '目标池不可用'}</strong></div>
-    <div className="cloud-plan-counts">
-      <span><b>{plan.available}/{plan.target}</b>{plan.targetMode === 'instances' ? '台可用备用机' : '可分配 IP'}</span><span><b>{plan.pending}</b>补充中</span><span><b>{plan.starts}</b>可新建</span>
-    </div>
-    {plan.reason && <p>{plan.reason}</p>}
-    <p>{plan.probes.length} 个验收探针 · 今日已排队创建 {plan.attempts} 台</p>
-    {plan.monthlyBudget > 0 && <p>按录入单价估算月费 ${plan.reservedMonthly.toFixed(2)} / ${plan.monthlyBudget.toFixed(2)} USD</p>}
-    <ol className="cloud-confirm-list">{plan.routes.map(row => <li key={row.accountId + row.region}>{row.accountName} · {row.region} · {row.managed}/{row.maxInstances} 台
-      {row.usable ? '' : ' · 暂不可用'}{row.repairAction === 'delete' ? ' · 销毁重建' : row.repairAction === 'rotate' ? ' · 支持时先换 IPv4' : ''}</li>)}</ol>
+function DialogStatus({ label, error, onRetry }) {
+  return <div className="cloud-dialog-status" role={error ? 'alert' : 'status'}>
+    {error ? <CircleAlert size={20} /> : <RefreshCw size={20} className="cloud-syncing" />}
+    <span>{error || label}</span>
+    {error && <button className="ghost" type="button" onClick={onRetry}>重试</button>}
   </div>;
 }
+
+function Plan({ plan, name }) {
+  const accounts = new Map();
+  for (const route of plan.routes) {
+    if (!accounts.has(route.accountId)) accounts.set(route.accountId, []);
+    accounts.get(route.accountId).push(route);
+  }
+  return <div className="cloud-plan">
+    <section className="cloud-plan-overview">
+      <div className="cloud-plan-heading"><span className="cloud-plan-icon"><Database size={18} /></span><div><h3>{name}</h3><p>{plan.poolName || '目标池不可用'}</p></div></div>
+      <dl className="cloud-plan-counts">
+        <div><dt>{plan.targetMode === 'instances' ? '可用备用机' : '可分配 IP'}</dt><dd>{plan.available}<small> / {plan.target}</small></dd></div>
+        <div><dt>补充中</dt><dd>{plan.pending}</dd></div>
+        <div><dt>本次可新建</dt><dd>{plan.starts}</dd></div>
+      </dl>
+      <progress aria-label="备用库存进度" max={Math.max(1, plan.target)} value={Math.min(plan.available, plan.target)} />
+      <div className="cloud-plan-meta"><span>{plan.probes.length} 个验收探针</span><span>今日已排队 {plan.attempts} 台</span>
+        {plan.monthlyBudget > 0 && <span>估算月费 ${plan.reservedMonthly.toFixed(2)} / ${plan.monthlyBudget.toFixed(2)} USD</span>}</div>
+    </section>
+    {plan.reason && <p className="cloud-plan-notice"><CircleAlert size={16} />{plan.reason}</p>}
+    {accounts.size > 0 && <section className="cloud-plan-routes">
+      <h3>补机顺序</h3>
+      {[...accounts].map(([id, routes]) => <div className="cloud-plan-account" key={id}>
+        <header><strong>{routes[0].accountName}</strong><span>已托管 {routes[0].managed} / {routes[0].maxInstances} 台</span></header>
+        <ol>{routes.slice(0, 1).map(row => <li key={row.region}>
+          <div><code>{row.region}</code><small>首选区域</small></div>
+          <span>{routeStatus(row)}</span>
+        </li>)}</ol>
+        {routes.length > 1 && <details className="cloud-plan-backups"><summary>{routes.length - 1} 个备用区域</summary><ol>{routes.slice(1).map(row => <li key={row.region}>
+          <div><code>{row.region}</code></div><span>{routeStatus(row)}</span>
+        </li>)}</ol></details>}
+      </div>)}
+    </section>}
+  </div>;
+}
+
+const routeStatus = row => !row.usable ? '暂不可用' : row.repairAction === 'delete' ? '销毁重建' : row.repairAction === 'rotate' ? '优先换 IPv4' : '仅通知';
 
 function Input({ label, onChange, ...props }) {
   return <label className="cloud-field"><span>{label}</span><input {...props} value={props.value ?? ''} onChange={e => onChange(e.target.value)} /></label>;
@@ -728,30 +836,32 @@ function SpecFields({ account, api, value, regions, onRegions, onChange, multipl
   const meta = CLOUD_PROVIDERS[account.provider];
   const network = CLOUD_NETWORK[account.provider];
   const wantsIpv6 = Number(family) === 6 || value.ipv6 === true;
+  const supportsRegionOfferings = ['linode', 'digitalocean', 'gcp'].includes(account.provider);
+  const instanceType = supportsRegionOfferings ? value.size : '';
   const discovery = useCatalog(api, account.id);
+  const offerings = useCatalog(api, account.id, { instanceType }, Boolean(instanceType));
+  const [overrideRegion, setOverrideRegion] = useState('');
   const region = regions[0] || '';
-  const allRegions = discovery.data.regions || [];
+  const allRegions = offerings.data.regions || discovery.data.regions || [];
+  const regionOptions = new Map(allRegions.map(option => [option.id, option]));
+  const currentOverride = regions.slice(1).includes(overrideRegion) ? overrideRegion : '';
   return <>
     <Select label={multiple ? '首选' + meta.region : meta.region} value={region} items={allRegions} required
+      disabled={Boolean(offerings.pending || offerings.error)}
       placeholder={discovery.pending ? '正在同步官方区域…' : '请选择官方区域'} onChange={next => onRegions([next, ...regions.slice(1).filter(item => item !== next)])} />
-    <CatalogStatus query={discovery} />
-    {multiple && region && <>
-      <Select label="备用区域" placeholder="从官方列表添加备用区域" value="" items={allRegions.filter(item => !regions.includes(item.id))}
-        disabled={regions.length >= 10} onChange={next => onRegions([...regions, next])} />
-      {regions.length > 1 && <div className="cloud-region-chips">
-        {regions.slice(1).map((item, index) => <button type="button" className="ghost" key={item} onClick={() => onRegions(regions.filter(current => current !== item))}
-          aria-label={'移除备用区域 ' + item}>{index + 1}. {allRegions.find(option => option.id === item)?.label || item}<X size={13} /></button>)}
-      </div>}
-    </>}
+    <CatalogStatus query={instanceType ? offerings : discovery} />
+    {multiple && region && <BackupRegions options={allRegions.filter(item => item.id !== region)} selected={regions.slice(1)}
+      disabled={Boolean(offerings.pending || offerings.error || discovery.pending && !allRegions.length)}
+      onChange={backups => onRegions([region, ...backups])} />}
     {region && <RegionSpec fields={value} onChange={onChange} account={account} region={region} api={api} wantsIpv6={wantsIpv6} />}
     {multiple && regions.length > 1 && ['aws', 'azure'].includes(account.provider) &&
       <p>{account.provider === 'aws' ? '备用区域需选当地 AMI。' : '备用区域需选当地 Azure 子网。'}</p>}
     {multiple && regions.length > 1 && <details className="cloud-form-advanced">
       <summary>单独配置备用区域</summary>
-      {regions.slice(1).map(item => <details key={item} className="cloud-form-panel cloud-region-override">
-        <summary>{allRegions.find(option => option.id === item)?.label || item}</summary>
-        <RegionOverride account={account} api={api} region={item} fields={overrides[item] || {}} onChange={next => onOverride(item, next)} inherited={value} wantsIpv6={wantsIpv6} />
-      </details>)}
+      <Select label="配置备用区域" value={currentOverride} onChange={setOverrideRegion} placeholder="选择要单独配置的区域"
+        items={regions.slice(1).map(id => ({ id, label: regionOptions.get(id)?.label || id, detail: overrides[id] && Object.keys(overrides[id]).length ? '已单独配置' : '' }))} />
+      {currentOverride && <RegionOverride key={currentOverride} account={account} api={api} region={currentOverride}
+        fields={overrides[currentOverride] || {}} onChange={next => onOverride(currentOverride, next)} inherited={value} wantsIpv6={wantsIpv6} />}
     </details>}
     {meta.password && <Input label="实例密码（可选）" type="password" autoComplete="new-password" value={value.password}
       onChange={password => onChange({ ...value, password })} minLength={12} placeholder={value.passwordConfigured ? '留空沿用已保存密码' : '留空自动生成'} />}
@@ -774,6 +884,44 @@ function SpecFields({ account, api, value, regions, onRegions, onChange, multipl
   </>;
 }
 
+function BackupRegions({ options, selected, disabled, onChange }) {
+  const [expanded, setExpanded] = useState(false);
+  const [query, setQuery] = useState('');
+  const disclosure = useRef(null);
+  const chosen = new Set(selected);
+  const optionIds = new Set(options.map(item => item.id));
+  const available = new Set(options.filter(item => !item.disabled).map(item => item.id));
+  const allSelected = !disabled && available.size > 0 && selected.length === available.size && selected.every(id => available.has(id));
+  const unavailableCount = disabled ? 0 : selected.filter(id => !available.has(id)).length;
+  const keyword = query.trim().toLowerCase();
+  const missing = selected.filter(id => !optionIds.has(id)).map(id => ({ id, disabled: true, detail: '官方目录暂未返回' }));
+  const matches = [...options, ...missing].filter(item => [item.label, item.id].some(value => value?.toLowerCase().includes(keyword)));
+  return <details ref={disclosure} className="cloud-backup-regions" onToggle={event => setExpanded(event.currentTarget.open)}>
+    <summary><strong>备用区域</strong><span>{allSelected ? `已全选 · ${selected.length} 个` : selected.length ? `已选 ${selected.length} 个` : '选择区域'}<ChevronDown size={15} aria-hidden="true" /></span></summary>
+    {expanded && <div className="cloud-backup-body">
+      <div className="cloud-backup-toolbar">
+        <button type="button" className="ghost" disabled={disabled || !available.size || available.size >= MAX_CLOUD_RULE_REGIONS} onClick={() => {
+          onChange(allSelected ? [] : [...new Set([...selected.filter(id => available.has(id)), ...available])]);
+          disclosure.current.open = false;
+          disclosure.current.querySelector('summary').focus();
+        }}>
+          {allSelected ? '取消全选' : '全选可用区域'}
+        </button>
+        <input type="search" aria-label="搜索备用区域" placeholder="搜索区域名称或代码" value={query} onChange={event => setQuery(event.target.value)} />
+      </div>
+      <div className="cloud-backup-list">
+        {matches.map(option => <label key={option.id} className={option.disabled ? 'unavailable' : ''}>
+          <input type="checkbox" checked={chosen.has(option.id)} disabled={disabled || !chosen.has(option.id) && (option.disabled || selected.length >= MAX_CLOUD_RULE_REGIONS - 1)}
+            onChange={event => onChange(event.target.checked ? [...selected, option.id] : selected.filter(id => id !== option.id))} />
+          <span><strong>{option.label || option.id}</strong><small>{[option.label !== option.id && option.label ? option.id : '', option.detail].filter(Boolean).join(' · ')}</small></span>
+        </label>)}
+        {!matches.length && <p>{disabled ? '正在读取区域选项…' : '没有匹配的区域'}</p>}
+      </div>
+      {unavailableCount > 0 && <p role="status">已选区域中有 {unavailableCount} 个暂不可用，可取消选择或单独配置机型。</p>}
+    </div>}
+  </details>;
+}
+
 function RegionOverride({ account, api, region, fields, onChange, inherited, wantsIpv6 }) {
   const [enabled, setEnabled] = useState(Object.keys(fields).length > 0 || ['aws', 'azure'].includes(account.provider));
   return <>
@@ -786,6 +934,10 @@ function RegionSpec({ account, api, region, fields, onChange, inherited, wantsIp
   const provider = account.provider;
   const info = useCatalog(api, account.id, { region });
   const { sizes, images, networks, firewalls, subnets, publishers, keys } = info.data;
+  const priceText = price => [price?.monthly === undefined ? '' : `$${price.monthly.toFixed(2)} / 月`,
+    price?.hourly === undefined ? '' : `$${price.hourly} / 小时`].filter(Boolean).join(' · ');
+  const selectedSize = fields.size || inherited?.size;
+  const selectedPrice = priceText(sizes?.find(item => item.id === selectedSize)?.price);
   const patch = values => onChange({ ...fields, ...values });
   const network = fields.network || inherited?.network;
   const networkChoice = networks?.find(row => row.id === network);
@@ -801,7 +953,11 @@ function RegionSpec({ account, api, region, fields, onChange, inherited, wantsIp
   return <>
     <CatalogStatus query={info} />
     <div className="cloud-form-grid">
-      {field('机型', 'size', sizes, true, provider === 'aws' ? { image: '' } : {})}
+      <div className="cloud-size-field">
+        {field('机型', 'size', sizes?.map(item => ({ ...item, detail: [priceText(item.price), item.detail].filter(Boolean).join(' · ') })), true, provider === 'aws' ? { image: '' } : {})}
+        {selectedPrice && <small>官方机型价 {selectedPrice}</small>}
+        {sizes && selectedSize && !sizes.some(item => item.id === selectedSize) && <small role="status">当前区域没有此机型，请更换机型。</small>}
+      </div>
       {provider === 'azure' ? <AzureImages account={account} api={api} region={region} value={fields.image || ''} inherited={inherited?.image}
         publishers={publishers} onChange={image => patch({ image })} /> :
         provider === 'aws' ? <AwsImages account={account} api={api} region={region} value={fields.image || ''} source={fields.imageSource} size={fields.size || inherited?.size}

@@ -29,6 +29,7 @@ export default function CloudSelect({ label, hideLabel, value, onChange, items =
   }
 
   function choose(option) {
+    if (option.disabled) return;
     onChange(String(option.id));
     close(true);
   }
@@ -103,7 +104,13 @@ export default function CloudSelect({ label, hideLabel, value, onChange, items =
     }
     if (['ArrowDown', 'ArrowUp'].includes(event.key)) {
       event.preventDefault();
-      setActive(index => Math.max(0, Math.min(shown.length - 1, index + (event.key === 'ArrowUp' ? -1 : 1))));
+      const step = event.key === 'ArrowUp' ? -1 : 1;
+      setActive(index => {
+        for (let next = index < 0 && step < 0 ? shown.length - 1 : index + step; next >= 0 && next < shown.length; next += step) {
+          if (!shown[next].disabled) return next;
+        }
+        return index;
+      });
     }
     if (event.key === 'Enter' && shown[active]) { event.preventDefault(); choose(shown[active]); }
   }
@@ -128,7 +135,7 @@ export default function CloudSelect({ label, hideLabel, value, onChange, items =
         value={query} onChange={event => { setQuery(event.target.value); setActive(-1); }} placeholder="输入名称或代码" /></label>}
       <div id={id} role="listbox" aria-label={label} className="cloud-select-list">
         {shown.map((option, index) => <button key={option.id} tabIndex={-1} id={id + '-' + index} data-index={index} type="button" role="option"
-          className={active === index ? 'active' : ''} aria-selected={String(option.id) === String(value)}
+          className={active === index ? 'active' : ''} aria-selected={String(option.id) === String(value)} disabled={option.disabled}
           onMouseDown={event => event.preventDefault()} onClick={() => choose(option)}>
           <span><strong>{option.name || option.label}</strong>
             {option.detail && <small>{option.detail}</small>}</span>

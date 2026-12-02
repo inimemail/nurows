@@ -48,12 +48,12 @@ export class CloudError extends Error {
   }
 }
 
-export async function cloudRequest(url, { token, body, method = 'GET', fetchImpl = fetch, includeHeaders = false } = {}) {
+export async function cloudRequest(url, { token, body, method = 'GET', fetchImpl = fetch, includeHeaders = false, headers = {} } = {}) {
   let response;
   try {
     response = await fetchImpl(url, {
       method, redirect: 'error', signal: AbortSignal.timeout(12000),
-      headers: { ...(token ? { Authorization: 'Bearer ' + token } : {}),
+      headers: { ...headers, ...(token ? { Authorization: 'Bearer ' + token } : {}),
         ...(body !== undefined ? { 'Content-Type': body instanceof URLSearchParams ? 'application/x-www-form-urlencoded' : 'application/json' } : {}) },
       body: body === undefined ? undefined : body instanceof URLSearchParams ? body : JSON.stringify(body)
     });
@@ -103,15 +103,22 @@ export function cloudInstance(id, name, region, size, image, status, addresses =
 
 const choices = (items, id = 'id', label = 'label') => items.map(item => ({ id: String(item[id]), label: item[label] || String(item[id]) }));
 const direct = task => task();
-const bearer = (base, token, fetchImpl, dispatch) => (path, method, body, beforeMutation) => dispatch(() => {
+const bearer = (base, token, fetchImpl, dispatch) => (path, method, body, beforeMutation, headers) => dispatch(() => {
   beforeMutation?.();
-  return cloudRequest(base + path, { token, method, body, fetchImpl });
+  return cloudRequest(base + path, { token, method, body, fetchImpl, headers });
 });
 const optional = (error, fallback) => {
   if (error.kind === 'permission' || error.kind === 'missing') return fallback();
   throw error;
 };
 const named = (items, field = 'name') => choices(items, field, field);
+const regionOption = (id, label, unavailable) => ({ id, label, ...(unavailable ? { disabled: true, detail: unavailable } : {}) });
+const sizePrice = (monthly, hourly) => {
+  const price = {};
+  if (typeof monthly === 'number' && Number.isFinite(monthly) && monthly >= 0) price.monthly = monthly;
+  if (typeof hourly === 'number' && Number.isFinite(hourly) && hourly >= 0) price.hourly = hourly;
+  return Object.keys(price).length ? { price } : {};
+};
 
 function azureDualStack(subnet) {
   const properties = subnet.properties || {};
@@ -126,7 +133,7 @@ const awsPublicDualStack = subnet => !subnet.Ipv6Native && Boolean(subnet.CidrBl
 
 function linode(credentials, fetchImpl, dispatch) {
   const request = bearer('https://api.linode.com/v4', credentials.token, fetchImpl, dispatch);
-  const list = (path, key = 'data') => pages(request, path + '?page_size=100&page=1', key,
+  const list = (path, key = 'data', headers) => pages(url => request(url, undefined, undefined, undefined, headers), path + '?page_size=100&page=1', key,
     (data, p) => {
       if (!Number.isInteger(data.pages) || data.pages < 0 || (data.page !== undefined && data.page !== p)) throw new CloudError(0);
       return p < data.pages ? path + '?page_size=100&page=' + (p + 1) : '';
@@ -139,17 +146,24 @@ function linode(credentials, fetchImpl, dispatch) {
     },
     get: async vm => map(await request('/linode/instances/' + enc(vm.remoteId))),
     list: async () => (await list('/linode/instances')).map(map),
-    catalogs: async region => {
-      const regions = choices((await list('/regions')).filter(item => item.status !== 'outage'));
-      if (!region) return { regions };
+    catalogs: async (region, { instanceType } = {}) => {
+      if (!region) {
+        const rows = await list('/regions');
+        const availability = instanceType ? await list('/regions/availability', 'data', { 'X-Filter': JSON.stringify({ plan: instanceType }) }) : null;
+        const available = availability && new Set(availability.filter(item => item.plan === instanceType && item.available === true).map(item => item.region));
+        return { regions: rows.map(item => regionOption(item.id, item.label || item.id,
+          item.status === 'outage' ? '云商报告区域故障' : available && !available.has(item.id) ? '当前机型不可用' : '')) };
+      }
       const [sizes, images, availability] = await Promise.all([
         list('/linode/types'), list('/images'), request('/regions/' + enc(region) + '/availability').catch(error => optional(error, () => null))
       ]);
       const plans = Array.isArray(availability) ? availability : availability?.data;
       const available = Array.isArray(plans) ? new Set(plans.filter(item => item.available === true).map(item => item.plan)) : null;
-      return { regions, sizes: sizes.filter(item => !available || available.has(item.id)).map(item => ({
-        id: item.id, label: item.label || item.id, detail: [item.id, item.vcpus ? item.vcpus + ' 核' : '', item.memory ? item.memory + ' MB' : ''].filter(Boolean).join(' · ')
-      })), images: choices(images.filter(item => !item.deprecated && !['pending', 'creating', 'unavailable'].includes(item.status)
+      return { sizes: sizes.filter(item => !available || available.has(item.id)).map(item => {
+        const price = item.region_prices?.find(entry => entry.id === region) || item.price;
+        return { id: item.id, label: item.label || item.id, ...sizePrice(price?.monthly, price?.hourly),
+          detail: [item.id, item.vcpus ? item.vcpus + ' 核' : '', item.memory ? item.memory + ' MB' : ''].filter(Boolean).join(' · ') };
+      }), images: choices(images.filter(item => !item.deprecated && !['pending', 'creating', 'unavailable'].includes(item.status)
         && (!item.regions?.length || item.regions.some(entry => (entry.region || entry) === region && (!entry.status || entry.status === 'available'))))) };
     },
     create: async (spec, name, password) => map(await request('/linode/instances', 'POST', {
@@ -176,14 +190,19 @@ function digitalocean(credentials, fetchImpl, dispatch) {
     },
     get: async vm => map((await request('/droplets/' + enc(vm.remoteId))).droplet),
     list: async () => (await list('/droplets', 'droplets')).map(map),
-    catalogs: async region => {
-      const regions = choices((await list('/regions', 'regions')).filter(x => x.available), 'slug', 'name');
-      if (!region) return { regions };
+    catalogs: async (region, { instanceType } = {}) => {
+      if (!region) {
+        const rows = await list('/regions', 'regions');
+        const size = instanceType ? (await list('/sizes', 'sizes')).find(item => item.slug === instanceType) : null;
+        return { regions: rows.map(item => regionOption(item.slug, item.name || item.slug,
+          item.available === false ? '区域暂不可用' : instanceType && (!size || size.available === false || !size.regions?.includes(item.slug)) ? '当前机型不可用' : '')) };
+      }
       const [sizes, images, privateImages, keys] = await Promise.all([list('/sizes', 'sizes'), list('/images?type=distribution', 'images'),
         list('/images?private=true', 'images').catch(error => optional(error, () => [])),
         list('/account/keys', 'ssh_keys').catch(error => optional(error, () => []))]);
-      return { regions,
-        sizes: named(sizes.filter(x => x.available !== false && x.regions?.includes(region)), 'slug'),
+      return { sizes: sizes.filter(item => item.available !== false && item.regions?.includes(region)).map(item => ({
+        id: item.slug, label: item.slug, ...sizePrice(item.price_monthly, item.price_hourly)
+      })),
         images: choices([...new Map([...images, ...privateImages].filter(x => x.regions?.includes(region)).map(x => [x.slug || x.id, x])).values()]
           .map(x => ({ id: x.slug || x.id, label: [x.distribution, x.name].filter(Boolean).join(' ') }))),
         keys: choices(keys, 'fingerprint', 'name') };
@@ -470,8 +489,18 @@ function gcp(credentials, fetchImpl, dispatch) {
         || r.unreachables?.length) throw new CloudError(0);
       return scopes.flatMap(item => item.instances || []);
     })).map(map),
-    catalogs: async region => {
-      if (!region) return { regions: named((await list(base + '/zones')).filter(x => x.status === 'UP')) };
+    catalogs: async (region, { instanceType } = {}) => {
+      if (!region) {
+        const zones = await list(base + '/zones');
+        const filter = new URLSearchParams({ filter: 'name = ' + JSON.stringify(instanceType), returnPartialSuccess: 'true' });
+        const offerings = instanceType ? await list(base + '/aggregated/machineTypes?' + filter, data => {
+          if (data.unreachables?.length || Object.values(data.items || {}).some(scope => scope.warning && scope.warning.code !== 'NO_RESULTS_ON_PAGE')) throw new CloudError(0);
+          return Object.entries(data.items || {}).filter(([, scope]) => scope.machineTypes?.some(type => type.name === instanceType)).map(([name]) => name.split('/').at(-1));
+        }) : null;
+        const available = offerings && new Set(offerings);
+        return { regions: zones.map(item => regionOption(item.name, item.name,
+          item.status && item.status !== 'UP' ? '可用区暂不可用' : available && !available.has(item.name) ? '当前机型不可用' : '')) };
+      }
       const projects = [p.project_id, 'debian-cloud', 'ubuntu-os-cloud', 'rocky-linux-cloud', 'rhel-cloud', 'cos-cloud'];
       const [types, networks, subnets, ...imageGroups] = await Promise.all([
         list(zone(region) + '/machineTypes'), list(base + '/global/networks'),

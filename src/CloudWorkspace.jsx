@@ -575,12 +575,20 @@ function Plan({ plan, name }) {
           <div><code>{row.region}</code><small>首选区域</small></div>
           <span>{routeStatus(row)}</span>
         </li>)}</ol>
-        {routes.length > 1 && <details className="cloud-plan-backups"><summary>{routes.length - 1} 个备用区域</summary><ol>{routes.slice(1).map(row => <li key={row.region}>
-          <div><code>{row.region}</code></div><span>{routeStatus(row)}</span>
-        </li>)}</ol></details>}
+        {routes.length > 1 && <PlanBackupRegions routes={routes} />}
       </div>)}
     </section>}
   </div>;
+}
+
+function PlanBackupRegions({ routes }) {
+  const [open, setOpen] = useState(false);
+  return <details className="cloud-plan-backups" onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>{routes.length - 1} 个备用区域</summary>
+    {open && <ol>{routes.slice(1).map(row => <li key={row.region}>
+      <div><code>{row.region}</code></div><span>{routeStatus(row)}</span>
+    </li>)}</ol>}
+  </details>;
 }
 
 const routeStatus = row => !row.usable ? '暂不可用' : row.repairAction === 'delete' ? '销毁重建' : row.repairAction === 'rotate' ? '优先换 IPv4' : '仅通知';

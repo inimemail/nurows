@@ -284,6 +284,44 @@ test('account sync clears legacy suspended assets from confirmed deletions with 
   assert.deepEqual(f.state.ipAssets, [unrelated]);
 });
 
+test('sync retires a confirmed changed address and only publishes its replacement after probing', async t => {
+  const f = fixture(t);
+  f.enable(); await f.beginVerification(); f.reports(true); await f.advance();
+  const vm = f.vms()[0];
+  const remote = f.instances.get(vm.remoteId);
+  remote.addresses = ['2001:4860::8888'];
+  await f.cloud.syncAccount(f.account.id);
+  assert.deepEqual(f.state.ipPools[0].assetIds, [vm.assetId]);
+  remote.addresses = ['178.128.12.99', ...remote.addresses];
+  await f.cloud.syncAccount(f.account.id);
+  assert.equal(f.cloud.inspect(vm.id).phase, 'provisioning');
+  assert.deepEqual(f.state.ipAssets, []);
+  assert.deepEqual(f.state.ipPools[0].assetIds, []);
+  await f.advance();
+  assert.equal(f.cloud.targets('p1')[0].address, remote.addresses[0]);
+  f.reports(true); await f.advance();
+  assert.deepEqual(f.state.ipAssets.map(asset => asset.address), [remote.addresses[0]]);
+  assert.equal(f.cloud.preview(f.rule.id).available, 1);
+  assert.deepEqual(f.actions.map(([kind]) => kind), ['create']);
+});
+
+test('sync rechecks the new address when a stopped instance gets a different IP on restart', async t => {
+  const f = fixture(t);
+  f.enable(); await f.beginVerification(); f.reports(true); await f.advance();
+  const vm = f.vms()[0];
+  const remote = f.instances.get(vm.remoteId);
+  Object.assign(remote, { status: 'stopped', addresses: [] });
+  await f.cloud.syncAccount(f.account.id);
+  assert.equal(f.cloud.inspect(vm.id).phase, 'stopped');
+  assert.deepEqual(f.state.ipAssets, []);
+  Object.assign(remote, { status: 'running', addresses: ['178.128.12.88'] });
+  await f.cloud.syncAccount(f.account.id);
+  await f.advance();
+  assert.equal(f.cloud.targets('p1')[0].address, remote.addresses[0]);
+  f.reports(true); await f.advance();
+  assert.deepEqual(f.state.ipAssets.map(asset => asset.address), remote.addresses);
+});
+
 test('resuming a paused rule checks its running instance immediately without creating a replacement', async t => {
   const f = fixture(t);
   f.enable(); await f.advance();

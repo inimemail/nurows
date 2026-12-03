@@ -15,7 +15,7 @@ export class CloudError extends Error {
       : status === 429 || /throttl|ratelimit|requestlimitexceeded|toomanyrequests/.test(key) ? 'limited'
       : status === 403 ? 'permission'
       : status >= 500 || status === 0 || status === 408 ? 'uncertain'
-      : status === 404 ? 'missing' : status === 409 ? 'conflict'
+      : status === 404 || status === 400 && /^(?:client\.)?invalidinstanceid\.notfound$/.test(key) ? 'missing' : status === 409 ? 'conflict'
       : key === 'rotationunsupported' ? 'rotation_unsupported' : key === 'instanceidentitychanged' ? 'identity_changed'
       : key === 'ipv6subnet' ? 'ipv6_subnet' : key === 'ipv6subnetselection' ? 'ipv6_subnet_selection'
       : key === 'operationaddressbusy' ? 'address_busy'
@@ -201,6 +201,12 @@ function digitalocean(credentials, fetchImpl, dispatch) {
     },
     get: async vm => map((await request('/droplets/' + enc(vm.remoteId))).droplet),
     list: async () => (await list('/droplets', 'droplets')).map(map),
+    findCreated: async vm => {
+      const rows = await list('/droplets?name=' + enc(vm.name), 'droplets');
+      const matches = rows.filter(row => row.name === vm.name && row.region?.slug === vm.region);
+      if (matches.length > 1) throw new CloudError(0, 'invalid_response');
+      return matches[0] ? map(matches[0]) : null;
+    },
     catalogs: async (region, { instanceType } = {}) => {
       if (!region) {
         const rows = await list('/regions', 'regions');
@@ -271,8 +277,9 @@ function azure(credentials, fetchImpl, dispatch) {
     ]);
     const byNic = new Map(nics.map(item => [item.id.toLowerCase(), item]));
     const byIp = new Map(ips.map(item => [item.id.toLowerCase(), item.properties?.ipAddress]));
-    for (let offset = 0; offset < vms.length; offset += 6) {
-      await Promise.all(vms.slice(offset, offset + 6).map(async vm => {
+    const needsPowerState = vms.filter(vm => vm.properties?.provisioningState === 'Succeeded' && !vm.properties.instanceView);
+    for (let offset = 0; offset < needsPowerState.length; offset += 6) {
+      await Promise.all(needsPowerState.slice(offset, offset + 6).map(async vm => {
         try {
           const instanceView = await request(vmPath(vm.name) + '/instanceView' + vmVersion);
           vm.properties = { ...vm.properties, instanceView };
@@ -284,15 +291,17 @@ function azure(credentials, fetchImpl, dispatch) {
     return vms.map(vm => map(vm, (vm.properties?.networkProfile?.networkInterfaces || []).flatMap(nic =>
       (byNic.get(nic.id.toLowerCase())?.properties?.ipConfigurations || []).map(config => byIp.get(config.properties?.publicIPAddress?.id?.toLowerCase())))));
   }
-  async function getInstance(vm) {
-    const value = await findResource(vmPath(vm.remoteId) + vmVersion);
+  async function getInstance(vm, owner) {
+    const path = vmPath(vm.remoteId);
+    const value = await findResource(path + vmVersion + '&$expand=instanceView');
     if (!value) return null;
+    if (owner && value.tags?.nurossh !== owner) throw new CloudError(400, 'instance_identity_changed');
     const readAttached = async path => {
       try { return await request(path); }
       catch (error) { if (error.kind === 'missing') throw new CloudError(0); throw error; }
     };
     const p = value.properties || {};
-    p.instanceView = await readAttached(vmPath(vm.remoteId) + '/instanceView' + vmVersion);
+    p.instanceView ||= await readAttached(path + '/instanceView' + vmVersion);
     const nics = await Promise.all((p.networkProfile?.networkInterfaces || []).map(nic => readAttached(networkVersion(nic.id))));
     const ipIds = nics.flatMap(nic => (nic.properties?.ipConfigurations || []).map(config => config.properties?.publicIPAddress?.id).filter(Boolean));
     const ips = await Promise.all(ipIds.map(id => readAttached(networkVersion(id))));
@@ -342,6 +351,7 @@ function azure(credentials, fetchImpl, dispatch) {
         resourceGroups: named(resourceGroups) };
     },
     get: getInstance,
+    findCreated: vm => getInstance({ ...vm, remoteId: vm.name }, vm.name),
     list: instances,
     catalogs: async (region, spec = {}) => {
       if (!region) return { regions: choices(await list(sub + '/locations?api-version=2022-12-01'), 'name', 'displayName') };
@@ -476,7 +486,10 @@ function gcp(credentials, fetchImpl, dispatch) {
   const subnetsPath = zoneName => base + '/regions/' + enc(zoneName.replace(/-[a-z]$/, '')) + '/subnetworks';
   const map = vm => cloudInstance(vm.name, vm.name, vm.zone?.split('/').at(-1), vm.machineType?.split('/').at(-1),
     vm.disks?.find(d => d.boot)?.licenses?.[0]?.split('/').at(-1), vm.status,
-    (vm.networkInterfaces || []).flatMap(nic => [...(nic.accessConfigs || []).map(config => config.natIP), ...(nic.ipv6AccessConfigs || []).map(config => config.externalIpv6)]),
+    (vm.networkInterfaces || []).flatMap(nic => [
+      ...(nic.accessConfigs || []).flatMap(config => [config.natIP, config.externalIpv6]),
+      ...(nic.ipv6AccessConfigs || []).map(config => config.externalIpv6)
+    ]),
     { ...(vm.id ? { resourceIdentity: String(vm.id) } : {}) });
   async function wait(op) {
     for (let i = 0; i < 16 && op?.status !== 'DONE'; i++) {
@@ -501,6 +514,16 @@ function gcp(credentials, fetchImpl, dispatch) {
       if (!Array.isArray(result.items) && result.kind !== 'compute#zoneList') throw new CloudError(0);
     },
     get: async vm => map(await request(vmPath(vm))),
+    findCreated: async vm => {
+      try {
+        const result = await request(vmPath({ ...vm, remoteId: vm.name }));
+        if (result.labels?.nurossh !== vm.name) throw new CloudError(400, 'instance_identity_changed');
+        return map(result);
+      } catch (error) {
+        if (error.kind === 'missing') return null;
+        throw error;
+      }
+    },
     list: async () => (await list(base + '/aggregated/instances?returnPartialSuccess=true', r => {
       if (!r.items && r.kind !== 'compute#instanceAggregatedList') throw new CloudError(0);
       const scopes = Object.values(r.items || {});

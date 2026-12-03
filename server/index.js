@@ -348,7 +348,7 @@ function cloudIpProtection(state) {
 }
 
 const cloudService = createCloudService({
-  db: getSqliteDb(), readState, encrypt: encryptSecret, decrypt: decryptSecret,
+  db: getSqliteDb(), readState: readCloudState, encrypt: encryptSecret, decrypt: decryptSecret,
   getProxy: id => cachedState?.proxies.find(proxy => proxy.id === id),
   connectProxy: (proxy, host, port) => createProxySocket({ ...proxy, password: getStoredSecretValue(proxy) }, host, port, 8000),
   readTarget: id => cachedState.probeTargets.find(target => target.id === id),
@@ -2253,6 +2253,14 @@ function readState(keys = null) {
     cachedState = dbGetJson(STORAGE_KEYS.state, defaultState, normalizeStateRecord);
   }
   return structuredClone(keys ? Object.fromEntries(keys.map((key) => [key, cachedState[key]])) : cachedState);
+}
+
+function readCloudState(keys) {
+  ensureStorage();
+  if (!cachedState) cachedState = dbGetJson(STORAGE_KEYS.state, defaultState, normalizeStateRecord);
+  const state = Object.fromEntries(keys.map(key => [key, cachedState[key]]));
+  if (state.ipPools) state.ipPools = state.ipPools.map(({ id, name, enabled, probeIds, assetIds }) => ({ id, name, enabled, probeIds, assetIds }));
+  return structuredClone(state);
 }
 
 function readDnsGuardOrderState() {

@@ -61,6 +61,9 @@ test('incomplete cloud inventory fails closed and HTTP throttling retains its cl
   }));
   await assert.rejects(limited.test, { kind: 'limited', retryAfterMs: 120000 });
   assert.equal(new CloudError(503, 'InstanceNotFound').kind, 'uncertain');
+  assert.equal(new CloudError(400, 'InvalidInstanceID.NotFound').kind, 'missing');
+  assert.equal(new CloudError(400, 'Client.InvalidInstanceID.NotFound').kind, 'missing');
+  assert.equal(new CloudError(400, 'InvalidInstanceID.Malformed').kind, 'invalid');
   assert.equal(new CloudError(503).message, '云 API 返回 HTTP 503');
   assert.equal(new CloudError(408).kind, 'uncertain');
   assert.equal(new CloudError(400, 'Account limit reached').kind, 'quota');
@@ -119,6 +122,20 @@ test('DO adapter creates IPv6 droplets and omits private addresses from inventor
   assert.equal(JSON.parse(calls.at(-1)[1].body).type, 'reboot');
   await provider.action(item, 'delete');
   assert.equal(calls.at(-1)[1].method, 'DELETE');
+});
+
+test('DigitalOcean recovery uses a paginated name filter and confirms the region', async () => {
+  const provider = createCloudProvider('digitalocean', { token: 'fixture' }, '', async url => {
+    const { pathname, searchParams } = new URL(url);
+    assert.equal(pathname, '/v2/droplets');
+    assert.equal(searchParams.get('name'), 'nr-recover');
+    if (searchParams.get('page') === '1') {
+      return response({ droplets: [{ id: 1, name: 'nr-recover', region: { slug: 'nyc1' } }],
+        links: { pages: { next: '/v2/droplets?page=2' } } });
+    }
+    return response({ droplets: [{ id: 2, name: 'nr-recover', region: { slug: 'sgp1' } }] });
+  });
+  assert.equal((await provider.findCreated({ name: 'nr-recover', region: 'sgp1' })).remoteId, '2');
 });
 
 test('Azure adapter creates only named resources and uses managed deletion options', async () => {
@@ -186,6 +203,23 @@ test('GCP adapter signs OAuth, creates with the operation request ID and waits f
   assert.equal(JSON.parse(calls[1][1].body).disks[0].autoDelete, true);
   await provider.action(item, 'delete');
   assert.equal(calls[2][1].method, 'DELETE');
+});
+
+test('GCP resolves an uncertain create in the original zone and reads both public IP families', async () => {
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });
+  const provider = createCloudProvider('gcp', { serviceAccount: {
+    project_id: 'demo-project', client_email: 'test@example.invalid', private_key: privateKey
+  } }, '', async url => {
+    const { pathname } = new URL(url);
+    if (pathname === '/token') return response({ access_token: 'fixture' });
+    assert.match(pathname, /\/zones\/asia-east1-b\/instances\/nr-test$/);
+    return response({ id: '123', name: 'nr-test', zone: 'zones/asia-east1-b', status: 'RUNNING', labels: { nurossh: 'nr-test' },
+      networkInterfaces: [{ accessConfigs: [{ natIP: '192.0.2.1', externalIpv6: '2001:4860::16' }],
+        ipv6AccessConfigs: [{ externalIpv6: '2001:4860::16' }] }] });
+  });
+  const instance = await provider.findCreated({ name: 'nr-test', region: 'asia-east1-b' });
+  assert.equal(instance.resourceIdentity, '123');
+  assert.deepEqual(instance.addresses, ['192.0.2.1', '2001:4860::16']);
 });
 
 test('GCP resumes an interrupted IPv4 rotation by restoring the original access config once', async () => {
@@ -327,6 +361,22 @@ test('Azure resource group VM sync uses instanceView and treats attached-resourc
   assert.equal((await provider.get(instance)).status, 'running');
   attachedReadable = false;
   await assert.rejects(() => provider.get(instance), { kind: 'uncertain' });
+});
+
+test('Azure recovery reads the named VM and uses its expanded power state', async () => {
+  let owner = 'nr-test';
+  const provider = createCloudProvider('azure', { tenantId: 'tenant', clientId: 'client', clientSecret: 'fixture',
+    subscriptionId: 'subscription', resourceGroup: 'rg' }, '', async url => {
+    const { hostname, pathname, searchParams } = new URL(url);
+    if (hostname === 'login.microsoftonline.com') return response({ access_token: 'fixture' });
+    assert.match(pathname, /\/virtualMachines\/nr-test$/);
+    assert.equal(searchParams.get('$expand'), 'instanceView');
+    return response({ name: 'nr-test', location: 'southeastasia', tags: { nurossh: owner },
+      properties: { provisioningState: 'Succeeded', instanceView: { statuses: [{ code: 'PowerState/running' }] } } });
+  });
+  assert.equal((await provider.findCreated({ name: 'nr-test' })).status, 'running');
+  owner = 'unrelated';
+  await assert.rejects(() => provider.findCreated({ name: 'nr-test' }), { kind: 'identity_changed' });
 });
 
 test('Azure records its long-running create URL on the management origin', async () => {

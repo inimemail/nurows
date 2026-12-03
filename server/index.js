@@ -57,6 +57,7 @@ import {
   requestWaitingDnsGuardProbeChecks,
   requestWaitingIncidentRechecks,
   protectedIpAssets,
+  retireCloudPoolAddress,
   isForbiddenProbeIp,
   runDueDnsGuards,
   processReadyDnsGuards,
@@ -337,41 +338,41 @@ webhookService = createWebhookService({
 const epayService = createEpayService({ db: getSqliteDb(), encrypt: encryptSecret, decrypt: decryptSecret,
   bots: () => cachedState.telegramBots || [], send: renewalDeps.send });
 const tgHostingService = createTgHostingService({ db: getSqliteDb(), key: getAppSecretKey(), restoreMarker: path.join(DATA_DIR, '.tg-hosting-restored.json') });
+function cloudIpProtection(state) {
+  const result = protectedIpAssets(state, orchestrationDeps);
+  const connected = new Set([...terminalSessions.values()].filter(runtime => !runtime.closed).map(runtime => runtime.serverId));
+  if (connected.size) {
+    for (const item of cachedState.servers) if (connected.has(item.id)) result.addresses.add(item.host);
+  }
+  return result;
+}
+
 const cloudService = createCloudService({
   db: getSqliteDb(), readState, encrypt: encryptSecret, decrypt: decryptSecret,
   getProxy: id => cachedState?.proxies.find(proxy => proxy.id === id),
   connectProxy: (proxy, host, port) => createProxySocket({ ...proxy, password: getStoredSecretValue(proxy) }, host, port, 8000),
   readTarget: id => cachedState.probeTargets.find(target => target.id === id),
   readTargets: () => cachedState?.probeTargets,
-  currentProtection: state => {
-    const result = protectedIpAssets(state, orchestrationDeps);
-    const connected = new Set([...terminalSessions.values()].filter(runtime => !runtime.closed).map(runtime => runtime.serverId));
-    if (connected.size) {
-      for (const item of cachedState.servers) if (connected.has(item.id)) result.addresses.add(item.host);
-    }
-    return result;
-  },
+  currentProtection: cloudIpProtection,
   publicIp: address => !isForbiddenProbeIp(address, false),
   suspendPoolAddresses: (addresses, instanceId) => {
     const selected = new Set(addresses.map(canonicalCloudIp).filter(Boolean));
-    if (!selected.size || !(cachedState.ipAssets || []).some(asset => selected.has(canonicalCloudIp(asset.address)) && asset.enabled !== false)) return;
+    const shouldSuspend = asset => asset.enabled !== false && selected.has(canonicalCloudIp(asset.address))
+      && (!asset.cloudInstanceId || asset.cloudInstanceId === instanceId);
+    if (!selected.size || !cachedState.ipAssets.some(shouldSuspend)) return;
     updateState(draft => {
       for (const asset of draft.ipAssets) {
-        if (asset.enabled !== false && selected.has(canonicalCloudIp(asset.address))) {
+        if (shouldSuspend(asset)) {
           Object.assign(asset, { enabled: false, health: 'unhealthy', cloudSuspendedBy: instanceId, updatedAt: new Date().toISOString() });
         }
       }
       return draft;
     });
   },
-  withdraw: (poolId, assetId) => {
-    if (!cachedState.ipPools.some(pool => pool.id === poolId && pool.assetIds.includes(assetId))) return;
+  retirePoolAddress: vm => {
+    if (!cachedState.ipAssets.some(asset => asset.id === vm.assetId)) return;
     updateState(draft => {
-      const pool = draft.ipPools.find(item => item.id === poolId);
-      if (pool) {
-        pool.assetIds = pool.assetIds.filter(id => id !== assetId);
-        pool.updatedAt = new Date().toISOString();
-      }
+      retireCloudPoolAddress(draft, vm, cloudIpProtection(draft));
       return draft;
     });
   },
@@ -397,7 +398,7 @@ const cloudService = createCloudService({
       }
       assetId = asset.id;
       delete asset.cloudSuspendedBy;
-      Object.assign(asset, { enabled: true, health: 'healthy', updatedAt: new Date().toISOString() });
+      Object.assign(asset, { enabled: true, health: 'healthy', cloudInstanceId: vm.id, updatedAt: new Date().toISOString() });
       pool.assetIds = [...new Set([...pool.assetIds, asset.id])];
       pool.updatedAt = asset.updatedAt;
       return draft;

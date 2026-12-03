@@ -436,6 +436,13 @@ export function createCloudService(deps) {
     return { used: data.results.some(item => item.status !== 'unused'), pools: unique(data.results.flatMap(item => item.pools.map(pool => pool.id))), details: data.results };
   }
 
+  function retirePoolAddress(vm) {
+    const address = canonicalCloudIp(vm.lastPooledAddress);
+    if (vm.assetId && address && !store.ownedAddress(address, vm.id)) {
+      deps.retirePoolAddress({ ...vm, lastPooledAddress: address });
+    }
+  }
+
   function adoptionRules(accountId) {
     return store.list('rules', { phases: ['online'] }).filter(rule => rule.enabled && rule.profiles.some(profile => profile.accountId === accountId));
   }
@@ -746,6 +753,11 @@ export function createCloudService(deps) {
 
   function repairFailedAddress(vm, rule, account, fromTarget) {
     const source = fromTarget ? '已复用检查目标对同一 IP 的失败结果' : '备用地址多轮验收均失败';
+    const failedAddress = vm.targetFailure?.address || vm.check?.address || vm.addresses.find(ip => net.isIP(ip) === rule.family);
+    if (failedAddress) {
+      if (vm.assetId && failedAddress === canonicalCloudIp(vm.lastPooledAddress)) retirePoolAddress(vm);
+      else if (!store.ownedAddress(failedAddress, vm.id)) deps.suspendPoolAddresses([failedAddress], vm.id);
+    }
     if (vm.held || !rule.profiles.some(profile => profile.accountId === vm.accountId)) {
       setPhase(vm, 'held', source + '，实例已保留', 0,
         { check: null, sharedCheckDeadline: null, monitoring: false, targetFailure: null });
@@ -753,8 +765,6 @@ export function createCloudService(deps) {
       return;
     }
     const quarantine = setPhase(vm, 'unhealthy', source, 0, { check: null, sharedCheckDeadline: null, monitoring: false });
-    const failedAddress = vm.targetFailure?.address || vm.check?.address || vm.addresses.find(ip => net.isIP(ip) === rule.family);
-    if (failedAddress) deps.suspendPoolAddresses([failedAddress], vm.id);
     event('unhealthy', source, { account, rule, vm, notify: true, dedupe: vm.id });
     const repairAction = cloudRepairAction(vm.provider, rule.family, rule.repair, vm.rotations, rule.rotationLimit);
     if (repairAction) scheduleAction(quarantine, repairAction, true);
@@ -817,7 +827,7 @@ export function createCloudService(deps) {
           return;
         }
         const phase = op.kind === 'delete' ? 'deleted' : 'missing';
-        if (rule && vm.assetId && (op.automatic || !stateUse(vm).used)) deps.withdraw?.(rule.poolId, vm.assetId);
+        retirePoolAddress(vm);
         const message = vm.remoteId ? '云端已确认实例不存在' : '两次核对均未找到云端实例，已清理创建记录';
         setPhase(vm, phase, message, 0, { operation: null, targetFailure: null,
           ...(!vm.remoteId ? { passwordEnc: null, privateKeyEnc: null } : {}) });
@@ -953,9 +963,9 @@ export function createCloudService(deps) {
         setPhase(vm, vm.phase, '正在复核云端删除结果', now() + 15 * SECOND, { operation: { ...op, missing: true } });
         return;
       }
-      if (rule && vm.assetId && (op.automatic || !stateUse(vm).used)) deps.withdraw?.(rule.poolId, vm.assetId);
+      retirePoolAddress(vm);
       setPhase(vm, 'deleted', '已确认云端实例删除', 0, { operation: null, targetFailure: null });
-      event('deleted', '云端实例已删除，旧地址已停用', { account, rule, vm, notify: true });
+      event('deleted', '云端实例已删除，旧地址已从可用库存撤下', { account, rule, vm, notify: true });
       return;
     }
     if (op.kind === 'rotate' && api.resumeRotation && info?.status === 'stopped'
@@ -985,8 +995,8 @@ export function createCloudService(deps) {
         && updated.addresses.some(ip => net.isIPv4(ip) && !op.oldAddresses.includes(ip));
       if (rotationReady || op.kind === 'start' && info.status === 'running' || op.kind === 'stop' && info.status === 'stopped') {
         const phase = op.kind === 'stop' ? 'stopped' : rule ? 'provisioning' : 'running';
-        const retiredAddress = rotationReady && rule && vm.assetId && vm.lastPooledAddress && !updated.addresses.includes(vm.lastPooledAddress);
-        if (retiredAddress && (op.automatic || !stateUse(vm).used)) deps.withdraw?.(rule.poolId, vm.assetId);
+        const retiredAddress = rotationReady && vm.assetId && vm.lastPooledAddress && !updated.addresses.includes(canonicalCloudIp(vm.lastPooledAddress));
+        if (retiredAddress) retirePoolAddress(vm);
         setPhase(updated, phase, rotationReady ? '已取得新公网地址' : '云操作已完成', now(), {
           operation: null, targetFailure: null, failures: 0, monitoring: false,
           ...(rotationReady || op.kind === 'start' ? { probeAfter: now(), verifiedAddress: '', sharedCheckDeadline: null } : {}),
@@ -1267,9 +1277,25 @@ export function createCloudService(deps) {
     region = text(region, 80) || account.region;
     return locked(id, async () => {
       let rows;
+      const existing = store.list('instances', { accountId: id, exclude: ['deleted', 'failed'] });
+      const instanceKey = vm => vm.region + ':' + vm.remoteId;
+      const inScope = vm => vm.remoteId && (account.provider !== 'aws' || vm.region === region);
+      const confirmedMissing = [];
+      const foundByLookup = new Set();
       syncingAccounts.add(id);
-      try { rows = await client(account).list(region); }
-      catch (error) {
+      try {
+        const api = client(account);
+        rows = await api.list(region);
+        if (rows.length <= 10000) {
+          const listed = new Set(rows.map(instanceKey));
+          for (const vm of existing) {
+            if (!inScope(vm) || listed.has(instanceKey(vm)) || vm.operation || !vm.assetId || !vm.lastPooledAddress) continue;
+            const info = await remote(vm, api);
+            if (info) foundByLookup.add(vm.id);
+            else confirmedMissing.push(vm);
+          }
+        }
+      } catch (error) {
         const kind = delayError(error);
         if (['bad_credentials', 'permission', 'limited'].includes(kind)) updateAccountStatus(account, kind, publicError(error), error);
         else if (kind === 'uncertain') updateAccountStatus(account, 'error', publicError(error), error);
@@ -1277,7 +1303,19 @@ export function createCloudService(deps) {
         fail(publicError(error), 502);
       } finally { syncingAccounts.delete(id); }
       if (rows.length > 10000) fail('该账号实例过多，请按区域同步');
-      const existing = store.list('instances', { accountId: id, exclude: ['deleted', 'failed'] });
+      for (const vm of confirmedMissing) {
+        retirePoolAddress(vm);
+        setPhase(get('instances', vm.id), 'missing', '同步已确认云端实例不存在', 0, {
+          status: 'unknown', assetId: '', lastPooledAddress: '', verifiedAddress: '', check: null, monitoring: false, targetFailure: null
+        });
+      }
+      // Older versions left assets suspended after a confirmed failure or deletion.
+      for (const asset of deps.readState(['ipAssets']).ipAssets) {
+        if (asset.enabled !== false || !asset.cloudSuspendedBy) continue;
+        const vm = store.get('instances', asset.cloudSuspendedBy);
+        if (vm?.accountId === id && vm.assetId === asset.id && ['unhealthy', 'deleted'].includes(vm.phase)) retirePoolAddress(vm);
+      }
+      const missingIds = new Set(confirmedMissing.map(vm => vm.id));
       const seen = new Set();
       const byKey = new Map(existing.filter(v => v.remoteId).map(vm => [vm.region + ':' + vm.remoteId, vm]));
       const byIntent = new Map(existing.filter(needsCreationLookup)
@@ -1329,7 +1367,7 @@ export function createCloudService(deps) {
             if (!seen.has(key)) setPhase(vm, 'creating', '同步后重新核对待清理的网络资源', now());
             continue;
           }
-          if (!vm.remoteId || account.provider === 'aws' && vm.region !== region || seen.has(vm.region + ':' + vm.remoteId)) continue;
+          if (!inScope(vm) || seen.has(instanceKey(vm)) || missingIds.has(vm.id) || foundByLookup.has(vm.id)) continue;
           if ((!vm.managed || vm.observationOnly) && !vm.operation) setPhase(vm, 'missing', '同步时云端未找到该实例', 0,
             { status: 'unknown', verifiedAddress: '', check: null, monitoring: false });
           else if (vm.phase === 'uncertain' && vm.operation?.kind === 'delete') {

@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import dns from 'node:dns/promises';
 import net from 'node:net';
-import { IP_USAGE_KEYS, lookupIpUsage, parseIpUsageInput } from './ip-usage-lookup.js';
+import { availableIpAddresses, IP_USAGE_KEYS, lookupIpUsage, parseIpUsageInput } from './ip-usage-lookup.js';
 import { promisify } from 'node:util';
 import { v4 as uuidv4 } from 'uuid';
 import { sanitizeDynamicGuard, dynamicProbeTargets, acceptDynamicReports } from './dynamic-guard.js';
@@ -3221,7 +3221,14 @@ function normalizeResource(key, input = {}, existing = null, deps) {
       lastError: ''
     });
   }
-  if (key === 'ipAssets') return { ...base, name: cleanText(input.name, 100) || validateIp(input.address), address: validateIp(input.address), region: cleanText(input.region, 80), carrier: cleanText(input.carrier, 80), labels: cleanTexts(input.labels, 30), enabled: input.enabled !== false, health: ['healthy', 'unhealthy', 'unknown'].includes(input.health) ? input.health : 'unknown', note: cleanText(input.note, 500) };
+  if (key === 'ipAssets') {
+    const address = validateIp(input.address);
+    const cloudInstanceId = existing?.cloudInstanceId && canonicalAssetAddress(existing.address) === canonicalAssetAddress(address)
+      ? existing.cloudInstanceId : undefined;
+    return { ...base, name: cleanText(input.name, 100) || address, address, region: cleanText(input.region, 80), carrier: cleanText(input.carrier, 80),
+      labels: cleanTexts(input.labels, 30), enabled: input.enabled !== false, health: ['healthy', 'unhealthy', 'unknown'].includes(input.health) ? input.health : 'unknown',
+      note: cleanText(input.note, 500), ...(cloudInstanceId ? { cloudInstanceId } : {}) };
+  }
   if (key === 'ipPools') return { ...base, ...poolExternalAccess(existing), name: requiredText(input.name, '备用池名称'), probeIds: cleanIds(input.probeIds ?? existing?.probeIds, 21), assetIds: cleanIds(input.assetIds, 5000), allocationMode: ['one', 'count', 'all'].includes(input.allocationMode) ? input.allocationMode : 'one', allocationCount: clampNumber(input.allocationCount, 1, 5000, 1), selectionMode: ['ordered', 'random'].includes(input.selectionMode) ? input.selectionMode : 'ordered', enabled: input.enabled !== false, alertEnabled: Boolean(input.alertEnabled), alertThresholds: normalizeThresholds(input.alertThresholds), alertBotIds: cleanIds(input.alertBotIds, 50), note: cleanText(input.note, 500) };
   if (key === 'dnsAccounts') {
     const provider = DNS_PROVIDERS.has(input.provider) ? input.provider : 'huawei';
@@ -3506,6 +3513,20 @@ function removeIpAssets(state, ids, cancelGuardCandidates = false) {
     }
   }
   state.ipLeases = (state.ipLeases || []).filter((lease) => !ids.has(lease.assetId));
+}
+
+export function retireCloudPoolAddress(state, vm, protection, now = Date.now()) {
+  const asset = state.ipAssets.find(item => item.id === vm.assetId);
+  const address = vm.lastPooledAddress;
+  if (!asset || !address || canonicalAssetAddress(asset.address) !== canonicalAssetAddress(address)) return;
+  const owner = asset.cloudInstanceId || asset.cloudSuspendedBy;
+  if (owner && owner !== vm.id) return;
+
+  if (availableIpAddresses(state, [address], protection, now).has(address)) {
+    removeIpAssets(state, new Set([asset.id]), true);
+  } else if (asset.enabled !== false) {
+    Object.assign(asset, { enabled: false, health: 'unhealthy', cloudSuspendedBy: vm.id, updatedAt: new Date(now).toISOString() });
+  }
 }
 
 function deleteUnusedIpAsset(state, id, deps) {

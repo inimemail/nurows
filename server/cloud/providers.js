@@ -1,15 +1,23 @@
 import { createSign } from 'node:crypto';
 import net from 'node:net';
+import { setTimeout as delay } from 'node:timers/promises';
 import { CloudProxyConnectionError, createCloudTransport } from './transport.js';
 
 const enc = encodeURIComponent;
 const ARM = 'https://management.azure.com';
 const COMPUTE = 'https://compute.googleapis.com/compute/v1';
 const TOKEN = 'https://oauth2.googleapis.com/token';
+const CLOUD_REQUEST_TIMEOUT = 12000;
+const CLOUD_FIRST_READ_TIMEOUT = 7000;
+const TRANSIENT_HTTP = new Set([408, 500, 502, 503, 504]);
+const TRANSIENT_NETWORK = new Set(['EAI_AGAIN', 'ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_SOCKET']);
+const NETWORK_TIMEOUT = new Set(['ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT']);
+const TLS_ERRORS = new Set(['ERR_TLS_CERT_ALTNAME_INVALID', 'CERT_HAS_EXPIRED', 'CERT_NOT_YET_VALID', 'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'SELF_SIGNED_CERT_IN_CHAIN', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY', 'EPROTO']);
 const PROVISIONING = new Set(['provisioning', 'pending', 'staging', 'creating', 'new', 'booting', 'starting', 'updating', 'restarting', 'rebooting', 'stopping', 'deallocating', 'suspending', 'repairing']);
 
 export class CloudError extends Error {
-  constructor(status, code = '', retryAfter = '') {
+  constructor(status, code = '', retryAfter = '', networkCode = '') {
     const key = String(code).toLowerCase().replace(/[\s_-]/g, '');
     const kind = status === 401 || /unauthorizedclient|invalidclient|invalidgrant|authfailure|invalidclienttoken|invalidauthentication|unrecognizedclient|expiredtoken|signaturedoesnotmatch/.test(key) ? 'bad_credentials'
       : status === 429 || /throttl|ratelimit|requestlimitexceeded|toomanyrequests/.test(key) ? 'limited'
@@ -20,6 +28,7 @@ export class CloudError extends Error {
       : key === 'ipv6subnet' ? 'ipv6_subnet' : key === 'ipv6subnetselection' ? 'ipv6_subnet_selection'
       : key === 'operationaddressbusy' ? 'address_busy'
       : key === 'operationevidencechanged' ? 'evidence_changed'
+      : key === 'apicooldown' ? 'api_cooldown'
       : ['proxyconnect', 'proxychanged'].includes(key) ? 'proxy_error' : key === 'proxymissing' ? 'proxy_missing'
       : /quota|limitexceeded|limitreached|overlimit|vcpu|addresslimit/.test(key) ? 'quota'
       : /capacity|outofstock|resourcepoolexhausted|skunotavailable/.test(key) ? 'capacity'
@@ -32,54 +41,102 @@ export class CloudError extends Error {
       uncertain: key === 'requesttimeout' || status === 408 ? '云 API 请求超时'
         : status >= 500 ? '云 API 返回 HTTP ' + status
         : key === 'invalidresponse' ? '云 API 响应格式异常'
-        : key === 'connectionfailed' ? '云 API 连接中断' : '云端结果暂未确认',
+        : key === 'connectionfailed' ? '云 API 连接中断'
+        : key === 'dnsfailed' ? '云 API 域名解析失败'
+        : key === 'tlsfailed' ? '云 API TLS 连接失败' : '云端结果暂未确认',
       rotation_unsupported: '该实例的网络配置不支持自动更换 IPv4',
       identity_changed: '云端同名实例的资源 ID 已变化，已保留待核对',
       ipv6_subnet: '所用子网不支持本次配置要求的公网 IPv4 和 IPv6，请选择兼容的双栈子网',
       ipv6_subnet_selection: '有多个兼容的公网双栈子网，请为该区域明确选择子网',
       address_busy: '公网地址新增占用，已取消本次云操作',
       evidence_changed: '补机规则或检测结果已变更，重新验收后再决定',
+      api_cooldown: '云 API 暂时不可用，等待自动复测',
       proxy_error: key === 'proxychanged' ? '云 API 代理配置已变更，请重试' : '无法通过所选代理连接云 API',
       proxy_missing: '所选代理已删除，请重新选择代理或设为直连',
       invalid: '云商拒绝了配置，请核对区域、机型、镜像、网络和密钥设置'
     }[kind]);
     this.kind = kind;
     this.status = status;
-    if (kind === 'limited' && retryAfter) {
+    this.retryable = kind === 'uncertain' && (TRANSIENT_HTTP.has(status) || key === 'requesttimeout' || TRANSIENT_NETWORK.has(networkCode));
+    if ((status === 0 && ['requesttimeout', 'connectionfailed', 'dnsfailed', 'tlsfailed'].includes(key)) || (kind === 'proxy_error' && networkCode)) {
+      this.transportFailure = true;
+      if (TRANSIENT_NETWORK.has(networkCode) || NETWORK_TIMEOUT.has(networkCode) || TLS_ERRORS.has(networkCode) || networkCode === 'ENOTFOUND') {
+        this.message += '（' + networkCode + '）';
+      }
+    }
+    if ((kind === 'limited' || this.retryable) && retryAfter) {
       if (/^\d+$/.test(retryAfter)) this.retryAfterMs = Number(retryAfter) * 1000;
       else if (Number.isFinite(Date.parse(retryAfter))) this.retryAt = Date.parse(retryAfter);
     }
   }
 }
 
-export async function cloudRequest(url, { token, body, method = 'GET', fetchImpl = fetch, includeHeaders = false, headers = {} } = {}) {
-  const signal = AbortSignal.timeout(12000);
-  let response;
+async function boundedCloudRequest(request, allowRetry) {
+  const budget = AbortSignal.timeout(CLOUD_REQUEST_TIMEOUT);
+  const first = allowRetry ? AbortSignal.any([budget, AbortSignal.timeout(CLOUD_FIRST_READ_TIMEOUT)]) : budget;
   try {
-    response = await fetchImpl(url, {
-      method, redirect: 'error', signal,
-      headers: { ...headers, ...(token ? { Authorization: 'Bearer ' + token } : {}),
-        ...(body !== undefined ? { 'Content-Type': body instanceof URLSearchParams ? 'application/x-www-form-urlencoded' : 'application/json' } : {}) },
-      body: body === undefined ? undefined : body instanceof URLSearchParams ? body : JSON.stringify(body)
-    });
+    return await request(first);
   } catch (error) {
-    if (error instanceof CloudProxyConnectionError) throw new CloudError(400, 'proxy_connect');
-    throw new CloudError(0, signal.aborted || error.name === 'TimeoutError' ? 'request_timeout' : 'connection_failed');
+    if (!allowRetry || budget.aborted || !error?.retryable || error.retryAt !== undefined || error.retryAfterMs !== undefined) throw error;
+    try { await delay(200 + Math.floor(Math.random() * 201), undefined, { signal: budget }); }
+    catch (abort) { throw requestFailure(abort, budget); }
+    return request(budget);
   }
-  let data;
-  try {
-    const raw = await response.text();
-    data = raw ? JSON.parse(raw) : {};
-    if (!data || typeof data !== 'object') throw new Error('Invalid provider response');
-  } catch {
-    if (response.ok) throw new CloudError(0, signal.aborted ? 'request_timeout' : 'invalid_response');
-    data = {};
+}
+
+function httpCloudError(response, data) {
+  const code = data?.error?.errors?.[0]?.reason || data?.error?.code || data?.error || data?.errors?.[0]?.reason || data?.id;
+  let retryAfter = response.headers.get('retry-after');
+  if (!retryAfter && response.status === 429) {
+    const reset = response.headers.get('ratelimit-reset') || response.headers.get('x-ratelimit-reset');
+    if (/^\d{10}$/.test(reset || '')) retryAfter = String(Math.max(1, Number(reset) - Math.floor(Date.now() / 1000)));
   }
-  if (!response.ok) {
-    const code = data.error?.errors?.[0]?.reason || data.error?.code || data.error || data.errors?.[0]?.reason || data.id;
-    throw new CloudError(response.status, code, response.headers.get('retry-after'));
+  return new CloudError(response.status, code, retryAfter);
+}
+
+function requestFailure(error, signal) {
+  const proxyError = error instanceof CloudProxyConnectionError ? error : error?.cause instanceof CloudProxyConnectionError ? error.cause : null;
+  if (proxyError) {
+    const code = proxyError.cause?.code;
+    const wrapped = new CloudError(400, 'proxy_connect', '', code);
+    wrapped.retryable = TRANSIENT_NETWORK.has(code) || NETWORK_TIMEOUT.has(code);
+    return wrapped;
   }
-  return includeHeaders ? { data, headers: response.headers, status: response.status } : data;
+  const code = error?.cause?.code || error?.code;
+  if (signal.aborted || error?.name === 'TimeoutError' || NETWORK_TIMEOUT.has(code)) return new CloudError(0, 'request_timeout', '', code);
+  if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') return new CloudError(0, 'dns_failed', '', code);
+  if (TLS_ERRORS.has(code)) return new CloudError(0, 'tls_failed', '', code);
+  return new CloudError(0, 'connection_failed', '', code);
+}
+
+export async function cloudRequest(url, { token, body, method = 'GET', fetchImpl = fetch, includeHeaders = false, headers = {}, tokenRequest = false } = {}) {
+  const options = {
+    method, redirect: 'error',
+    headers: { ...headers, ...(token ? { Authorization: 'Bearer ' + token } : {}),
+      ...(body !== undefined ? { 'Content-Type': body instanceof URLSearchParams ? 'application/x-www-form-urlencoded' : 'application/json' } : {}) },
+    body: body === undefined ? undefined : body instanceof URLSearchParams ? body : JSON.stringify(body)
+  };
+  return boundedCloudRequest(async signal => {
+    let response, raw;
+    try {
+      response = await fetchImpl(url, { ...options, signal });
+      raw = await response.text();
+    } catch (error) {
+      // Preserve failure statuses even if reading the accompanying error body fails.
+      if (response && !response.ok) throw httpCloudError(response);
+      throw requestFailure(error, signal);
+    }
+    let data;
+    try {
+      data = raw ? JSON.parse(raw) : {};
+      if (!data || typeof data !== 'object') throw new Error('Invalid provider response');
+    } catch {
+      if (response.ok) throw new CloudError(0, 'invalid_response');
+      data = {};
+    }
+    if (!response.ok) throw httpCloudError(response, data);
+    return includeHeaders ? { data, headers: response.headers, status: response.status } : data;
+  }, method === 'GET' || tokenRequest);
 }
 
 async function pages(get, path, key, next) {
@@ -244,16 +301,11 @@ function azure(credentials, fetchImpl, dispatch) {
   const vmVersion = '?api-version=2024-07-01', netVersion = '?api-version=2024-05-01';
   const networkVersion = id => id + netVersion;
   const readToken = tokenCache(() => dispatch(() => cloudRequest('https://login.microsoftonline.com/' + enc(credentials.tenantId) + '/oauth2/v2.0/token', {
-    method: 'POST', fetchImpl, body: new URLSearchParams({ client_id: credentials.clientId, client_secret: credentials.clientSecret,
+    method: 'POST', fetchImpl, tokenRequest: true, body: new URLSearchParams({ client_id: credentials.clientId, client_secret: credentials.clientSecret,
       grant_type: 'client_credentials', scope: ARM + '/.default' })
   })));
-  const request = async (path, method, body, includeHeaders, beforeMutation) => {
-    const token = await readToken();
-    return dispatch(() => {
-      beforeMutation?.();
-      return cloudRequest(ARM + path, { token, fetchImpl, method, body, includeHeaders });
-    });
-  };
+  const request = (path, method, body, includeHeaders, beforeMutation) =>
+    oauthResourceRequest(readToken, dispatch, ARM + path, { fetchImpl, method, body, includeHeaders }, beforeMutation);
   const list = path => pages(request, path, 'value', data => {
     if (!data.nextLink) return '';
     const link = new URL(data.nextLink);
@@ -445,16 +497,34 @@ function armOperationPath(value) {
 
 function tokenCache(load) {
   let token, expires = 0, pending;
-  return async () => {
+  const read = async () => {
     if (token && Date.now() < expires) return token;
     pending ||= load().then(result => {
-      if (!result.access_token) throw new CloudError(401);
+      if (typeof result.access_token !== 'string' || !result.access_token) throw new CloudError(0, 'invalid_response');
       token = result.access_token;
       expires = Date.now() + Math.max(0, (Number(result.expires_in) || 3600) - 90) * 1000;
       return token;
     }).finally(() => { pending = null; });
     return pending;
   };
+  read.invalidate = rejected => { if (token === rejected) expires = 0; };
+  return read;
+}
+
+async function oauthResourceRequest(readToken, dispatch, url, options, beforeMutation) {
+  const send = token => dispatch(() => {
+    beforeMutation?.();
+    return cloudRequest(url, { ...options, token });
+  });
+  const token = await readToken();
+  try {
+    return await send(token);
+  } catch (error) {
+    if (error?.status !== 401) throw error;
+    readToken.invalidate(token);
+    if (options.method && options.method !== 'GET') throw error;
+    return send(await readToken());
+  }
 }
 
 function gcp(credentials, fetchImpl, dispatch) {
@@ -469,16 +539,11 @@ function gcp(credentials, fetchImpl, dispatch) {
     let signed;
     try { signed = createSign('RSA-SHA256').update(assertion).sign(p.private_key, 'base64url'); }
     catch { throw new CloudError(401); }
-    return dispatch(() => cloudRequest(TOKEN, { method: 'POST', fetchImpl,
+    return dispatch(() => cloudRequest(TOKEN, { method: 'POST', fetchImpl, tokenRequest: true,
       body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion: assertion + '.' + signed }) }));
   });
-  const request = async (path, method, body, beforeMutation) => {
-    const token = await readToken();
-    return dispatch(() => {
-      beforeMutation?.();
-      return cloudRequest(COMPUTE + path, { token, method, body, fetchImpl });
-    });
-  };
+  const request = (path, method, body, beforeMutation) =>
+    oauthResourceRequest(readToken, dispatch, COMPUTE + path, { method, body, fetchImpl }, beforeMutation);
   const list = (path, map = r => r.items || []) => pages(async url => {
     const data = await request(url);
     return { ...data, rows: map(data) };
@@ -497,7 +562,9 @@ function gcp(credentials, fetchImpl, dispatch) {
       await new Promise(resolve => setTimeout(resolve, 1500));
       op = await request(zone(op.zone.split('/').at(-1)) + '/operations/' + enc(op.name));
     }
-    if (op?.error?.errors?.length) throw new CloudError(400, op.error.errors[0].code);
+    if (op?.error?.errors?.length) {
+      throw Object.assign(new CloudError(400, op.error.errors[0].code), { operationFailed: op.status === 'DONE' });
+    }
     if (op?.status !== 'DONE') throw new CloudError(0);
   }
   async function addRotationAddress(path, nic, accessConfig, requestId) {
@@ -595,7 +662,7 @@ function gcp(credentials, fetchImpl, dispatch) {
         action === 'delete' ? 'DELETE' : 'POST', undefined, beforeMutation);
       try { await wait(operation); }
       catch (error) {
-        if (error instanceof CloudError) error.operationAccepted = true;
+        if (error instanceof CloudError && !error.operationFailed) error.operationAccepted = true;
         throw error;
       }
     },
@@ -637,18 +704,21 @@ function aws(credentials, defaultRegion, transport, dispatch) {
     const selected = region || defaultRegion || 'us-east-1';
     if (!/^[a-z]{2}(?:-[a-z0-9]+)+-\d+$/.test(selected)) throw new CloudError(400);
     if (!clients.has(selected)) clients.set(selected, new sdk.EC2Client({
-      region: selected, credentials, maxAttempts: 1,
-      ...(transport ? { requestHandler: { httpsAgent: transport.agent, httpAgent: transport.httpAgent, connectionTimeout: 12000 } } : {})
+      region: selected, credentials, maxAttempts: 1, ignoreConfiguredEndpointUrls: true,
+      requestHandler: { httpsAgent: transport.agent, httpAgent: transport.httpAgent, connectionTimeout: CLOUD_REQUEST_TIMEOUT }
     }));
-    const signal = AbortSignal.timeout(12000);
     beforeMutation?.();
-    try {
-      return await clients.get(selected).send(new sdk[command + 'Command'](input), { abortSignal: signal });
-    } catch (error) {
-      if (error instanceof CloudProxyConnectionError) throw new CloudError(400, 'proxy_connect');
-      const code = signal.aborted || error.name === 'TimeoutError' ? 'request_timeout' : error.name;
-      throw new CloudError(error.$metadata?.httpStatusCode || 0, code, error.$response?.headers?.['retry-after']);
-    }
+    return boundedCloudRequest(async signal => {
+      try {
+        return await clients.get(selected).send(new sdk[command + 'Command'](input), { abortSignal: signal });
+      } catch (error) {
+        const status = error.$metadata?.httpStatusCode;
+        if (!status && (signal.aborted || error.name === 'TimeoutError' || error.code || error.cause || error instanceof CloudProxyConnectionError)) {
+          throw requestFailure(error, signal);
+        }
+        throw new CloudError(status || 0, error.name, error.$response?.headers?.['retry-after']);
+      }
+    }, command.startsWith('Describe'));
   });
   const regions = async () => (await call('', 'DescribeRegions', {})).Regions || [];
   const regionOptions = async () => ({ regions: named(await regions(), 'RegionName') });
@@ -742,17 +812,16 @@ function aws(credentials, defaultRegion, transport, dispatch) {
     resumeRotation: vm => call(vm.region, 'StartInstances', { InstanceIds: [vm.remoteId] }),
     dispose: () => {
       for (const client of clients.values()) client.destroy();
-      transport?.agent.destroy();
-      transport?.httpAgent.destroy();
+      transport.dispose();
     }
   };
 }
 
 export function createCloudProvider(provider, credentials, region, fetchImpl, connect, dispatch = direct) {
   const factories = { linode, digitalocean, azure, gcp };
-  const transport = connect ? createCloudTransport(connect) : null;
+  const transport = connect || !fetchImpl || provider === 'aws' ? createCloudTransport(connect) : null;
   if (provider === 'aws') return aws(credentials, region, transport, dispatch);
   const source = factories[provider](credentials, transport?.fetch || fetchImpl, dispatch);
-  if (transport) source.dispose = () => transport.agent.destroy();
+  if (transport) source.dispose = () => transport.dispose();
   return source;
 }

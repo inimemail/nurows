@@ -4,13 +4,95 @@ import { once } from 'node:events';
 import { generateKeyPairSync } from 'node:crypto';
 import test from 'node:test';
 import { EC2Client } from '@aws-sdk/client-ec2';
-import { CloudError, createCloudProvider } from '../server/cloud/providers.js';
+import { CloudError, cloudRequest, createCloudProvider } from '../server/cloud/providers.js';
 import { createProxySocket } from '../server/proxy-socket.js';
 
 const response = (value, status = 200) => new Response(value === undefined ? null : JSON.stringify(value), { status });
 const fixtureKey = 'ssh-ed25519 AAAA fixture';
 
+test('cloud transport retries a transient read within its original deadline and never replays a write', async () => {
+  const url = 'https://api.linode.com/v4/linode/instances/10';
+  const reset = () => new TypeError('fetch failed', { cause: Object.assign(new Error('fixture'), { code: 'ECONNRESET' }) });
+  const signals = [];
+  const read = await cloudRequest(url, { fetchImpl: async (_url, options) => {
+    signals.push(options.signal);
+    if (signals.length === 1) {
+      return new Response(new ReadableStream({ start(controller) { controller.error(reset()); } }));
+    }
+    return response({ id: 10 });
+  } });
+  assert.deepEqual(read, { id: 10 });
+  assert.equal(signals.length, 2);
+  assert.notEqual(signals[0], signals[1]);
+  let writes = 0;
+  await assert.rejects(cloudRequest(url, { method: 'DELETE', fetchImpl: async () => {
+    writes++;
+    throw reset();
+  } }), { kind: 'uncertain', transportFailure: true, message: '云 API 连接中断（ECONNRESET）' });
+  assert.equal(writes, 1);
+});
+
+test('cloud transport reports safe DNS and TLS details without retrying permanent failures', async () => {
+  for (const [code, message] of [['ENOTFOUND', '云 API 域名解析失败'], ['CERT_HAS_EXPIRED', '云 API TLS 连接失败']]) {
+    let calls = 0;
+    await assert.rejects(cloudRequest('https://api.linode.com/v4/regions', { fetchImpl: async () => {
+      calls++;
+      throw new TypeError('fixture', { cause: Object.assign(new Error('private diagnostic'), { code }) });
+    } }), { kind: 'uncertain', transportFailure: true, message: message + '（' + code + '）' });
+    assert.equal(calls, 1);
+  }
+});
+
+test('cloud reads retry a temporary 503 but leave server-directed cooldowns to the scheduler', async () => {
+  const url = 'https://api.linode.com/v4/regions';
+  let calls = 0;
+  const result = await cloudRequest(url, { fetchImpl: async () => ++calls === 1 ? response({}, 503) : response({ data: [] }) });
+  assert.deepEqual(result, { data: [] });
+  assert.equal(calls, 2);
+  for (const status of [429, 503]) {
+    calls = 0;
+    await assert.rejects(cloudRequest(url, { fetchImpl: async () => {
+      calls++;
+      return new Response('{}', { status, headers: { 'Retry-After': '60' } });
+    } }), { status, retryAfterMs: 60000 });
+    assert.equal(calls, 1);
+  }
+});
+
+test('Azure and GCP refresh a rejected cached token for reads and do not replay a cloud deletion', async t => {
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });
+  for (const [provider, credentials] of [
+    ['azure', { tenantId: 'tenant', clientId: 'client', clientSecret: 'fixture', subscriptionId: 'subscription', resourceGroup: 'rg' }],
+    ['gcp', { serviceAccount: { project_id: 'fixture-project', client_email: 'fixture@example.invalid', private_key: privateKey } }]
+  ]) await t.test(provider, async () => {
+    let tokenCalls = 0, deleteCalls = 0;
+    const source = createCloudProvider(provider, credentials, '', async (url, request) => {
+      if (new URL(url).pathname.endsWith('/token')) {
+        tokenCalls++;
+        if (tokenCalls === 1) return response({}, 503);
+        return response({ access_token: 'fixture-' + tokenCalls });
+      }
+      if (request.method === 'DELETE') { deleteCalls++; return response({}, 401); }
+      if (request.headers.Authorization === 'Bearer fixture-2') return response({}, 401);
+      return response(provider === 'gcp' ? { items: [] } : { name: 'rg' });
+    });
+    await source.test();
+    assert.equal(tokenCalls, 3);
+    await assert.rejects(() => source.action({ region: 'asia-east1-b', remoteId: 'fixture' }, 'delete'), { status: 401 });
+    assert.equal(deleteCalls, 1);
+    assert.equal(tokenCalls, 3);
+    await source.test();
+    assert.equal(tokenCalls, 4);
+  });
+});
+
 test('all cloud adapters use the selected HTTP CONNECT proxy and surface a rejected tunnel', async t => {
+  const previousEndpoint = process.env.AWS_ENDPOINT_URL_EC2;
+  process.env.AWS_ENDPOINT_URL_EC2 = 'https://unexpected.example.invalid';
+  t.after(() => {
+    if (previousEndpoint === undefined) delete process.env.AWS_ENDPOINT_URL_EC2;
+    else process.env.AWS_ENDPOINT_URL_EC2 = previousEndpoint;
+  });
   const tunnels = [];
   const proxy = http.createServer();
   proxy.on('connect', (request, socket) => {
@@ -321,6 +403,21 @@ test('AWS adapter uses EC2 idempotency tokens and keeps region tied to each inst
   ipv6AddressAttribute = 'private';
   await assert.rejects(() => provider.create({ ...spec, ipv6: true }, 'nr-ec2-private', '', 'private-id'), { kind: 'ipv6_subnet' });
   assert.equal(sent.at(-1)[0], 'DescribeSubnetsCommand');
+});
+
+test('EC2 retries transport failures for Describe but sends a mutation only once', async t => {
+  const sent = [];
+  t.mock.method(EC2Client.prototype, 'send', async function (command) {
+    const name = command.constructor.name;
+    sent.push(name);
+    if (name === 'DescribeRegionsCommand' && sent.length === 2) return { Regions: [] };
+    throw Object.assign(new Error('fixture'), { code: 'ECONNRESET' });
+  });
+  const provider = createCloudProvider('aws', { accessKeyId: 'fixture', secretAccessKey: 'fixture' }, 'us-east-1');
+  t.after(() => provider.dispose());
+  await provider.test();
+  await assert.rejects(() => provider.action({ remoteId: 'i-test' }, 'delete'), { kind: 'uncertain', transportFailure: true });
+  assert.deepEqual(sent, ['DescribeRegionsCommand', 'DescribeRegionsCommand', 'TerminateInstancesCommand']);
 });
 
 test('Azure resource group VM sync uses instanceView and treats attached-resource misses as uncertain', async () => {

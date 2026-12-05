@@ -44,7 +44,7 @@ export const CLOUD_PROVIDERS = {
 };
 
 export const CLOUD_STATES = {
-  untested: '待测活', online: '可用', bad_credentials: '凭证失效', permission: '权限不足', limited: '限流', proxy_error: '代理异常', error: '异常', disabled: '已停用',
+  untested: '待测活', online: '可用', bad_credentials: '凭证失效', permission: '权限不足', limited: '限流', proxy_error: '代理异常', api_unavailable: 'API 待复测', error: '异常', disabled: '已停用',
   queued: '排队中', creating: '创建中', confirming: '核对中', provisioning: '开机中', awaiting_verification: '待验收', initializing: '初始化中', verifying: '探针验收中',
   ready: '可分配', in_service: '在用', allocated: '已领用', waiting_release: '待处理', held: '已保留', unhealthy: '地址不可用', uncertain: '待确认',
   deleting: '回收中', deleted: '已删除', rotating: '换 IP 中', running: '运行中', stopped: '已关机',

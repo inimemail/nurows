@@ -337,7 +337,7 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
               {item.plan.reason ? <small className="cloud-rule-reason"><CircleAlert size={13} aria-hidden="true" />{item.plan.reason}</small>
                 : (item.message || item.regions) && <small>{item.message || item.regions}</small>}
             </div> : <div><strong>{rowName}</strong><span>{secondary}</span>
-              {section === 'instances' && <small>{item.addresses.join(' / ') || '等待公网地址'} {item.held ? '· 已保留' : item.ruleId ? '· 自动托管' : item.managed ? '· 手动创建' : '· 云端同步'}
+              {section === 'instances' && <small>{item.addresses.join(' / ') || (item.status === 'running' || item.operationPending ? '无公网地址' : '等待公网地址')} {item.held ? '· 已保留' : item.ruleId ? '· 自动托管' : item.managed ? '· 手动创建' : '· 云端同步'}
                 {item.addressInUse && ' · 公网 IP 已占用'}</small>}
               {section === 'events' && <small>{[item.name, item.addresses.join(' / '), item.notification && item.notification !== 'skipped' ? 'TG ' + stateName(item.notification) : ''].filter(Boolean).join(' · ')}</small>}
             </div>}
@@ -823,7 +823,7 @@ function RuleForm({ value, patch, choices, api }) {
       <h3>保持备用机</h3>
       <div className="cloud-form-grid">
         <Input label="规则名称" required value={value.name} onChange={name => patch({ name })} />
-        <Input label={value.targetMode === 'inventory' ? '目标可分配 IP 数' : '保持几台可用实例'} required type="number" min={1} max={100} value={value.target ?? defaultTarget} onChange={target => patch({ target })} />
+        <Input label={value.targetMode === 'inventory' ? '目标可分配 IP 总数' : '规则目标可用实例总数'} required type="number" min={1} max={100} value={value.target ?? defaultTarget} onChange={target => patch({ target })} />
         <Select label="通过检测后加入" required placeholder="请选择备用 IP 池" value={value.poolId} items={choices.pools} onChange={poolId => patch({ poolId, probeIds: [] })} />
         <Select label="地址类型" value={value.family} onChange={family => patch({ family: Number(family) })} items={[{ id: 4, name: 'IPv4' }, { id: 6, name: 'IPv6' }]} />
       </div>

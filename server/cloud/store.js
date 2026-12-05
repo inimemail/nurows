@@ -29,6 +29,8 @@ export function createCloudStore(db) {
     CREATE INDEX IF NOT EXISTS cloud_events_notification ON cloud_events(due)
       WHERE json_extract(body,'$.notification')='pending';
     CREATE INDEX IF NOT EXISTS cloud_events_daily ON cloud_events(rule_id,phase,created);
+    CREATE INDEX IF NOT EXISTS cloud_events_dedupe ON cloud_events(account_id,rule_id,phase,json_extract(body,'$.dedupe'),created)
+      WHERE json_extract(body,'$.dedupe') <> '';
     CREATE INDEX IF NOT EXISTS cloud_instances_account_work ON cloud_instances(account_id,due);
     CREATE INDEX IF NOT EXISTS cloud_instances_check ON cloud_instances(json_extract(body,'$.check.id'))
       WHERE phase='verifying' AND json_extract(body,'$.check.id') IS NOT NULL;
@@ -95,6 +97,9 @@ export function createCloudStore(db) {
         return removed.changes + hidden.changes;
       })();
     },
+    hasRecentEvent: (accountId, ruleId, phase, key, after) => Boolean(sql(`SELECT 1 FROM cloud_events
+      WHERE account_id=? AND rule_id=? AND phase=? AND json_extract(body,'$.dedupe')=?
+      AND json_extract(body,'$.dedupe')<>'' AND created>? LIMIT 1`).get(accountId, ruleId, phase, key, after)),
     notifications: now => sql("SELECT body FROM cloud_events WHERE json_extract(body,'$.notification')='pending' AND due<=? ORDER BY due LIMIT 10").all(now).map(decode),
     accountCounts: id => sql(`SELECT count(*) AS total,
       count(*) FILTER (WHERE json_extract(body,'$.managed')=1) AS managed FROM cloud_instances
@@ -108,6 +113,7 @@ export function createCloudStore(db) {
       json_extract(body,'$.verifiedAddress') AS verifiedAddress,
       json_extract(body,'$.syncedAdoption') AS syncedAdoption,
       json_extract(body,'$.lastPooledAddress') AS lastPooledAddress, json_extract(body,'$.monitoring') AS monitoring,
+      json_extract(body,'$.operation.kind') AS operationKind,
       json_extract(body,'$.operation.automatic') AS automaticOperation,
       json_extract(body,'$.monthlyPrice') AS monthlyPrice FROM cloud_instances
       WHERE rule_id=? AND phase NOT IN (${instanceTerminal})`).all(id),
@@ -122,7 +128,7 @@ export function createCloudStore(db) {
       return decode(sql(`SELECT account.body FROM cloud_accounts AS account
         WHERE json_extract(account.body,'$.enabled')=1 AND account.due<=? ${excluded}
         AND account.phase NOT IN ('bad_credentials','permission')
-        AND (account.phase IN ('limited','error','proxy_error') OR json_array_length(account.body,'$.botIds')>0 OR EXISTS (
+        AND (account.phase IN ('limited','error','proxy_error','api_unavailable') OR json_array_length(account.body,'$.botIds')>0 OR EXISTS (
           SELECT 1 FROM cloud_rules AS rule, json_each(rule.body,'$.profiles') AS profile
           WHERE rule.phase='online' AND json_extract(profile.value,'$.accountId')=account.id
         )) ORDER BY account.due LIMIT 1`).get(now, ...busy));
@@ -144,7 +150,9 @@ export function createCloudStore(db) {
     dueJobs: (phases, now, busy, limit) => {
       const excluded = busy.length ? `AND account_id NOT IN (${busy.map(() => '?').join(',')})` : '';
       const working = alias => `${alias}.phase IN (${phases.map(() => '?').join(',')},'uncertain','unknown')
-        AND (${alias}.phase NOT IN ('uncertain','unknown') OR (
+        AND (${alias}.phase NOT IN ('uncertain','unknown')
+          OR (${alias}.phase='uncertain' AND json_extract(${alias}.body,'$.operation.kind')='delete')
+          OR (
           json_extract(${alias}.body,'$.operation') IS NULL AND json_extract(${alias}.body,'$.createCleanup') IS NULL
           AND (json_extract(${alias}.body,'$.pollCreation')=1 OR coalesce(json_extract(${alias}.body,'$.cloudOperation'),'')<>''
             OR (coalesce(json_extract(${alias}.body,'$.remoteId'),'')='' AND (json_extract(${alias}.body,'$.submitted')=1
@@ -154,7 +162,7 @@ export function createCloudStore(db) {
         ))`;
       const query = `SELECT body FROM cloud_instances AS item
         WHERE ${working('item')} AND due<=? ${excluded}
-        AND NOT EXISTS (SELECT 1 FROM cloud_accounts WHERE id=item.account_id AND phase IN ('limited','proxy_error'))
+        AND NOT EXISTS (SELECT 1 FROM cloud_accounts WHERE id=item.account_id AND phase IN ('limited','proxy_error','api_unavailable'))
         AND NOT EXISTS (
           SELECT 1 FROM cloud_instances AS earlier WHERE earlier.account_id=item.account_id
             AND ${working('earlier')}

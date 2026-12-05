@@ -323,7 +323,8 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
         const retry = section === 'accounts' && item.enabled && item.phase === 'limited'
           ? cooling ? '预计重试 ' + when(item.due) : '等待自动重试'
           : '';
-        const rowClass = 'cloud-row' + (hasRowResult ? ' cloud-row-with-result' : '') + (section === 'accounts' ? ' cloud-account-row' : '');
+        const rowClass = 'cloud-row' + (hasRowResult ? ' cloud-row-with-result' : '') + (section === 'accounts' ? ' cloud-account-row' : '')
+          + (section === 'rules' ? ' cloud-rule-row' : '');
         return <article className={rowClass} key={item.id}>
           <div className="cloud-row-main">
             {['accounts', 'instances'].includes(section) && <input type="checkbox" aria-label={'选择 ' + item.name} checked={selected.includes(item.id)} onChange={() => setSelected(prev => prev.includes(item.id) ? prev.filter(id => id !== item.id) : [...prev, item.id])} />}
@@ -347,9 +348,11 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
           {section === 'instances' && <InstanceCheckStatus instance={item} />}
           <div className="cloud-row-state">
             <Badge phase={phase} />
-            {section === 'rules' && <div className="cloud-stock"><b>{item.plan.available}/{item.target}</b> {item.plan.targetMode === 'instances' ? '台可用' : '个可分配 IP'}
-              {item.plan.waitingForSynced > 0 && ` · 同步实例待验收 ${item.plan.waitingForSynced}`}
-              {item.plan.pending > (item.plan.waitingForSynced || 0) && ` · ${item.enabled ? '待处理' : '暂停待处理'} ${item.plan.pending - (item.plan.waitingForSynced || 0)}`}</div>}
+            {section === 'rules' && <div className="cloud-stock">
+              <span><b>{item.plan.available}/{item.target}</b> {item.plan.targetMode === 'instances' ? '台可用' : '个可分配 IP'}</span>
+              {item.plan.waitingForSynced > 0 && <span className="cloud-stock-pending">同步待验收 {item.plan.waitingForSynced}</span>}
+              {item.plan.pending > (item.plan.waitingForSynced || 0) && <span className="cloud-stock-pending">{item.enabled ? '待处理' : '暂停待处理'} {item.plan.pending - (item.plan.waitingForSynced || 0)}</span>}
+            </div>}
           </div>
           <div className="cloud-row-actions">
             {section === 'accounts' && <>

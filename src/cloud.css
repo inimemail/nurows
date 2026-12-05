@@ -181,7 +181,11 @@
 .cloud-badge.bad { color: var(--status-danger-text, var(--text-strong)); background: color-mix(in srgb, #e36d70 20%, var(--panel-bg)); }
 .cloud-badge.pending { background: color-mix(in srgb, #b69a53 24%, var(--panel-bg)); }
 .cloud-badge.muted { color: var(--text-muted); background: var(--button-ghost-bg); }
+.cloud-stock { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
+.cloud-stock > span { white-space: nowrap; }
 .cloud-stock b { color: var(--text-strong); font-size: 16px; font-variant-numeric: tabular-nums; }
+.cloud-stock-pending { font-variant-numeric: tabular-nums; }
+.cloud-stock-pending::before { content: '·'; margin-inline-end: 5px; }
 .cloud-pagination {
   display: flex;
   gap: 10px;
@@ -494,6 +498,10 @@
   .cloud-row-main > input { margin-top: 4px; }
   .cloud-row-state { min-width: 0; text-align: end; }
   .cloud-row-state .cloud-badge { max-width: 100%; overflow-wrap: anywhere; }
+  .cloud-rule-row > :is(.cloud-row-main, .cloud-row-state) { grid-column: 1 / -1; }
+  .cloud-rule-row > .cloud-row-state { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; text-align: start; }
+  .cloud-rule-row .cloud-badge { order: 1; flex: none; }
+  .cloud-rule-row .cloud-stock { margin-top: 0; }
   .cloud-row-actions { gap: 6px; }
   .cloud-row-actions button, .cloud-actions button, .cloud-select-trigger { min-height: 44px; }
   .cloud-row-with-result {

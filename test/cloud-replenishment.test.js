@@ -220,6 +220,59 @@ test('more than ten primary accounts submit concurrently while backups wait for 
   assert.equal(f.vms().length, 14);
 });
 
+test('two primary accounts each keep four instances even when one account already holds eight', async t => {
+  const f = fixture(t);
+  const second = f.cloud.saveAccount({ provider: 'digitalocean', name: '第二个首选', credentials: { token: 'second-primary' } });
+  const [profile] = f.rule.profiles;
+  f.cloud.saveRule({ ...f.rule, target: 4, parallel: '', profiles: [
+    { ...profile, role: 'primary' },
+    { ...profile, accountId: second.id, role: 'primary', regions: ['sgp1'], spec: { size: 's-1vcpu-1gb', image: 'debian-12-x64' } }
+  ] }, f.rule.id);
+  for (let index = 0; index < 8; index++) {
+    const address = '178.128.13.' + (index + 1);
+    f.cloud.store.save('instances', { id: 'existing-' + index, accountId: f.account.id, ruleId: f.rule.id, managed: true,
+      provider: 'linode', status: 'running', phase: 'in_service', observationOnly: true, verifiedAddress: address, addresses: [address],
+      due: f.deps.now() + 600000 });
+  }
+  f.enable();
+  const plan = f.cloud.preview(f.rule.id);
+  assert.equal(plan.perAccountTarget, 4);
+  assert.equal(plan.target, 8);
+  assert.equal(plan.available, 4);
+  assert.equal(plan.shortage, 4);
+  assert.equal(f.cloud.list('rules', { summary: '1' }).items[0].target, 8);
+  for (let index = 0; index < 4; index++) {
+    await f.advance(11000);
+    await f.advance(6000);
+    f.reports(true); await f.advance();
+  }
+  await f.advance(11000);
+  assert.deepEqual(f.actions.map(([, region]) => region), Array(4).fill('sgp1'));
+  assert.equal(f.cloud.preview(f.rule.id).available, 8);
+  assert.equal(f.cloud.preview(f.rule.id).starts, 0);
+  assert.equal(f.vms().filter(vm => vm.accountId === f.account.id).length, 8);
+});
+
+test('backup orders fill only the unavailable primary share while another primary can still create', async t => {
+  const f = fixture(t);
+  const ready = f.cloud.saveAccount({ provider: 'linode', name: '可用首选', credentials: { token: 'ready-primary' } });
+  const backup = f.cloud.saveAccount({ provider: 'linode', name: '备用', credentials: { token: 'backup' } });
+  const [profile] = f.rule.profiles;
+  f.cloud.saveAccount({ ...f.account, enabled: false }, f.account.id);
+  f.cloud.saveRule({ ...f.rule, target: 1, parallel: 3, profiles: [
+    { ...profile, role: 'primary' },
+    { ...profile, accountId: ready.id, role: 'primary', regions: ['br-gru'] },
+    { ...profile, accountId: backup.id, role: 'backup', regions: ['us-ord'] }
+  ] }, f.rule.id);
+  f.enable();
+  assert.equal(f.cloud.preview(f.rule.id).target, 2);
+  await f.advance();
+  assert.deepEqual(f.actions.map(([, region]) => region), ['br-gru', 'us-ord']);
+  await f.advance(11000);
+  assert.equal(f.cloud.preview(f.rule.id).pending, 2);
+  assert.equal(f.cloud.preview(f.rule.id).starts, 0);
+});
+
 test('grouped primary accounts exhaust their own regions before switching to the backup group', async t => {
   const f = fixture(t);
   const backup = f.cloud.saveAccount({ provider: 'linode', name: '备用账号', credentials: { token: 'backup' } });

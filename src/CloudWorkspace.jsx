@@ -644,6 +644,7 @@ function Plan({ plan, name, api }) {
       </dl>
       <progress aria-label="备用库存进度" max={Math.max(1, plan.target)} value={Math.min(plan.available, plan.target)} />
       <div className="cloud-plan-meta"><span>{plan.probes.length} 个验收探针</span><span>今日已排队 {plan.attempts} 台</span>
+        {plan.perAccountTarget && <span>每个首选账号 {plan.perAccountTarget} 台 × {plan.primaryCount} 个</span>}
         {plan.parallel && <span>并行上限 {plan.parallel} 台</span>}
         {plan.monthlyBudget > 0 && <span>估算月费 ${plan.reservedMonthly.toFixed(2)} / ${plan.monthlyBudget.toFixed(2)} USD</span>}</div>
     </section>
@@ -670,7 +671,9 @@ function Plan({ plan, name, api }) {
 function PlanAccount({ routes, api, collapsible }) {
   const [open, setOpen] = useState(false);
   const first = routes[0];
-  const summary = <><strong>{first.accountName}</strong><span>已托管 {first.managed} / {first.maxInstances} 台</span></>;
+  const summary = <><strong>{first.accountName}</strong><span>{first.target
+    ? `${first.available}/${first.target} 台可用${first.pending ? ' · 待处理 ' + first.pending : ''}`
+    : `已托管 ${first.managed} / ${first.maxInstances} 台`}</span></>;
   const details = (!collapsible || open) && <>
     <ol><PlanRoute api={api} row={first} primary /></ol>
     {routes.length > 1 && <PlanBackupRegions routes={routes} api={api} />}
@@ -747,7 +750,7 @@ function TencentTraffic({ api, id }) {
   </details>;
 }
 
-const routeStatus = row => !row.usable ? row.blocked?.message || '暂不可用'
+const routeStatus = row => row.target && row.available >= row.target ? '已达标' : !row.usable ? row.blocked?.message || '暂不可用'
   : row.repairAction === 'delete' ? '销毁重建' : row.repairAction === 'rotate' ? '优先换 IPv4' : '仅通知';
 
 function Input({ label, onChange, ...props }) {
@@ -989,6 +992,9 @@ function RuleForm({ value, patch, choices, api, validationTarget }) {
   const remainingAccounts = MAX_CLOUD_RULE_ACCOUNTS - configuredAccounts.length;
   const pool = choices.pools.find(item => item.id === value.poolId);
   const defaultTarget = value.targetMode === 'instances' && primaryProvider === 'linode' ? DEFAULT_LINODE_RULE_TARGET : '';
+  const primaryCount = configuredAccounts.filter(profile => profile.role === 'primary').length;
+  const perAccount = value.targetMode !== 'inventory' && primaryCount > 0;
+  const perAccountTarget = Number(value.target ?? defaultTarget);
   const ping = value.checkType === 'ping';
   const canRotate = Number(value.family) === 4 && value.profiles.some(profile => CLOUD_NETWORK[choices.accounts.find(account => account.id === profile.accountId)?.provider]?.rotation);
   const failureLabel = canRotate ? '支持时先换 IPv4，再重建' : '回收故障备用机并重建';
@@ -1048,7 +1054,13 @@ function RuleForm({ value, patch, choices, api, validationTarget }) {
       <h3>保持备用机</h3>
       <div className="cloud-form-grid">
         <Input label="规则名称" required value={value.name} onChange={name => patch({ name })} />
-        <Input label={value.targetMode === 'inventory' ? '目标可分配 IP 总数' : '规则目标可用实例总数'} required type="number" min={1} max={MAX_CLOUD_RULE_TARGET} value={value.target ?? defaultTarget} onChange={target => patch({ target })} />
+        <div className="cloud-size-field">
+          <Input label={value.targetMode === 'inventory' ? '目标可分配 IP 总数' : perAccount ? '每个首选账号的目标台数' : '规则目标可用实例数'}
+            required type="number" min={1} max={MAX_CLOUD_RULE_TARGET} value={value.target ?? defaultTarget} onChange={target => patch({ target })} />
+          {perAccount && Number.isInteger(perAccountTarget) && perAccountTarget > 0 && <small className="cloud-rule-total" aria-live="polite">
+            {primaryCount} 个首选账号 × {perAccountTarget} 台 = 共 {primaryCount * perAccountTarget} 台
+          </small>}
+        </div>
         <Select label="通过检测后加入" required placeholder="请选择备用 IP 池" value={value.poolId} items={choices.pools} onChange={poolId => patch({ poolId, probeIds: [] })} />
         <Select label="地址类型" value={tencent ? 4 : value.family} onChange={family => patch({ family: Number(family) })}
           items={tencent ? [{ id: 4, name: 'IPv4' }] : [{ id: 4, name: 'IPv4' }, { id: 6, name: 'IPv6' }]} />
@@ -1056,7 +1068,8 @@ function RuleForm({ value, patch, choices, api, validationTarget }) {
     </section>
     <section className="cloud-section" ref={accountSection}>
       <h3>参与补机的云账号</h3>
-      <p>两个组共用规则的目标台数。首选账号并行补机，首选账号都无法继续创建时使用备用组。</p>
+      <p>{perAccount ? '首选账号各自补足目标台数。某个首选账号无法继续创建时，备用组可以补它的缺口。'
+        : '账号按规则的总目标补机，备用组按实际缺口接手。'}</p>
       <Input label="同时补机上限" min={1} max={MAX_CLOUD_RULE_PARALLEL} type="number" value={value.parallel}
         placeholder={'自动 · 最多 ' + MAX_CLOUD_RULE_PARALLEL + ' 台'} onChange={parallel => patch({ parallel })} />
       {!choices.accounts.length && <p>请先在「云账号」中添加账号。</p>}
@@ -1169,7 +1182,7 @@ function RuleForm({ value, patch, choices, api, validationTarget }) {
       <summary>通知、初始化和用量限制</summary>
       <div className="cloud-form-grid">
         {!tencent && <Select label="目标统计" value={value.targetMode} onChange={targetMode => patch({ targetMode })}
-          items={[{ id: 'instances', name: '按本规则的可用实例（含在用实例）' }, { id: 'inventory', name: '按整个池的可分配 IP' }]} />}
+          items={[{ id: 'instances', name: '按账号的可用实例（含在用实例）' }, { id: 'inventory', name: '按整个池的可分配 IP' }]} />}
         <Input label="每日创建次数上限" min={1} max={100} type="number" placeholder="留空不限" value={value.dailyLimit} onChange={dailyLimit => patch({ dailyLimit })} />
         <Input label="估算月费上限（USD，可选）" type="number" min={0} step="0.01" value={value.monthlyBudget} onChange={monthlyBudget => patch({ monthlyBudget })} />
         {tencent && <Input label="剩余流量告警（%）" type="number" min={0} max={99} value={value.trafficAlertPercent || ''}

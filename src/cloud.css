@@ -400,6 +400,7 @@
 .cloud-backup-option small, .cloud-backup-option.unavailable, .cloud-select-list button:disabled { color: var(--text-muted); }
 .cloud-backup-list .cloud-backup-empty { padding: 12px; text-align: center; }
 .cloud-size-field { display: grid; align-content: start; gap: 5px; }
+.cloud-rule-total { font-variant-numeric: tabular-nums; }
 .cloud-catalog-status { min-height: 22px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; color: var(--text-muted); font-size: 12px; }
 .cloud-catalog-status .ghost { padding: 4px 8px; min-height: 27px; }
 .cloud-select-trigger {

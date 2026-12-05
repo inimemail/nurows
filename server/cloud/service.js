@@ -431,26 +431,46 @@ export function createCloudService(deps) {
     const grouped = Boolean(rule.profiles[0]?.role);
     const primaryCount = grouped ? rule.profiles.filter(profile => profile.role === 'primary').length : 1;
     const parallel = rule.parallel ?? Math.min(MAX_CLOUD_RULE_PARALLEL, Math.max(1, primaryCount, rule.profiles.length - primaryCount));
+    const isMachineTarget = rule.targetMode === 'instances';
+    const perAccount = grouped && isMachineTarget && primaryCount > 0;
+    const stock = new Map(rule.profiles.map(profile => [profile.accountId, { available: 0, pending: 0 }]));
     const loadByAccount = new Map(), creatingAccounts = new Set();
     if (grouped && includeRoutes) for (const vm of jobs) {
       loadByAccount.set(vm.accountId, (loadByAccount.get(vm.accountId) || 0) + 1);
       if (vm.phase === 'creating') creatingAccounts.add(vm.accountId);
     }
-    const isMachineTarget = rule.targetMode === 'instances';
-    const pending = jobs.filter(vm => (isMachineTarget || !vm.observationOnly) && !vm.monitoring
+    let pending = 0;
+    for (const vm of jobs) {
+      const count = stock.get(vm.accountId);
+      if (perAccount && !count) continue;
+      const isPending = (isMachineTarget || !vm.observationOnly) && !vm.monitoring
       && (PENDING.has(vm.phase) && vm.operationKind !== 'delete'
-        || vm.phase === 'deleting' && (vm.automaticOperation || rule.bundleId && vm.operationKind === 'delete'))).length;
-    const waitingForSynced = jobs.filter(vm => (isMachineTarget || !vm.observationOnly) && vm.syncedAdoption && !vm.monitoring
+        || vm.phase === 'deleting' && (vm.automaticOperation || rule.bundleId && vm.operationKind === 'delete'));
+      if (!isPending) continue;
+      pending++;
+      if (count) count.pending++;
+    }
+    const waitingForSynced = jobs.filter(vm => (!perAccount || stock.has(vm.accountId))
+      && (isMachineTarget || !vm.observationOnly) && vm.syncedAdoption && !vm.monitoring
       && ['provisioning', 'awaiting_verification', 'verifying'].includes(vm.phase)).length;
-    const profileIds = new Set(rule.profiles.map(profile => profile.accountId));
     const readyAddresses = new Set();
+    const readyByAccount = new Map();
     if (isMachineTarget) for (const vm of jobs) {
       const address = vm.observationOnly ? vm.verifiedAddress : vm.lastPooledAddress;
-      if (vm.status !== 'running' || net.isIP(address) !== rule.family || !profileIds.has(vm.accountId)) continue;
+      if (vm.status !== 'running' || net.isIP(address) !== rule.family || !stock.has(vm.accountId)) continue;
       if (vm.phase !== 'ready' && vm.phase !== 'in_service' && !vm.monitoring) continue;
-      readyAddresses.add(address);
+      if (perAccount) {
+        if (!readyByAccount.has(vm.accountId)) readyByAccount.set(vm.accountId, new Set());
+        readyByAccount.get(vm.accountId).add(address);
+      } else readyAddresses.add(address);
     }
-    const available = isMachineTarget ? readyAddresses.size : availableAddresses.size;
+    if (perAccount) {
+      for (const [id, count] of stock) for (const address of readyByAccount.get(id) || []) {
+        if (readyAddresses.has(address)) continue;
+        readyAddresses.add(address);
+        count.available++;
+      }
+    }
     const reservedMonthly = ruleMonthlyCost(rule, jobs);
     const probes = probeSet(rule, state, pool, rule.checkType === 'ping');
     const syncing = rule.profiles.some(profile => syncingAccounts.has(profile.accountId));
@@ -480,6 +500,38 @@ export function createCloudService(deps) {
     });
     const routeAt = now();
     const routeBlock = (accountId, region) => rule.routeCooldowns?.[accountId + ':' + region];
+    const hasRoute = (route, index) => route.usable && (!grouped && !rule.bundleId || rule.profiles[index].regions
+      .some(region => !(routeBlock(route.accountId, region)?.until > routeAt)));
+    const target = rule.target * (perAccount ? primaryCount : 1);
+    let available = isMachineTarget ? readyAddresses.size : availableAddresses.size;
+    let shortage = Math.max(0, target - available - pending - existingToVerify);
+    let backupRoom = 0;
+    if (perAccount) {
+      let primaryAvailable = 0, primaryShortage = 0, blockedTarget = 0, blockedShortage = 0, backupAvailable = 0, backupPending = 0;
+      accountRoutes.forEach((route, index) => {
+        const count = stock.get(route.accountId);
+        if (route.role === 'backup') {
+          backupAvailable += count.available;
+          backupPending += count.pending;
+          return;
+        }
+        const uncovered = Math.max(0, rule.target - count.available);
+        const needed = Math.max(0, uncovered - count.pending);
+        primaryAvailable += rule.target - uncovered;
+        primaryShortage += needed;
+        if (!hasRoute(route, index)) {
+          blockedTarget += uncovered;
+          blockedShortage += needed;
+        }
+        route.target = rule.target;
+        route.available = count.available;
+        route.pending = count.pending;
+        route.needsInstances = needed > 0;
+      });
+      backupRoom = blockedShortage - backupAvailable - backupPending;
+      shortage = Math.max(0, primaryShortage - Math.min(blockedShortage, backupAvailable + backupPending) - existingToVerify);
+      available = primaryAvailable + Math.min(blockedTarget, backupAvailable);
+    }
     const routes = includeRoutes ? accountRoutes.flatMap((route, index) => {
       const profile = rule.profiles[index];
       const regions = grouped && includeRoutes === 'schedule'
@@ -492,10 +544,9 @@ export function createCloudService(deps) {
           ...(rule.bundleId ? { bundleId: rule.bundleId, image: profile.regionOverrides?.[region]?.image || profile.spec.image, period: profile.spec.period } : {}) };
       });
     }) : [];
-    const canStart = accountRoutes.some((route, index) => route.usable && (!grouped && !rule.bundleId || rule.profiles[index].regions
-      .some(region => !(rule.routeCooldowns?.[route.accountId + ':' + region]?.until > routeAt))));
+    const canStart = accountRoutes.some((route, index) => hasRoute(route, index)
+      && (!perAccount || (route.role === 'primary' ? route.needsInstances : backupRoom > 0)));
     const hasCoolingRoute = !canStart && Object.values(rule.routeCooldowns || {}).some(route => route.until > routeAt);
-    const shortage = Math.max(0, rule.target - available - pending - existingToVerify);
     const reason = !rule.profiles.length ? '请重新选择云账号'
       : !pool ? '目标备用池已删除' : pool.enabled === false ? '目标备用池已停用' : !probes.length ? '没有符合条件的在线探针'
       : !shortage ? '' : remainingToday <= 0 ? '已达每日创建上限'
@@ -507,8 +558,10 @@ export function createCloudService(deps) {
           ? '云 API 暂时不可用，等待自动复测' : [...accounts.values()].some(account => account?.phase === 'billing')
             ? '腾讯云余额不足，等待充值后测活' : '账号停用、权限失效或已到实例／预算上限';
     const startLimit = reason || syncing || existingToVerify || waitingForSynced ? 0 : Math.max(0, Math.min(shortage, parallel - pending, remainingToday));
-    const selectedRoutes = grouped && includeRoutes ? groupedCreationRoutes(routes, startLimit, rule.monthlyBudget, reservedMonthly) : [];
-    return { revision: rule.revision, poolName: pool?.name || '', target: rule.target, available, pending, shortage, probes, attempts, routes, reason, existingToVerify, waitingForSynced, syncing,
+    const selectedRoutes = grouped && includeRoutes ? groupedCreationRoutes(routes, startLimit, rule.monthlyBudget, reservedMonthly,
+      perAccount ? backupRoom : null) : [];
+    return { revision: rule.revision, poolName: pool?.name || '', target, available, pending, shortage, probes, attempts, routes, reason, existingToVerify, waitingForSynced, syncing,
+      ...(perAccount ? { perAccountTarget: rule.target, ...(includeRoutes ? {} : { stock, backupRoom }) } : {}),
       ...(grouped ? { primaryCount, backupCount: rule.profiles.length - primaryCount, parallel, selectedRoutes } : {}),
       ...(rule.bundleId && rule.repair !== 'notify' ? { tencentRebuild: true } : {}),
       active: jobs.some(vm => !vm.monitoring && (PENDING.has(vm.phase) && vm.phase !== 'uncertain'
@@ -518,18 +571,20 @@ export function createCloudService(deps) {
       starts: grouped && includeRoutes ? selectedRoutes.length : startLimit };
   }
 
-  function groupedCreationRoutes(routes, limit, monthlyBudget, reservedMonthly) {
+  function groupedCreationRoutes(routes, limit, monthlyBudget, reservedMonthly, backupRoom) {
     if (!limit) return [];
     const byAccount = new Map();
     routes.forEach((route, index) => {
       if (route.usable && !byAccount.has(route.accountId)) byAccount.set(route.accountId, { ...route, index });
     });
     const accounts = [...byAccount.values()];
-    const primary = accounts.filter(route => route.role === 'primary');
-    const candidates = primary.length ? primary : accounts;
+    const primary = accounts.filter(route => route.role === 'primary' && (backupRoom === null || route.needsInstances));
+    const candidates = backupRoom === null && primary.length ? primary
+      : [...primary, ...accounts.filter(route => route.role === 'backup')];
     const selected = [];
-    for (const route of candidates.sort((a, b) => a.load - b.load)) {
+    for (const route of candidates.sort((a, b) => Number(a.role === 'backup') - Number(b.role === 'backup') || a.load - b.load)) {
       if (locks.has(route.accountId) || route.creating || monthlyBudget && reservedMonthly + route.monthlyPrice > monthlyBudget) continue;
+      if (route.role === 'backup' && backupRoom !== null && backupRoom-- <= 0) break;
       selected.push(route.index);
       reservedMonthly += route.monthlyPrice;
       if (selected.length === limit) break;
@@ -710,7 +765,12 @@ export function createCloudService(deps) {
       setPhase(vm, 'creating', message, now() + 15 * SECOND);
       return false;
     }
-    if (plan.available + plan.pending - 1 >= plan.target) {
+    const profile = rule.profiles.find(item => item.accountId === vm.accountId);
+    const stock = plan.stock?.get(vm.accountId);
+    const enough = plan.perAccountTarget
+      ? profile?.role === 'backup' ? plan.backupRoom < 0 : stock && stock.available + stock.pending > plan.perAccountTarget
+      : plan.available + plan.pending - 1 >= plan.target;
+    if (!profile || enough) {
       cancelUnsubmittedCreation(vm, rule, '备用机数量已达标，已取消尚未提交的创建');
       return false;
     }
@@ -2215,7 +2275,7 @@ export function createCloudService(deps) {
           const plan = preview(item, inventory, accountSnapshots, 0, query.summary !== '1');
           if (query.summary === '1') {
             return { id: item.id, name: item.name, family: item.family, phase: item.phase, enabled: item.enabled,
-              target: item.target, message: item.message, accountCount: item.profiles.length,
+              target: plan.target, message: item.message, accountCount: item.profiles.length,
               ...(plan.primaryCount !== undefined ? { primaryCount: plan.primaryCount, backupCount: plan.backupCount } : {}),
               regions: item.profiles.map(profile => profile.regions[0] + (profile.regions.length > 1 ? ` +${profile.regions.length - 1}` : '')).join(' / '),
               plan: { poolName: plan.poolName, reason: plan.reason, available: plan.available, pending: plan.pending, waitingForSynced: plan.waitingForSynced,

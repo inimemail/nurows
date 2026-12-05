@@ -108,7 +108,7 @@ export function createCloudStore(db) {
       json_extract(body,'$.enabled') AS enabled FROM cloud_accounts ORDER BY created DESC`).all(),
     ruleChoices: () => sql(`SELECT id,json_extract(body,'$.name') AS name,
       json_extract(body,'$.family') AS family FROM cloud_rules ORDER BY created DESC LIMIT 10000`).all(),
-    ruleInstances: id => sql(`SELECT phase, account_id AS accountId, json_extract(body,'$.status') AS status,
+    ruleInstances: id => sql(`SELECT id, phase, account_id AS accountId, json_extract(body,'$.status') AS status,
       json_extract(body,'$.managed') AS managed, json_extract(body,'$.observationOnly') AS observationOnly,
       json_extract(body,'$.verifiedAddress') AS verifiedAddress,
       json_extract(body,'$.syncedAdoption') AS syncedAdoption,
@@ -123,11 +123,15 @@ export function createCloudStore(db) {
     unsubmittedCreations: ruleId => sql(`SELECT body FROM cloud_instances WHERE rule_id=? AND phase='creating'
       AND coalesce(json_extract(body,'$.submitted'),0)=0 AND json_extract(body,'$.createCleanup') IS NULL
       ORDER BY created DESC,rowid DESC`).all(ruleId).map(decode),
+    trafficAlertRules: after => sql(`SELECT body FROM cloud_rules WHERE id>? AND phase='online'
+      AND json_extract(body,'$.bundleId')<>'' AND json_extract(body,'$.trafficAlertPercent')>0 ORDER BY id LIMIT 1`).all(after).map(decode),
+    trafficInstances: ruleId => sql(`SELECT body FROM cloud_instances WHERE rule_id=? AND provider='tencent'
+      AND phase IN ('ready','in_service','verifying','allocated') AND json_extract(body,'$.status')='running'`).all(ruleId).map(decode),
     watchedAccount: (now, busy) => {
       const excluded = busy.length ? `AND account.id NOT IN (${busy.map(() => '?').join(',')})` : '';
       return decode(sql(`SELECT account.body FROM cloud_accounts AS account
         WHERE json_extract(account.body,'$.enabled')=1 AND account.due<=? ${excluded}
-        AND account.phase NOT IN ('bad_credentials','permission')
+        AND account.phase NOT IN ('bad_credentials','permission','billing','restricted')
         AND (account.phase IN ('limited','error','proxy_error','api_unavailable') OR json_array_length(account.body,'$.botIds')>0 OR EXISTS (
           SELECT 1 FROM cloud_rules AS rule, json_each(rule.body,'$.profiles') AS profile
           WHERE rule.phase='online' AND json_extract(profile.value,'$.accountId')=account.id
@@ -162,7 +166,7 @@ export function createCloudStore(db) {
         ))`;
       const query = `SELECT body FROM cloud_instances AS item
         WHERE ${working('item')} AND due<=? ${excluded}
-        AND NOT EXISTS (SELECT 1 FROM cloud_accounts WHERE id=item.account_id AND phase IN ('limited','proxy_error','api_unavailable'))
+        AND NOT EXISTS (SELECT 1 FROM cloud_accounts WHERE id=item.account_id AND phase IN ('limited','proxy_error','api_unavailable','billing','clock_error','restricted'))
         AND NOT EXISTS (
           SELECT 1 FROM cloud_instances AS earlier WHERE earlier.account_id=item.account_id
             AND ${working('earlier')}

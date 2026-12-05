@@ -82,6 +82,7 @@ export function registerCloudRoutes(app, cloud, { verifyPassword, sessionValid }
     return { results: cloud.act(ids, req.body.action) };
   });
   route('get', '/instances/:id', req => cloud.inspect(req.params.id));
+  route('get', '/instances/:id/traffic', req => cloud.traffic(req.params.id));
   route('post', '/instances/:id/ssh', req => {
     if (req.body?.confirm !== true) fail('请确认将云实例加入服务器列表');
     return cloud.ssh(req.params.id, req.body.address);

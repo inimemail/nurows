@@ -2,6 +2,7 @@ import { createSign } from 'node:crypto';
 import net from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CloudProxyConnectionError, createCloudTransport } from './transport.js';
+import { createTencentCloudProvider } from './tencent.js';
 
 const enc = encodeURIComponent;
 const ARM = 'https://management.azure.com';
@@ -29,6 +30,9 @@ export class CloudError extends Error {
       : key === 'operationaddressbusy' ? 'address_busy'
       : key === 'operationevidencechanged' ? 'evidence_changed'
       : key === 'apicooldown' ? 'api_cooldown'
+      : key === 'tencentclock' ? 'clock_error' : key === 'tencentbalance' ? 'billing'
+      : key === 'tencentreturnlimit' ? 'return_denied' : key === 'tencentstate' ? 'instance_state'
+      : key === 'tencentimage' ? 'image_incompatible' : key === 'tencentprice' ? 'price_limit'
       : ['proxyconnect', 'proxychanged'].includes(key) ? 'proxy_error' : key === 'proxymissing' ? 'proxy_missing'
       : /quota|limitexceeded|limitreached|overlimit|vcpu|addresslimit/.test(key) ? 'quota'
       : /capacity|outofstock|resourcepoolexhausted|skunotavailable/.test(key) ? 'capacity'
@@ -51,6 +55,12 @@ export class CloudError extends Error {
       address_busy: '公网地址新增占用，已取消本次云操作',
       evidence_changed: '补机规则或检测结果已变更，重新验收后再决定',
       api_cooldown: '云 API 暂时不可用，等待自动复测',
+      clock_error: '云 API 签名时间无效，请核对面板服务器时间',
+      billing: '腾讯云账号余额不足，请检查账单后重新测活',
+      return_denied: '腾讯云当前不允许退还此实例，请在控制台核对退还资格和额度',
+      instance_state: '腾讯云当前实例状态不支持此操作',
+      image_incompatible: '这个地区的镜像与选定套餐不兼容或已下线',
+      price_limit: '当前报价超过已批准金额或规则预算',
       proxy_error: key === 'proxychanged' ? '云 API 代理配置已变更，请重试' : '无法通过所选代理连接云 API',
       proxy_missing: '所选代理已删除，请重新选择代理或设为直连',
       invalid: '云商拒绝了配置，请核对区域、机型、镜像、网络和密钥设置'
@@ -109,11 +119,11 @@ function requestFailure(error, signal) {
   return new CloudError(0, 'connection_failed', '', code);
 }
 
-export async function cloudRequest(url, { token, body, method = 'GET', fetchImpl = fetch, includeHeaders = false, headers = {}, tokenRequest = false } = {}) {
+export async function cloudRequest(url, { token, body, method = 'GET', fetchImpl = fetch, includeHeaders = false, headers = {}, tokenRequest = false, readOnly = false, decode } = {}) {
   const options = {
     method, redirect: 'error',
-    headers: { ...headers, ...(token ? { Authorization: 'Bearer ' + token } : {}),
-      ...(body !== undefined ? { 'Content-Type': body instanceof URLSearchParams ? 'application/x-www-form-urlencoded' : 'application/json' } : {}) },
+    headers: { ...(body !== undefined ? { 'Content-Type': body instanceof URLSearchParams ? 'application/x-www-form-urlencoded' : 'application/json' } : {}),
+      ...headers, ...(token ? { Authorization: 'Bearer ' + token } : {}) },
     body: body === undefined ? undefined : body instanceof URLSearchParams ? body : JSON.stringify(body)
   };
   return boundedCloudRequest(async signal => {
@@ -135,8 +145,9 @@ export async function cloudRequest(url, { token, body, method = 'GET', fetchImpl
       data = {};
     }
     if (!response.ok) throw httpCloudError(response, data);
+    if (decode) return decode(data, response.headers);
     return includeHeaders ? { data, headers: response.headers, status: response.status } : data;
-  }, method === 'GET' || tokenRequest);
+  }, method === 'GET' || tokenRequest || readOnly);
 }
 
 async function pages(get, path, key, next) {
@@ -158,7 +169,8 @@ export function cloudInstance(id, name, region, size, image, status, addresses =
     remoteId: String(id), name: String(name || id), region, size, image,
     status: ['running', 'active', 'succeeded'].includes(key) ? 'running'
       : ['stopped', 'offline', 'off', 'terminated', 'deallocated', 'suspended'].includes(key) ? 'stopped'
-        : PROVISIONING.has(key) || key === 'shutting-down' ? 'provisioning' : 'unknown',
+        : PROVISIONING.has(key) || key === 'shutting-down' ? 'provisioning'
+          : ['launch_failed', 'restricted'].includes(key) ? key : 'unknown',
     addresses: [...new Set(addresses.filter(Boolean).map(ip => String(ip).split('/')[0]))], ...extra
   };
 }
@@ -821,7 +833,9 @@ export function createCloudProvider(provider, credentials, region, fetchImpl, co
   const factories = { linode, digitalocean, azure, gcp };
   const transport = connect || !fetchImpl || provider === 'aws' ? createCloudTransport(connect) : null;
   if (provider === 'aws') return aws(credentials, region, transport, dispatch);
-  const source = factories[provider](credentials, transport?.fetch || fetchImpl, dispatch);
+  const request = transport?.fetch || fetchImpl;
+  const source = provider === 'tencent' ? createTencentCloudProvider(credentials, request, dispatch, { CloudError, cloudRequest, cloudInstance })
+    : factories[provider](credentials, request, dispatch);
   if (transport) source.dispose = () => transport.dispose();
   return source;
 }

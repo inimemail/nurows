@@ -6,7 +6,7 @@ import { CLOUD_INSTANCE_ACTIONS, CLOUD_NETWORK, CLOUD_PROVIDERS, DEFAULT_CLOUD_C
 import { availableIpAddresses, lookupIpUsage, IP_USAGE_KEYS } from '../ip-usage-lookup.js';
 import { CloudError, createCloudProvider } from './providers.js';
 import { createCloudStore } from './store.js';
-import { accountCredentials, fail, integer, listIds, normalizeCloudSpec, required, safeSpec, text } from './config.js';
+import { accountCredentials, fail, integer, listIds, normalizeCloudSpec, required, safeSpec, tencentPeriod, text } from './config.js';
 import { applyCloudReport, canonicalCloudIp, cloudPingSucceeded, cloudProbeConfig, cloudProbeTarget, cloudTargetFailure,
   indexCloudCheckTargets, matchesCloudTargetFailure, newCloudCheck, selectedCloudProbes, sharedCloudTargetCheck } from './probes.js';
 
@@ -15,6 +15,7 @@ const EVENT_DEDUPE_WINDOW = 20 * MINUTE;
 const CREATION_CONFIRM_TIMEOUT = 10 * MINUTE;
 const CREATION_RECHECK_INTERVAL = 5 * MINUTE;
 const PROVISIONING_TIMEOUT = 12 * MINUTE;
+const TENCENT_DELETE_RECHECK = 2 * MINUTE;
 const API_FAILURE_WINDOW = 2 * MINUTE;
 const WORK = ['creating', 'provisioning', 'awaiting_verification', 'initializing', 'verifying', 'ready', 'in_service', 'waiting_release', 'deleting', 'rotating', 'operating'];
 const PENDING = new Set(['creating', 'provisioning', 'awaiting_verification', 'initializing', 'verifying', 'rotating', 'uncertain']);
@@ -22,12 +23,15 @@ const UNCONFIRMED_CREATION_PHASES = ['creating', 'uncertain', 'unknown'];
 const POOLED_SYNC_PHASES = new Set(['ready', 'verifying', 'allocated', 'in_service', 'stopped']);
 const WAITING_FOR_RULE = '实例已运行，等待补机规则恢复后验收';
 const TERMINAL = ['deleted', 'failed', 'missing'];
+const accountBlocked = phase => ['bad_credentials', 'permission', 'billing', 'clock_error', 'restricted'].includes(phase);
 const generateSshKey = promisify(generateKeyPair);
 const providerLabel = key => CLOUD_PROVIDERS[key]?.label || key;
 const unique = values => [...new Set(values)];
 const delayError = error => error instanceof CloudError ? error.kind : 'uncertain';
 const publicError = error => error instanceof CloudError ? error.message : '操作未能完成，请检查状态后重试';
 const canRotate = vm => Boolean(CLOUD_NETWORK[vm.provider]?.rotation && vm.status === 'running' && vm.addresses.some(net.isIPv4));
+const passwordReady = vm => Boolean(vm.passwordEnc && (vm.provider !== 'tencent' || vm.passwordSetup?.ready));
+const canAutoReclaim = vm => vm.provider !== 'tencent' || Boolean(isAutomaticCreation(vm) || vm.allowAutoReclaim);
 const isAutomaticCreation = vm => vm.submitted && vm.managed && Number.isInteger(vm.routeIndex) && !vm.held;
 const failedProvisioning = (vm, rule) => Boolean(rule?.enabled && rule.repair !== 'notify'
   && rule.profiles.some(profile => profile.accountId === vm.accountId)
@@ -46,7 +50,7 @@ export function createCloudService(deps) {
   const runningInitializations = new Set();
   const activeJobs = new Set();
   let checkTargets, checkTargetsByAddress;
-  let checkingAccount = false, notifying = false, lastPrune = 0;
+  let checkingAccount = false, checkingTraffic = false, notifying = false, lastPrune = 0, trafficDue = 0, trafficCursor = '';
 
   function get(kind, id) {
     const item = store.get(kind, id);
@@ -69,8 +73,11 @@ export function createCloudService(deps) {
   const publicRule = ({ profiles, ...rule }) => ({ ...rule, profiles: profiles.map(({ spec, regionOverrides, ...profile }) => ({ ...profile, regionOverrides, spec: safeSpec(spec) })) });
   const needsCreationLookup = vm => !vm.remoteId && !vm.createCleanup && (vm.submitted || vm.phase === 'unknown' && vm.held && !vm.managed && vm.spec);
   const isReconcilingCreation = vm => !vm.operation && UNCONFIRMED_CREATION_PHASES.includes(vm.phase) && needsCreationLookup(vm);
-  const publicVm = ({ spec, passwordEnc, privateKeyEnc, check, operation, cloudOperation, operationUsesHttpStatus, resourceIdentity, createToken, submitted, targetFailure, createCleanup, creationMissingAt, sharedCheckDeadline, probeAfter, ...vm }) => ({
-    ...vm, passwordConfigured: Boolean(passwordEnc), username: spec?.username || vm.username || '',
+  const publicVm = ({ spec, passwordEnc, passwordSetup, privateKeyEnc, check, operation, cloudOperation, operationUsesHttpStatus, resourceIdentity, createToken, submitted, targetFailure, createCleanup, creationMissingAt, sharedCheckDeadline, probeAfter, ...vm }) => ({
+    ...vm, passwordConfigured: passwordReady({ ...vm, passwordEnc, passwordSetup }), username: spec?.username || vm.username || '',
+    autoReclaimAllowed: vm.provider === 'tencent' && canAutoReclaim({ ...vm, submitted }),
+    createdByRule: vm.provider === 'tencent' && Boolean(isAutomaticCreation({ ...vm, submitted, held: false })),
+    deleteStage: operation?.deleteStage,
     privateKeyAvailable: Boolean(privateKeyEnc),
     canCancel: vm.phase === 'creating' && !submitted,
     creationUnconfirmed: UNCONFIRMED_CREATION_PHASES.includes(vm.phase) && Boolean(needsCreationLookup({ ...vm, submitted, spec, createCleanup })),
@@ -90,6 +97,7 @@ export function createCloudService(deps) {
       accountId, accountName: account?.name || '', ruleId,
       ruleName: rule?.name || '', name: vm?.name || '', instanceId: vm?.id || '',
       remoteId: vm?.remoteId || '', addresses: vm?.addresses || [], region: vm?.region || '', poolId: rule?.poolId || '', dedupe,
+      ...(vm?.cloudRequestId ? { cloudRequestId: vm.cloudRequestId } : {}),
       ...(notify ? { notification: 'pending', botIds: unique(botIds || [...(account?.botIds || []), ...(rule?.botIds || [])]), due: created } : {})
     });
   }
@@ -195,12 +203,12 @@ export function createCloudService(deps) {
     const due = phase === 'limited' && was === 'limited' ? Math.max(current.due, checkedAt + delay) : checkedAt + delay;
     store.save('accounts', { ...current, phase, message, checkedAt, due, networkBackoff });
     if (was === phase) return;
-    if (['bad_credentials', 'permission'].includes(phase)) {
+    if (accountBlocked(phase)) {
       for (const rule of store.list('rules').filter(rule => rule.profiles.some(profile => profile.accountId === account.id))) {
         event(phase, message, { account: current, rule, notify: true, dedupe: phase });
       }
       event(phase, message, { account: current, notify: true, dedupe: phase });
-    } else if (phase === 'online' && ['bad_credentials', 'permission'].includes(was)) {
+    } else if (phase === 'online' && accountBlocked(was)) {
       const botIds = [...current.botIds, ...store.list('rules').filter(rule => rule.profiles.some(profile => profile.accountId === account.id)).flatMap(rule => rule.botIds)];
       event('online', '云账号已恢复可用', { account: current, notify: true, botIds });
     } else if (phase === 'api_unavailable' || phase === 'online' && was === 'api_unavailable') {
@@ -226,6 +234,10 @@ export function createCloudService(deps) {
     if (!Object.hasOwn(CLOUD_PROVIDERS, provider) || (old && old.provider !== provider)) fail('请选择云厂商，已保存账号的云厂商不可更改');
     const previous = old ? JSON.parse(deps.decrypt(old.credentialsEnc)) : {};
     const credentials = accountCredentials(provider, input.credentials, previous);
+    if (provider === 'tencent' && credentials.secretId !== previous.secretId
+      && store.list('accounts', { provider }).some(account => account.id !== old?.id && JSON.parse(deps.decrypt(account.credentialsEnc)).secretId === credentials.secretId)) {
+      fail('这个 SecretId 已绑定到一个云账号，请编辑已有账号');
+    }
     if (credentials.token && credentials.token !== previous.token) {
       const duplicate = store.list('accounts', { provider }).some(account => account.id !== old?.id && JSON.parse(deps.decrypt(account.credentialsEnc)).token === credentials.token);
       if (duplicate) fail('这个 API Token 已绑定到一个云账号，请编辑已有账号');
@@ -280,7 +292,8 @@ export function createCloudService(deps) {
       for (const region of regions) {
         const override = profile.regionOverrides?.[region];
         if (!override) continue;
-        const fields = Object.fromEntries(['network', 'subnet', 'firewall', 'size', 'image', 'imageSource', 'keyName']
+        if (account.provider === 'tencent' && override.size) fail('腾讯云国际站的备用地区使用规则套餐');
+        const fields = Object.fromEntries((account.provider === 'tencent' ? ['image'] : ['network', 'subnet', 'firewall', 'size', 'image', 'imageSource', 'keyName'])
           .map(key => [key, text(override[key], 500)]).filter(([, value]) => value));
         if (Object.keys(fields).length) {
           normalizeCloudSpec(account.provider, { ...spec, ...fields }, deps.encrypt, spec);
@@ -295,6 +308,11 @@ export function createCloudService(deps) {
       if (!Number.isFinite(monthlyPrice) || monthlyPrice < 0 || monthlyPrice > 100000) fail('月费估值格式不正确');
       return { accountId: account.id, regions, spec, regionOverrides, monthlyPrice };
     });
+    const tencentProfiles = profiles.filter(profile => get('accounts', profile.accountId).provider === 'tencent');
+    const tencent = tencentProfiles.length > 0;
+    if (tencent && (tencentProfiles.length !== profiles.length || new Set(tencentProfiles.map(profile => profile.spec.size)).size !== 1)) {
+      fail('腾讯云国际站规则的所有账号须使用同一个套餐');
+    }
     if (unique(profiles.map(p => p.accountId)).length !== profiles.length) fail('同一账号只需配置一次，可填写多个区域');
     const state = deps.readState(['ipPools', 'automationTasks']);
     const pool = state.ipPools.find(item => item.id === input.poolId);
@@ -302,22 +320,25 @@ export function createCloudService(deps) {
     const probeIds = listIds(input.probeIds);
     if (probeIds.some(id => !pool.probeIds?.includes(id))) fail('只能选择绑定到目标池的探针');
     const family = input.family === 6 || input.family === '6' ? 6 : 4;
+    if (tencent && family !== 4) fail('腾讯云国际站规则请选择 IPv4 备用池');
     if (family === 6) for (const profile of profiles) profile.spec.ipv6 = true;
     const taskId = text(input.taskId, 100);
     if (taskId && !state.automationTasks?.some(task => task.id === taskId)) fail('初始化任务已删除');
-    if (old && listInstances({ ruleId: old.id }).length && (old.poolId !== pool.id || old.family !== family)) fail('规则仍有托管实例，移交实例后才能更改目标池或地址类型', 409);
+    if (old && (old.poolId !== pool.id || old.family !== family || old.bundleId !== tencentProfiles[0]?.spec.size)
+      && listInstances({ ruleId: old.id }).length) fail('规则仍有托管实例，移交实例后才能更改目标池、地址类型或套餐', 409);
     const monthlyBudget = Number(input.monthlyBudget || 0);
     if (!Number.isFinite(monthlyBudget) || monthlyBudget < 0 || monthlyBudget > 100000) fail('月费预算格式不正确');
     if (monthlyBudget && profiles.some(profile => !profile.monthlyPrice)) fail('启用月费预算时，请填写每个账号的单台月费估值');
     const checkType = input.checkType === 'tcp' || input.checkType === undefined && old && old.checkType !== 'ping' ? 'tcp' : 'ping';
-    const targetMode = input.targetMode === 'inventory' || input.targetMode === undefined && old && old.targetMode !== 'instances' ? 'inventory' : 'instances';
+    const targetMode = !tencent && (input.targetMode === 'inventory' || input.targetMode === undefined && old && old.targetMode !== 'instances') ? 'inventory' : 'instances';
     const target = input.target ?? old?.target;
     const defaultTarget = targetMode === 'instances' && get('accounts', profiles[0].accountId).provider === 'linode' ? DEFAULT_LINODE_RULE_TARGET : undefined;
     if (target === '' || target === undefined && defaultTarget === undefined) fail(targetMode === 'inventory' ? '请填写目标可分配 IP 数' : '请填写要保持的备用机台数');
     const dailyLimit = input.dailyLimit === undefined ? old?.dailyLimit : input.dailyLimit;
     return {
       ...old, id: old?.id || randomUUID(), name: required(input.name, '规则名称', 120), poolId: pool.id, family,
-      profiles, probeIds, taskId, monthlyBudget, botIds: listIds(input.botIds).slice(0, 30),
+      profiles, probeIds, taskId, monthlyBudget, botIds: listIds(input.botIds).slice(0, 30), bundleId: tencentProfiles[0]?.spec.size,
+      ...(tencent ? { trafficAlertPercent: integer(input.trafficAlertPercent, 0, 0, 99) } : {}),
       target: integer(target, defaultTarget, 1, 100), port: integer(input.port, 22, 1, 65535), targetMode,
       checkType, timeout: integer(input.timeout, 5, 1, 30), checkRounds: integer(input.checkRounds, 3, 1, 10),
       attemptsPerRound: integer(input.attemptsPerRound, checkType === 'ping' ? 3 : 2, 1, 10),
@@ -325,9 +346,9 @@ export function createCloudService(deps) {
       parallel: integer(input.parallel, 1, 1, 5), dailyLimit: dailyLimit == null || dailyLimit === '' ? null : integer(dailyLimit, undefined, 1, 100),
       rotationLimit: integer(input.rotationLimit, 1, 0, 10),
       interval: integer(input.interval ?? old?.interval, DEFAULT_CLOUD_CHECK_INTERVAL, 60, 86400),
-      repair: input.repair === 'rebuild' ? 'rebuild' : input.repair === 'notify' ? 'notify' : 'rotate',
+      repair: input.repair === 'notify' ? 'notify' : tencent || input.repair === 'rebuild' ? 'rebuild' : 'rotate',
       enabled: false, created: old?.created || now(), updated: now(), revision: randomUUID(),
-      due: 0, cursor: 0, phase: 'disabled'
+      due: 0, cursor: 0, phase: 'disabled', ...(tencent ? { routeCooldowns: {} } : {})
     };
   }
 
@@ -363,7 +384,8 @@ export function createCloudService(deps) {
     const jobs = store.ruleInstances(rule.id);
     const isMachineTarget = rule.targetMode === 'instances';
     const pending = jobs.filter(vm => (isMachineTarget || !vm.observationOnly) && !vm.monitoring
-      && (PENDING.has(vm.phase) && vm.operationKind !== 'delete' || vm.phase === 'deleting' && vm.automaticOperation)).length;
+      && (PENDING.has(vm.phase) && vm.operationKind !== 'delete'
+        || vm.phase === 'deleting' && (vm.automaticOperation || rule.bundleId && vm.operationKind === 'delete'))).length;
     const waitingForSynced = jobs.filter(vm => (isMachineTarget || !vm.observationOnly) && vm.syncedAdoption && !vm.monitoring
       && ['provisioning', 'awaiting_verification', 'verifying'].includes(vm.phase)).length;
     const profileIds = new Set(rule.profiles.map(profile => profile.accountId));
@@ -394,23 +416,37 @@ export function createCloudService(deps) {
       const account = accounts.get(profile.accountId);
       const managed = account?.managed || 0;
       return { accountId: profile.accountId, accountName: account?.name || '已移除账号', provider: account?.provider || '',
-        usable: Boolean(account?.enabled && !['bad_credentials', 'permission'].includes(account.phase)
+        usable: Boolean(account?.enabled && !accountBlocked(account.phase)
           && !['limited', 'proxy_error', 'api_unavailable'].includes(account.phase) && !account.proxyMissing && managed < account.maxInstances
           && (!rule.monthlyBudget || reservedMonthly + profile.monthlyPrice <= rule.monthlyBudget)),
         managed, maxInstances: account?.maxInstances || 0,
         repairAction: cloudRepairAction(account?.provider, rule.family, rule.repair, 0, rule.rotationLimit) };
     });
+    const routeAt = now();
+    const routes = includeRoutes ? accountRoutes.flatMap((route, index) => rule.profiles[index].regions.map(region => {
+      const blocked = rule.routeCooldowns?.[route.accountId + ':' + region];
+      const cooling = blocked?.until > routeAt;
+      const profile = rule.profiles[index];
+      return { ...route, region, usable: route.usable && !cooling, ...(cooling ? { blocked } : {}),
+        ...(rule.bundleId ? { bundleId: rule.bundleId, image: profile.regionOverrides?.[region]?.image || profile.spec.image, period: profile.spec.period } : {}) };
+    })) : [];
+    const canStart = accountRoutes.some((route, index) => route.usable && (!rule.bundleId || rule.profiles[index].regions
+      .some(region => !(rule.routeCooldowns?.[route.accountId + ':' + region]?.until > routeAt))));
+    const hasCoolingRoute = !canStart && rule.bundleId && Object.values(rule.routeCooldowns || {}).some(route => route.until > routeAt);
     const shortage = Math.max(0, rule.target - available - pending - existingToVerify);
     const reason = !pool ? '目标备用池已删除' : pool.enabled === false ? '目标备用池已停用' : !probes.length ? '没有符合条件的在线探针'
       : !shortage ? '' : remainingToday <= 0 ? '已达每日创建上限'
-      : accountRoutes.some(route => route.usable) ? '' : [...accounts.values()].some(account => account?.enabled && (account.proxyMissing || account.phase === 'proxy_error'))
+      : canStart ? '' : hasCoolingRoute ? '已选地区暂不可用，等待复测同款套餐'
+        : [...accounts.values()].some(account => account?.enabled && (account.proxyMissing || account.phase === 'proxy_error'))
         ? '云账号代理不可用，等待恢复'
       : [...accounts.values()].some(account => account?.phase === 'limited' && account.enabled)
         ? '云账号限流，等待自动重试' : [...accounts.values()].some(account => account?.phase === 'api_unavailable' && account.enabled)
-          ? '云 API 暂时不可用，等待自动复测' : '账号停用、权限失效或已到实例／预算上限';
-    const routes = includeRoutes ? accountRoutes.flatMap((route, index) => rule.profiles[index].regions.map(region => ({ ...route, region }))) : [];
+          ? '云 API 暂时不可用，等待自动复测' : [...accounts.values()].some(account => account?.phase === 'billing')
+            ? '腾讯云余额不足，等待充值后测活' : '账号停用、权限失效或已到实例／预算上限';
     return { revision: rule.revision, poolName: pool?.name || '', target: rule.target, available, pending, shortage, probes, attempts, routes, reason, existingToVerify, waitingForSynced, syncing,
-      active: jobs.some(vm => PENDING.has(vm.phase) && vm.phase !== 'uncertain' && !vm.monitoring),
+      ...(rule.bundleId && rule.repair !== 'notify' ? { tencentRebuild: true } : {}),
+      active: jobs.some(vm => !vm.monitoring && (PENDING.has(vm.phase) && vm.phase !== 'uncertain'
+        || rule.bundleId && vm.phase === 'deleting')),
       targetMode: isMachineTarget ? 'instances' : 'inventory',
       reservedMonthly, monthlyBudget: rule.monthlyBudget || 0,
       starts: reason || syncing || existingToVerify || waitingForSynced ? 0 : Math.max(0, Math.min(shortage, rule.parallel - pending, remainingToday)) };
@@ -421,6 +457,10 @@ export function createCloudService(deps) {
       if (store.list('rules').some(item => item.id !== rule.id && item.enabled && item.poolId === rule.poolId && item.family === rule.family)) fail('同一个备用池的同一种地址只能启用一条补机规则', 409);
       const plan = preview(rule);
       if (!plan.probes.length) fail('请先绑定可用探针再启用规则');
+      if (rule.trafficAlertPercent) {
+        trafficDue = 0;
+        trafficCursor = '';
+      }
     }
     return store.transaction(() => {
       const saved = store.save('rules', { ...rule, enabled, phase: enabled ? 'online' : 'disabled', due: 0, updated: now() });
@@ -438,7 +478,7 @@ export function createCloudService(deps) {
     const id = randomUUID();
     const base = (text(prefix, 60) || 'nr').toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/^[^a-z]+|[-]+$/g, '').slice(0, 27) || 'nr';
     const name = base + '-' + id.replaceAll('-', '').slice(0, 12);
-    const password = spec.passwordEnc || (spec.autoPassword ? deps.encrypt('NrA9!' + randomBytes(18).toString('base64url')) : null);
+    const password = spec.passwordEnc || (spec.autoPassword ? deps.encrypt('NrA9!' + randomBytes(account.provider === 'tencent' ? 15 : 18).toString('base64url')) : null);
     const vm = store.save('instances', {
       id, name, accountId: account.id, provider: account.provider, ruleId: rule?.id || '',
       spec: { ...spec, passwordEnc: undefined }, passwordEnc: password, managed: true, addresses: [], region, size: spec.size, image: spec.image,
@@ -450,11 +490,15 @@ export function createCloudService(deps) {
 
   function queueManual(input) {
     const account = get('accounts', text(input.accountId, 100));
-    if (!account.enabled || ['bad_credentials', 'permission'].includes(account.phase)) fail('请先验证云账号可用');
+    if (!account.enabled || accountBlocked(account.phase)) fail('请先验证云账号可用');
     const quantity = integer(input.quantity, 1, 1, 20);
     const region = required(input.region, '区域', 80);
     if (!/^[a-z][a-z0-9-]*$/.test(region)) fail('区域格式不正确');
     const spec = normalizeCloudSpec(account.provider, input.spec, deps.encrypt);
+    if (account.provider === 'tencent' && (input.confirm !== true || !Number.isFinite(input.approvedUpfront) || input.approvedUpfront < 0)) {
+      fail('请先核对并确认腾讯云预付报价');
+    }
+    if (account.provider === 'tencent') spec.approvedUpfront = input.approvedUpfront;
     if (accountState(account).managed + quantity > account.maxInstances) fail('已达到该账号的托管实例上限', 409);
     return store.transaction(() => Array.from({ length: quantity }, () => publicVm(newInstance(account, spec, region, null, input.name))));
   }
@@ -484,7 +528,7 @@ export function createCloudService(deps) {
 
   function matchingAdoptions(vm, rules, poolIds) {
     if (!vm.remoteId || vm.status !== 'running') return [];
-    const matches = rules.filter(rule => vm.addresses.some(ip => net.isIP(ip) === rule.family)
+    const matches = rules.filter(rule => (!rule.bundleId || rule.bundleId === vm.size) && vm.addresses.some(ip => net.isIP(ip) === rule.family)
       && rule.profiles.some(profile => profile.accountId === vm.accountId)
       && poolIds.every(id => id === rule.poolId));
     const inRegion = matches.filter(rule => rule.profiles.some(profile => profile.accountId === vm.accountId && profile.regions.includes(vm.region)));
@@ -494,6 +538,7 @@ export function createCloudService(deps) {
   function adoptInstance(vm, rule, message, syncedAdoption = false, observationOnly = false) {
     const profile = rule.profiles.find(profile => profile.accountId === vm.accountId);
     return setPhase(vm, 'provisioning', message, now(), { managed: vm.managed || !observationOnly, observationOnly, held: false, ruleId: rule.id, initialized: true, syncedAdoption,
+      ...(vm.provider === 'tencent' ? { allowAutoReclaim: vm.allowAutoReclaim ?? true } : {}),
       monthlyPrice: profile.monthlyPrice, spec: vm.spec || { username: profile.spec.username } });
   }
 
@@ -518,7 +563,7 @@ export function createCloudService(deps) {
     if (reason) fail(reason, 409);
     if (locks.has(vm.accountId) && !automatic) fail('该账号有操作正在执行，请稍后重试', 409);
     const account = get('accounts', vm.accountId);
-    if (!account.enabled || ['bad_credentials', 'permission'].includes(account.phase)) fail('请先恢复云账号');
+    if (!account.enabled || accountBlocked(account.phase)) fail('请先恢复云账号');
     if (vm.held && automatic) fail('实例要求人工保留');
     if (automatic && !vm.ruleId) fail('实例未纳入补机规则');
     if (kind !== 'start' && !automatic) {
@@ -555,6 +600,7 @@ export function createCloudService(deps) {
 
   function withRemote(vm, info) {
     return { ...vm, ...info, name: vm.managed ? vm.name : info.name,
+      ...(vm.provider === 'tencent' && vm.spec && info.username ? { spec: { ...vm.spec, username: info.username } } : {}),
       region: info.region || vm.region, addresses: unique(info.addresses.map(canonicalCloudIp).filter(ip => ip && deps.publicIp(ip))) };
   }
 
@@ -652,12 +698,26 @@ export function createCloudService(deps) {
       vm = { ...vm, spec: { ...vm.spec, sshKey }, privateKeyEnc: deps.encrypt(privateKey.export({ format: 'pem', type: 'pkcs1' })) };
     }
     const deferred = new Error('创建延后');
+    let orderQuote;
+    const approveQuote = price => {
+      const latestRule = rule && store.get('rules', rule.id);
+      const cap = vm.spec.priceLimit;
+      if (cap && price.upfront > cap || vm.spec.approvedUpfront !== undefined && price.upfront > vm.spec.approvedUpfront
+        || latestRule?.monthlyBudget && ruleMonthlyCost(latestRule,
+        store.ruleInstances(latestRule.id).filter(item => item.id !== vm.id)) + price.monthly > latestRule.monthlyBudget) {
+        throw new CloudError(400, 'tencent_price');
+      }
+      orderQuote = price;
+    };
     const beforeMutation = () => {
       if (rule && !creationStillNeeded(vm, rule.id)) throw deferred;
-      vm = setPhase(vm, 'creating', '已提交创建请求', now() + 20 * SECOND, { submitted: true, submittedAt: now() });
+      if (orderQuote) approveQuote(orderQuote);
+      vm = setPhase(vm, 'creating', '已提交创建请求', now() + 20 * SECOND, {
+        submitted: true, submittedAt: now(), ...(orderQuote ? { monthlyPrice: orderQuote.monthly, orderUpfront: orderQuote.upfront } : {})
+      });
     };
     try {
-      const info = await api.create({ ...vm.spec, region: vm.region }, vm.name, vm.passwordEnc ? deps.decrypt(vm.passwordEnc) : '', vm.id, beforeMutation);
+      const info = await api.create({ ...vm.spec, region: vm.region }, vm.name, vm.passwordEnc ? deps.decrypt(vm.passwordEnc) : '', vm.id, beforeMutation, approveQuote);
       setPhase(withRemote(vm, info), 'provisioning', '云端已接收，等待开机', now() + 5 * SECOND);
     } catch (error) {
       if (error === deferred) return;
@@ -675,7 +735,7 @@ export function createCloudService(deps) {
     if (['uncertain', 'conflict', 'api_cooldown'].includes(kind)) throw error;
     if (!vm.submitted && ['limited', 'proxy_error', 'proxy_missing'].includes(kind)) throw error;
     const message = publicError(error);
-    if (['bad_credentials', 'permission', 'limited'].includes(kind)) updateAccountStatus(account, kind, message, error);
+    if (accountBlocked(kind) || kind === 'limited') updateAccountStatus(account, kind, message, error);
     updateProxyStatus(account, error);
     if (vm.cloudOperation) {
       const info = await remote(vm, api);
@@ -702,7 +762,10 @@ export function createCloudService(deps) {
       setPhase(vm, 'failed', message, 0, { cloudOperation: '', createCleanup: null });
       if (rule) {
         const live = get('rules', rule.id);
-        store.save('rules', { ...live, cursor: (vm.routeIndex || 0) + 1, due: now() + 10 * SECOND });
+        const routeCooldowns = live.bundleId && ['capacity', 'quota', 'price_limit', 'image_incompatible', 'invalid', 'missing', 'uncertain'].includes(kind)
+          ? coolTencentRoute(live, vm, message, ['price_limit', 'image_incompatible', 'invalid'].includes(kind) ? 30 : 5)
+          : live.routeCooldowns;
+        store.save('rules', { ...live, routeCooldowns, cursor: (vm.routeIndex || 0) + 1, due: now() + 10 * SECOND });
       }
       event('failed', message, { account, rule, vm, notify: true, dedupe: kind + ':' + vm.region });
     });
@@ -830,10 +893,11 @@ export function createCloudService(deps) {
       if (vm.assetId && failedAddress === canonicalCloudIp(vm.lastPooledAddress)) retirePoolAddress(vm);
       else if (!store.ownedAddress(failedAddress, vm.id)) deps.suspendPoolAddresses([failedAddress], vm.id);
     }
-    if (vm.held || !rule.profiles.some(profile => profile.accountId === vm.accountId)) {
+    if (vm.held || !rule.profiles.some(profile => profile.accountId === vm.accountId) || !canAutoReclaim(vm)) {
       setPhase(vm, 'held', source + '，实例已保留', 0,
         { check: null, sharedCheckDeadline: null, monitoring: false, targetFailure: null });
-      event('unhealthy', '托管地址未通过验收，机器已保留', { rule, vm, notify: true, dedupe: vm.id });
+      event('unhealthy', !canAutoReclaim(vm) ? '同步实例未通过验收，已撤下备用 IP。允许自动退还后可重新检查' : '托管地址未通过验收，机器已保留',
+        { account, rule, vm, notify: true, dedupe: vm.id });
       return;
     }
     const quarantine = setPhase(vm, 'unhealthy', source, 0, { check: null, sharedCheckDeadline: null, monitoring: false });
@@ -882,10 +946,141 @@ export function createCloudService(deps) {
     if (vm.operation.automatic && isAutomaticCreation(vm) && !vm.verifiedAt && !vm.assetId) {
       const current = store.get('rules', vm.ruleId);
       if (current?.enabled && current.revision === vm.operation.ruleRevision) {
-        store.save('rules', { ...current, cursor: vm.routeIndex + 1, due: now() });
+        const routeCooldowns = current.bundleId
+          ? coolTencentRoute(current, vm, '该地区的新实例未通过首次验收', 5) : current.routeCooldowns;
+        store.save('rules', { ...current, routeCooldowns, cursor: vm.routeIndex + 1, due: now() });
       }
     }
     event('deleted', message, { account, rule, vm, notify: true });
+  }
+
+  function coolTencentRoute(rule, vm, message, minutes) {
+    return { ...rule.routeCooldowns, [vm.accountId + ':' + vm.region]: { message, until: now() + minutes * MINUTE } };
+  }
+
+  function holdTencentInstance(vm, rule, account, message) {
+    retirePoolAddress(vm);
+    setPhase(vm, 'held', message, 0, { held: true, operation: null, check: null, targetFailure: null, monitoring: false });
+    if (vm.status === 'restricted') updateAccountStatus(account, 'restricted', message);
+    event('held', message, { account, rule, vm, notify: true, dedupe: vm.id + ':tencent-hold' });
+  }
+
+  function rejectTencentDeletion(vm, rule, account, message) {
+    const op = vm.operation;
+    if (op.automatic || op.deleteStage === 'TerminateInstances' || !['RUNNING', 'STOPPED'].includes(vm.cloudState)) {
+      holdTencentInstance(vm, rule, account, message);
+      return;
+    }
+    const recheck = op.sent && vm.status === 'running' && rule && !vm.held;
+    setPhase(vm, recheck ? 'provisioning' : op.priorPhase, message, recheck ? now() : now() + 30 * SECOND,
+      { operation: null, targetFailure: null, ...(recheck ? { probeAfter: now(), check: null, monitoring: false } : {}) });
+    event('failed', message, { account, rule, vm, notify: true, dedupe: vm.id + ':return' });
+  }
+
+  async function continueTencentDeletion(vm, info, api, account, rule) {
+    const op = vm.operation;
+    const current = withRemote(vm, info);
+    if (current.status === 'restricted') {
+      holdTencentInstance(current, rule, account, '腾讯云限制了原实例，请在控制台核对');
+      return true;
+    }
+    const matchesRequest = op.deleteStage && current.cloudLatestAction === op.deleteStage
+      && (current.cloudLatestRequestId === op.cloudRequestId && op.cloudRequestId
+        || (!op.cloudRequestId && Date.parse(current.cloudLatestStartedAt) >= op.sentAt - 5000));
+    if (matchesRequest && current.cloudLatestState === 'FAILED') {
+      rejectTencentDeletion(current, rule, account, (op.deleteStage === 'IsolateInstances' ? '腾讯云退还实例失败' : '腾讯云销毁实例失败')
+        + (current.cloudLatestRequestId ? '（' + current.cloudLatestRequestId + '）' : ''));
+      return true;
+    }
+    if (current.cloudLatestState === 'OPERATING') return false;
+    const noReceipt = !matchesRequest && !op.accepted && now() - op.sentAt >= TENCENT_DELETE_RECHECK;
+    if (op.deleteStage === 'IsolateInstances' && ['RUNNING', 'STOPPED'].includes(current.cloudState)
+      && noReceipt && !op.returnRetried && (!op.automatic || store.get('rules', vm.ruleId)?.enabled)) {
+      setPhase(current, 'deleting', '云端尚未退还，等待复核后重试一次', now(), {
+        operation: { ...op, sent: false, missing: false, returnRetried: true }
+      });
+      return true;
+    }
+    const retryDestroy = op.deleteStage === 'TerminateInstances' && noReceipt && !op.destroyRetried;
+    if (current.cloudState !== 'SHUTDOWN' || op.deleteStage !== 'IsolateInstances' && !retryDestroy) return false;
+    let live = vm;
+    try {
+      const result = await api.action(current, 'delete', update => {
+        live = setPhase(current, 'deleting', '已提交彻底销毁，等待云端确认', now() + 8 * SECOND, {
+          operation: { ...op, ...update, sentAt: now(), missing: false, cloudRequestId: '', accepted: false,
+            destroyRetried: Boolean(retryDestroy) }
+        });
+      });
+      store.save('instances', { ...live, cloudRequestId: result.RequestId, operation: { ...live.operation, cloudRequestId: result.RequestId, accepted: true } });
+    } catch (error) {
+      const kind = delayError(error);
+      if (['limited', 'proxy_error', 'proxy_missing', 'api_cooldown'].includes(kind)) {
+        store.save('instances', { ...live, operation: op });
+      } else if (!['uncertain', 'conflict', 'missing'].includes(kind)) {
+        if (accountBlocked(kind)) updateAccountStatus(account, kind, publicError(error));
+        holdTencentInstance(live, rule, account, publicError(error));
+        return true;
+      }
+      throw error;
+    }
+    return true;
+  }
+
+  async function prepareTencentPassword(vm, api, account, rule) {
+    const setup = vm.passwordSetup;
+    const resuming = Boolean(setup?.resumeStarted);
+    const started = resuming ? setup.resumeStarted : setup?.started;
+    const requestId = resuming ? setup.resumeRequestId : setup?.requestId;
+    const action = resuming ? 'StartInstances' : 'ResetInstancesPassword';
+    const matched = requestId ? vm.cloudLatestRequestId === requestId
+      : Boolean(started && vm.cloudLatestAction === action && Date.parse(vm.cloudLatestStartedAt) >= started - 5000);
+    const passwordSet = resuming || matched && vm.cloudLatestState === 'SUCCESS';
+    if (passwordSet && vm.status === 'running' && !(resuming && matched && vm.cloudLatestState === 'FAILED')) {
+      return { ...vm, passwordSetup: { ...setup, ready: true } };
+    }
+    const needsStart = passwordSet && !resuming && vm.cloudState === 'STOPPED';
+    if (!setup || needsStart && (!vm.ruleId || rule?.enabled)) {
+      return submitTencentPasswordStep(vm, api, account, rule, needsStart);
+    }
+    if (needsStart) {
+      setPhase(vm, 'awaiting_verification', '密码已设置，等待规则恢复后开机', now() + 30 * SECOND);
+      return null;
+    }
+    if (matched && vm.cloudLatestState === 'FAILED' || now() - started >= 10 * MINUTE) {
+      holdTencentInstance(vm, rule, account, resuming ? '密码设置后未能恢复开机，请在腾讯云控制台核对'
+        : '实例密码设置结果待核对，请在腾讯云控制台检查');
+      return null;
+    }
+    setPhase(vm, 'provisioning', resuming ? '正在核对密码设置后的开机结果' : '正在核对腾讯云密码设置结果', now() + 15 * SECOND);
+    return null;
+  }
+
+  async function submitTencentPasswordStep(vm, api, account, rule, start) {
+    let live = vm;
+    const submitted = () => {
+      const passwordSetup = start ? { ...vm.passwordSetup, resumeStarted: now() } : { started: now() };
+      live = setPhase(vm, 'provisioning', start ? '密码已设置，等待腾讯云恢复开机' : '已提交密码设置，等待腾讯云确认',
+        now() + 8 * SECOND, { passwordSetup });
+    };
+    try {
+      const result = await (start ? api.action(vm, 'start', submitted) : api.resetPassword(vm, deps.decrypt(vm.passwordEnc), submitted));
+      const idField = start ? 'resumeRequestId' : 'requestId';
+      store.save('instances', { ...live, passwordSetup: { ...live.passwordSetup, [idField]: result.RequestId } });
+    } catch (error) {
+      const kind = delayError(error);
+      if (['limited', 'proxy_error', 'proxy_missing', 'api_cooldown'].includes(kind)) {
+        store.save('instances', { ...live, passwordSetup: vm.passwordSetup });
+      } else if (start && kind === 'conflict' && now() - vm.passwordSetup.started < 10 * MINUTE) {
+        setPhase(vm, 'provisioning', '腾讯云仍在处理上一项操作，稍后重新开机', now() + 15 * SECOND);
+        return null;
+      } else if (!['uncertain', 'conflict'].includes(kind)) {
+        if (accountBlocked(kind)) updateAccountStatus(account, kind, publicError(error));
+        holdTencentInstance(vm, rule, account, (start ? '密码设置后开机失败。' : '实例密码设置失败。') + publicError(error));
+        return null;
+      }
+      throw error;
+    }
+    return null;
   }
 
   async function runOperation(vm, api, account, rule) {
@@ -930,6 +1125,11 @@ export function createCloudService(deps) {
         return;
       }
       const current = withRemote(vm, info);
+      if (current.provider === 'tencent' && ['restricted', 'launch_failed'].includes(current.status)) {
+        holdTencentInstance(current, rule, account, current.status === 'restricted'
+          ? '腾讯云限制了原实例，请在控制台核对' : '腾讯云报告原实例启动失败，请在控制台核对');
+        return;
+      }
       const state = inventoryState();
       const latestRule = op.automatic ? store.get('rules', rule.id) : rule;
       const latestProbes = op.automatic && latestRule?.enabled ? recoveryProbes(latestRule, state) : [];
@@ -939,6 +1139,10 @@ export function createCloudService(deps) {
       }
       if (op.automatic && op.ruleRevision && latestRule.revision !== op.ruleRevision && !vm.targetFailure) {
         setPhase(current, op.provisioningFailed ? 'provisioning' : 'verifying', '补机规则已变更，重新验收后再决定', now(), { operation: null, check: null, failures: 0 });
+        return;
+      }
+      if (op.automatic && !canAutoReclaim(current)) {
+        holdTencentInstance(current, latestRule, account, '实例等待授权自动退还和销毁');
         return;
       }
       if (vm.targetFailure && op.ruleRevision && latestRule.revision !== op.ruleRevision) {
@@ -997,12 +1201,13 @@ export function createCloudService(deps) {
           operation: { ...op, ...rotation, sent: true, sentAt: now() }
         });
       };
+      let result;
       try {
         if (op.kind === 'rotate') {
           if (api.restoreRotationAddress) op.requestId ||= randomUUID();
           await api.rotate(vm, beforeMutation, op.requestId);
         }
-        else await api.action(vm, op.kind, beforeMutation);
+        else result = await api.action(vm, op.kind, beforeMutation);
       } catch (error) {
         const kind = delayError(error);
         if (op.provisioningFailed && error?.operationAccepted) {
@@ -1047,7 +1252,11 @@ export function createCloudService(deps) {
           }
           throw error;
         }
-        if (['bad_credentials', 'permission'].includes(kind)) updateAccountStatus(account, kind, publicError(error));
+        if (accountBlocked(kind)) updateAccountStatus(account, kind, publicError(error));
+        if (vm.provider === 'tencent' && op.kind === 'delete' && ['return_denied', 'instance_state', 'billing', 'permission'].includes(kind)) {
+          rejectTencentDeletion(vm, rule, account, publicError(error));
+          return;
+        }
         if (!['uncertain', 'conflict'].includes(kind) && op.kind !== 'rotate') {
           setPhase(vm, 'uncertain', publicError(error), 0, { operation: null });
           event('failed', publicError(error), { account, rule, vm, notify: true, dedupe: op.kind + ':' + vm.id });
@@ -1055,7 +1264,12 @@ export function createCloudService(deps) {
         }
         throw error;
       }
-      if (op.provisioningFailed) store.save('instances', { ...vm, operation: { ...vm.operation, accepted: true } });
+      if (vm.provider === 'tencent' && vm.operation.deleteStage && result) {
+        const message = vm.operation.deleteStage === 'IsolateInstances' ? '已提交退还，等待进入待回收状态' : '已提交彻底销毁，等待云端确认';
+        setPhase(vm, 'deleting', message, now() + 8 * SECOND, {
+          cloudRequestId: result.RequestId, operation: { ...vm.operation, accepted: true, cloudRequestId: result.RequestId }
+        });
+      } else if (op.provisioningFailed) store.save('instances', { ...vm, operation: { ...vm.operation, accepted: true } });
       if (op.kind === 'reboot') {
         setPhase(vm, 'provisioning', '重启请求已受理，等待实例就绪', now() + 25 * SECOND, { operation: null, monitoring: false });
         event('success', '云商已受理重启请求', { account, rule, vm });
@@ -1075,6 +1289,7 @@ export function createCloudService(deps) {
       finishDeletion(vm, account, rule, '已确认云端实例删除');
       return;
     }
+    if (op.kind === 'delete' && vm.provider === 'tencent' && info && await continueTencentDeletion(vm, info, api, account, rule)) return;
     if (op.kind === 'rotate' && api.resumeRotation && info?.status === 'stopped'
       && (!op.startSent || now() - (op.startSentAt || op.rotationAcceptedAt || sentAt) >= MINUTE)
       && now() - sentAt < 10 * MINUTE) {
@@ -1143,7 +1358,7 @@ export function createCloudService(deps) {
     const pollingCreation = vm.phase === 'uncertain' && Boolean(vm.pollCreation || vm.cloudOperation) && !vm.operation && !vm.createCleanup;
     const canFinish = vm.operation ? vm.operation.sent || !vm.operation.automatic
       : reconciling || pollingCreation || vm.phase === 'creating' && vm.submitted || vm.phase === 'provisioning';
-    if (!account.enabled || ['bad_credentials', 'permission'].includes(account.phase)
+    if (!account.enabled || accountBlocked(account.phase)
       || vm.ruleId && !rule?.enabled && !canFinish) {
       if (vm.phase === 'awaiting_verification') {
         store.save('instances', { ...vm, due: now() + 30 * SECOND });
@@ -1191,15 +1406,25 @@ export function createCloudService(deps) {
           updated = reconcilePooledAddress(vm, updated);
         }
         const currentRule = rule && store.get('rules', rule.id);
+        if (updated?.provider === 'tencent' && ['restricted', 'launch_failed'].includes(updated.status)) {
+          holdTencentInstance(updated, currentRule, account, updated.status === 'restricted'
+            ? '腾讯云限制了实例，请在控制台核对' : '腾讯云报告实例创建失败，请在控制台核对');
+          return;
+        }
         if (updated?.status === 'running' && rule && !currentRule?.enabled) {
           setPhase(updated, 'awaiting_verification', WAITING_FOR_RULE, now() + 30 * SECOND);
           return;
         }
         const addressMissing = updated?.status === 'running' && (rule
           ? !updated.addresses.some(ip => net.isIP(ip) === rule.family)
-          : vm.spec?.ipv6 === true && !updated.addresses.some(net.isIPv6));
+          : vm.provider === 'tencent' ? !updated.addresses.some(net.isIPv4) : vm.spec?.ipv6 === true && !updated.addresses.some(net.isIPv6));
+        if (api.resetPassword && updated?.passwordEnc && !passwordReady(updated)
+          && (updated.passwordSetup || updated.status === 'running' && !addressMissing)) {
+          updated = await prepareTencentPassword(updated, api, account, currentRule);
+          if (!updated) return;
+        }
         if (!updated || updated.status !== 'running' || addressMissing) {
-          const message = addressMissing ? '实例已运行，等待云商分配公网 IPv' + (rule?.family || 6) : '等待云端实例启动';
+          const message = addressMissing ? '实例已运行，等待云商分配公网 IPv' + (rule?.family || (vm.provider === 'tencent' ? 4 : 6)) : '等待云端实例启动';
           if (!updated && overdue && isAutomaticCreation(vm) && !vm.verifiedAt && !vm.assetId
             && vm.creationMissingAt && now() - vm.creationMissingAt >= CREATION_RECHECK_INTERVAL) {
             closeMissingCreation(vm, api, account, rule);
@@ -1216,7 +1441,7 @@ export function createCloudService(deps) {
             return;
           }
           if (pollingCreation || overdue) {
-            const timeout = (addressMissing ? '云商未分配所需公网 IPv' + (rule?.family || 6) : '实例启动超时') + '，后台将继续查询';
+            const timeout = (addressMissing ? message : '实例启动超时') + '，后台将继续查询';
             setPhase(updated || vm, 'uncertain', timeout, now() + CREATION_RECHECK_INTERVAL, {
               pollCreation: true, creationMissingAt: !updated && overdue ? now() : null
             });
@@ -1266,7 +1491,7 @@ export function createCloudService(deps) {
       if (rule) verify(vm, rule, account, state);
     } catch (error) {
       const kind = delayError(error);
-      if (['bad_credentials', 'permission'].includes(kind)) updateAccountStatus(account, kind, publicError(error));
+      if (accountBlocked(kind)) updateAccountStatus(account, kind, publicError(error));
       const attempts = (vm.stepErrors || 0) + 1;
       const live = store.get('instances', vm.id);
       if (!live) return;
@@ -1343,8 +1568,9 @@ export function createCloudService(deps) {
       if (plan.reason && plan.shortage) event('held', plan.reason, { rule, notify: true, dedupe: plan.reason });
       const { routes } = plan;
       let chosen = -1;
+      const first = rule.bundleId ? 0 : rule.cursor;
       for (let offset = 0; plan.starts > 0 && offset < routes.length; offset++) {
-        const index = (rule.cursor + offset) % routes.length;
+        const index = (first + offset) % routes.length;
         if (routes[index].usable && !locks.has(routes[index].accountId)) { chosen = index; break; }
       }
       store.transaction(() => {
@@ -1395,6 +1621,51 @@ export function createCloudService(deps) {
     finally { checkingAccount = false; }
   }
 
+  async function checkTencentTraffic() {
+    if (checkingTraffic || now() < trafficDue) return;
+    const rules = store.trafficAlertRules(trafficCursor);
+    if (!rules.length) {
+      trafficCursor = '';
+      trafficDue = now() + 30 * MINUTE;
+      return;
+    }
+    const rule = rules[0];
+    trafficCursor = rule.id;
+    trafficDue = now() + MINUTE;
+    checkingTraffic = true;
+    try {
+      const groups = new Map();
+      for (const vm of store.trafficInstances(rule.id)) {
+        const key = vm.accountId + ':' + vm.region;
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(vm);
+      }
+      for (const rows of groups.values()) {
+        const account = store.get('accounts', rows[0].accountId);
+        if (!account?.enabled || accountBlocked(account.phase) || ['limited', 'proxy_error', 'api_unavailable'].includes(account.phase)
+          || locks.has(account.id)) continue;
+        await locked(account.id, async () => {
+          const api = client(account);
+          for (let offset = 0; offset < rows.length; offset += 100) {
+            const batch = rows.slice(offset, offset + 100);
+            const usage = await api.traffic(batch[0].region, batch.map(vm => vm.remoteId));
+            for (const vm of batch) {
+              const live = store.get('instances', vm.id);
+              const period = usage.get(vm.remoteId)?.find(item => item.total > 0 && Number.isFinite(item.remaining)
+                && Date.parse(item.start) <= now() && Date.parse(item.end) > now());
+              if (!live || !period || period.remaining * 100 > period.total * rule.trafficAlertPercent
+                || live.trafficAlertPeriod === period.end) continue;
+              store.save('instances', { ...live, trafficAlertPeriod: period.end });
+              const left = Math.max(0, Math.floor(period.remaining * 100 / period.total));
+              event('traffic_low', '公网流量剩余 ' + left + '%，周期截止 ' + new Date(period.end).toISOString(),
+                { account, rule, vm, notify: true, dedupe: vm.id + ':' + period.end });
+            }
+          }
+        }).catch(error => updateProxyStatus(account, error));
+      }
+    } finally { checkingTraffic = false; }
+  }
+
   async function tick() {
     scheduleRules();
     const slots = 4 - activeJobs.size;
@@ -1413,7 +1684,7 @@ export function createCloudService(deps) {
     const health = checkAccountHealth();
     await Promise.all(tasks);
     await notices;
-    await Promise.all([deliverNotifications(), health]);
+    await Promise.all([deliverNotifications(), health, checkTencentTraffic()]);
   }
 
   async function testAccount(id, manual = true) {
@@ -1427,7 +1698,7 @@ export function createCloudService(deps) {
       } catch (error) {
         const kind = delayError(error);
         const current = store.get('accounts', id);
-        const phase = ['permission', 'bad_credentials', 'limited'].includes(kind) ? kind
+        const phase = accountBlocked(kind) || kind === 'limited' ? kind
           : ['proxy_error', 'proxy_missing'].includes(kind) ? 'proxy_error' : ['limited', 'proxy_error', 'api_unavailable'].includes(current.phase) ? current.phase : 'error';
         if (phase !== 'api_unavailable' || current.due <= now()) updateAccountStatus(account, phase, publicError(error), error);
       }
@@ -1446,7 +1717,8 @@ export function createCloudService(deps) {
       let rows;
       const existing = store.list('instances', { accountId: id, exclude: ['deleted', 'failed'] });
       const instanceKey = vm => vm.region + ':' + vm.remoteId;
-      const inScope = vm => vm.remoteId && (account.provider !== 'aws' || vm.region === region);
+      const regionalSync = account.provider === 'aws' || account.provider === 'tencent' && Boolean(region);
+      const inScope = vm => vm.remoteId && (!regionalSync || vm.region === region);
       const confirmedMissing = [];
       const refreshed = new Map();
       syncingAccounts.add(id);
@@ -1462,7 +1734,8 @@ export function createCloudService(deps) {
             const resumed = vm.phase === 'stopped' && vm.ruleId && listing?.status === 'running';
             const pooledChanged = pooled && (!listing || POOLED_SYNC_PHASES.has(vm.phase) && ['running', 'stopped'].includes(listing.status)
               && (listing.status !== vm.status || !listing.addresses.map(canonicalCloudIp).includes(canonicalCloudIp(vm.lastPooledAddress))));
-            if (!resumed && !pooledChanged) continue;
+            const missingManaged = account.provider === 'tencent' && !listing && vm.managed && ['running', 'stopped', 'held'].includes(vm.phase);
+            if (!resumed && !pooledChanged && !missingManaged) continue;
             const info = await remote(vm, api);
             if (info) refreshed.set(vm.id, info);
             else confirmedMissing.push(vm);
@@ -1470,7 +1743,7 @@ export function createCloudService(deps) {
         }
       } catch (error) {
         const kind = delayError(error);
-        if (['bad_credentials', 'permission', 'limited'].includes(kind)) updateAccountStatus(account, kind, publicError(error), error);
+        if (accountBlocked(kind) || kind === 'limited') updateAccountStatus(account, kind, publicError(error), error);
         else if (kind === 'uncertain' && store.get('accounts', id).phase !== 'api_unavailable') updateAccountStatus(account, 'error', publicError(error), error);
         else updateProxyStatus(account, error);
         fail(publicError(error), 502);
@@ -1509,8 +1782,9 @@ export function createCloudService(deps) {
       }
       const seen = new Set();
       const byKey = new Map(existing.filter(v => v.remoteId).map(vm => [vm.region + ':' + vm.remoteId, vm]));
+      const usesIntent = ['aws', 'tencent'].includes(account.provider);
       const byIntent = new Map(existing.filter(needsCreationLookup)
-        .map(vm => [vm.region + ':' + (account.provider === 'aws' ? vm.id : vm.name), vm]));
+        .map(vm => [vm.region + ':' + (usesIntent ? vm.id : vm.name), vm]));
       const rules = adoptionRules(id);
       const candidates = [];
       const managed = accountState(account).managed;
@@ -1521,9 +1795,9 @@ export function createCloudService(deps) {
           if (seen.has(key)) continue;
           seen.add(key);
           const vm = byKey.get(key)
-            || byIntent.get(info.region + ':' + (account.provider === 'aws' ? info.createToken : info.name));
+            || byIntent.get(info.region + ':' + (usesIntent ? info.createToken : info.name));
           if (!vm) {
-            const updated = store.save('instances', withRemote({ id: randomUUID(), accountId: id, provider: account.provider,
+            const updated = store.save('instances', withRemote({ id: randomUUID(), accountId: id, provider: account.provider, ruleId: '',
               created: now(), managed: false, phase: info.status, due: 0 }, info));
             if (rules.length && info.status === 'running') candidates.push(updated);
           } else if (vm.createCleanup || missingIds.has(vm.id) || refreshed.has(vm.id) || vm.resourceIdentity && vm.resourceIdentity !== info.resourceIdentity) {
@@ -1540,6 +1814,8 @@ export function createCloudService(deps) {
           } else if (vm.phase === 'provisioning' && !vm.cloudOperation && vm.ruleId && info.status === 'running'
             && !store.get('rules', vm.ruleId)?.enabled) {
             setPhase(withRemote(vm, info), 'awaiting_verification', WAITING_FOR_RULE, now() + 30 * SECOND);
+          } else if (vm.provider === 'tencent' && vm.ruleId && !vm.operation && ['restricted', 'launch_failed'].includes(info.status)) {
+            setPhase(withRemote(vm, info), 'provisioning', '腾讯云实例状态待核对', now(), { monitoring: false, check: null });
           } else if (vm.observationOnly && vm.ruleId && !vm.operation) {
             const updated = withRemote(vm, info);
             if (vm.status !== updated.status || vm.addresses.join() !== updated.addresses.join()) {
@@ -1571,7 +1847,7 @@ export function createCloudService(deps) {
           adopted = matches.length;
         }
       });
-      updateAccountStatus(account, 'online', '云端实例已同步');
+      if (!['billing', 'restricted'].includes(account.phase)) updateAccountStatus(account, 'online', '云端实例已同步');
       event('success', '已同步 ' + seen.size + ' 台实例' + (adopted ? '，纳入补机 ' + adopted + ' 台' : ''), { account });
       return { synced: seen.size, adopted };
     });
@@ -1582,7 +1858,7 @@ export function createCloudService(deps) {
     const slots = new Map();
     for (const { accountId } of rule.profiles) {
       const account = store.get('accounts', accountId);
-      if (!account?.enabled || ['bad_credentials', 'permission', 'limited', 'proxy_error', 'api_unavailable'].includes(account.phase)
+      if (!account?.enabled || accountBlocked(account.phase) || ['limited', 'proxy_error', 'api_unavailable'].includes(account.phase)
         || account.proxyId && !deps.getProxy?.(account.proxyId)) continue;
       slots.set(accountId, account.maxInstances - accountState(account).managed);
       candidates.push(...store.syncedCandidates(accountId));
@@ -1670,7 +1946,8 @@ export function createCloudService(deps) {
   async function catalog(id, query) {
     const account = get('accounts', id);
     const region = text(query.region, 80);
-    const options = Object.fromEntries(['publisher', 'offer', 'sku', 'imageSource', 'instanceType'].map(field => [field, text(query[field], 120)]));
+    const options = Object.fromEntries(['publisher', 'offer', 'sku', 'imageSource', 'instanceType', 'image'].map(field => [field, text(query[field], 120)]));
+    if (account.provider === 'tencent') options.period = tencentPeriod(text(query.period, 3));
     if (region && !/^[a-z][a-z0-9-]*$/.test(region)) fail('云区域格式不正确');
     let proxy;
     try { proxy = accountProxy(account.proxyId); }
@@ -1695,7 +1972,7 @@ export function createCloudService(deps) {
       }
       for (const [field, rows] of Object.entries(data)) data[field] = rows.slice(0, 2000);
       if (catalogCache.size >= 50) catalogCache.delete(catalogCache.keys().next().value);
-      catalogCache.set(key, { data, expires: now() + 10 * MINUTE });
+      catalogCache.set(key, { data, expires: now() + (account.provider === 'tencent' ? 2 : 10) * MINUTE });
       return data;
     })().finally(() => catalogRequests.delete(key));
     catalogRequests.set(key, request);
@@ -1875,6 +2152,18 @@ export function createCloudService(deps) {
       store.delete('rules', id);
     },
     queueManual,
+    async traffic(id) {
+      const vm = get('instances', id);
+      if (vm.provider !== 'tencent' || !vm.remoteId || TERMINAL.includes(vm.phase)) fail('当前实例没有可查询的流量统计', 404);
+      const account = get('accounts', vm.accountId);
+      ensureAccountCooldownElapsed(account);
+      try {
+        return { packages: (await client(account).traffic(vm.region, [vm.remoteId])).get(vm.remoteId) || [] };
+      } catch (error) {
+        updateProxyStatus(account, error);
+        fail(publicError(error), 502);
+      }
+    },
     inspect(id) {
       const vm = get('instances', id);
       const state = inventoryState();
@@ -1889,7 +2178,7 @@ export function createCloudService(deps) {
     },
     password(id) {
       const vm = get('instances', id);
-      if (!vm.passwordEnc || vm.phase === 'deleted') fail('该实例没有已保存的密码', 404);
+      if (!passwordReady(vm) || vm.phase === 'deleted') fail('该实例没有已设置的密码', 404);
       return deps.decrypt(vm.passwordEnc);
     },
     privateKey(id) {
@@ -1900,7 +2189,7 @@ export function createCloudService(deps) {
     ssh(id, address) {
       const vm = get('instances', id);
       const host = canonicalCloudIp(address);
-      if (!vm.passwordEnc || vm.status !== 'running' || vm.operation || !host || !vm.addresses.includes(host)) fail('该实例当前无法使用网页密码终端');
+      if (!passwordReady(vm) || vm.status !== 'running' || vm.operation || !host || !vm.addresses.includes(host)) fail('该实例当前无法使用网页密码终端');
       return deps.registerSsh({ name: vm.name, host, username: vm.spec?.username || 'root', password: deps.decrypt(vm.passwordEnc) });
     },
     act(ids, action) {
@@ -1919,17 +2208,25 @@ export function createCloudService(deps) {
       if (kind === 'detach' && (!vm.remoteId || vm.cloudOperation || vm.createCleanup)) fail('请先核对云端创建结果，再移出托管', 409);
       if (vm.operation || locks.has(vm.accountId) || WORK.includes(vm.phase) && !['ready', 'in_service', 'awaiting_verification', 'verifying', 'waiting_release'].includes(vm.phase)) fail('实例正在操作，请等处理完成');
       if (kind === 'hold') return publicVm(store.save('instances', { ...vm, held: true }));
+      if (kind === 'allow-reclaim' || kind === 'disallow-reclaim') {
+        if (vm.provider !== 'tencent' || !vm.ruleId || !vm.remoteId || isAutomaticCreation(vm)) fail('该实例使用规则的自动回收设置');
+        const allowAutoReclaim = kind === 'allow-reclaim';
+        const saved = store.save('instances', { ...vm, allowAutoReclaim });
+        return publicVm(saved.phase === 'held' && !saved.held && allowAutoReclaim
+          ? setPhase(saved, 'provisioning', '已授权自动回收，等待重新验收', now(), { probeAfter: now() }) : saved);
+      }
       if (kind === 'release') {
         if (stateUse(vm).used) fail('地址仍在使用，暂时不能解除保留');
         return publicVm(setPhase(vm, vm.ruleId ? 'provisioning' : vm.status, '已解除保留，等待核对', now(), { held: false, initialized: true, targetFailure: null, check: null, monitoring: false }));
       }
       if (kind === 'detach') return publicVm(setPhase(vm, vm.status, '已移出自动补机托管', 0,
-        { ruleId: '', managed: false, observationOnly: false, verifiedAddress: '', held: true, targetFailure: null, check: null, monitoring: false }));
+        { ruleId: '', managed: false, observationOnly: false, verifiedAddress: '', held: true, allowAutoReclaim: false, targetFailure: null, check: null, monitoring: false }));
       if (kind === 'adopt') {
         const rule = get('rules', ruleId);
         const account = get('accounts', vm.accountId);
         const profile = rule.profiles.find(profile => profile.accountId === vm.accountId);
         if (!profile || !vm.remoteId || !vm.addresses.some(ip => net.isIP(ip) === rule.family) || vm.status !== 'running') fail('实例账号或地址不符合规则，或实例尚未运行');
+        if (rule.bundleId && vm.size !== rule.bundleId) fail('实例套餐与补机规则不一致');
         if (!vm.managed && accountState(account).managed >= account.maxInstances) fail('账号已到托管实例上限');
         if (vm.ruleId && vm.ruleId !== rule.id) fail('请先解除当前规则关联');
         if (stateUse(vm).used) fail('该实例的地址仍在使用');

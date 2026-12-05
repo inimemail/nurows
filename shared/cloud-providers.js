@@ -8,7 +8,8 @@ export const CLOUD_NETWORK = {
   digitalocean: { ipv6: 'optional', rotation: '', note: 'Droplet 默认分配 IPv4，开启后同时申请公网 IPv6。' },
   aws: { ipv6: 'subnet', rotation: 'restart', note: '公网 IPv6 需要支持公网 IPv6 的双栈子网。关闭此选项时，仍遵循子网的 IPv6 自动分配设置。' },
   azure: { ipv6: 'optional', rotation: '', note: '公网 IPv6 需要双栈子网。面板使用 Standard 公网 IP，安全组需允许探针访问。' },
-  gcp: { ipv6: 'optional', rotation: 'access-config', note: '公网 IPv6 需要 IPv6 访问类型为 EXTERNAL 的双栈子网。' }
+  gcp: { ipv6: 'optional', rotation: 'access-config', note: '公网 IPv6 需要 IPv6 访问类型为 EXTERNAL 的双栈子网。' },
+  tencent: { ipv6: 'unsupported', rotation: '', note: '公网地址使用 IPv4。自动修复按退还、销毁、重建的顺序执行。' }
 };
 
 export function cloudRepairAction(provider, family, repair, rotations = 0, rotationLimit = 1) {
@@ -26,6 +27,8 @@ export function cloudInstanceActionReason(instance, action, addressInUse = false
     || instance.status === 'provisioning')) return '实例正在处理，请等待完成';
   if (action === 'delete' && instance.cloudCreatePending) return '正在核对云商的创建任务，请等待完成';
   if ((!instance.remoteId && !deleteDuringCreation) || ['deleted', 'missing'].includes(instance.phase)) return '当前没有可操作的云端实例';
+  if (instance.provider === 'tencent' && ['restricted', 'launch_failed'].includes(instance.status)) return '请在腾讯云控制台核对此实例状态';
+  if (instance.provider === 'tencent' && instance.cloudState === 'SHUTDOWN' && action !== 'delete') return '实例已退还，当前可彻底销毁';
   if (action === 'start' && instance.status === 'running') return '实例已开机';
   if (action === 'stop' && instance.status === 'stopped') return '实例已关机';
   if (action === 'reboot' && instance.status !== 'running') return '实例运行中才可重启';
@@ -40,7 +43,9 @@ export const CLOUD_PROVIDERS = {
   digitalocean: { label: 'DigitalOcean', credentials: [['token', 'API Token']], region: '区域', example: 'sgp1', size: 'Droplet 机型', image: '镜像 ID 或 slug' },
   aws: { label: 'AWS EC2', credentials: [['accessKeyId', 'Access Key ID'], ['secretAccessKey', 'Secret Access Key'], ['sessionToken', 'Session Token（可选）']], region: '区域', example: 'ap-southeast-1', size: '实例类型', image: 'AMI ID', network: '子网 ID', firewall: '安全组 ID', keyName: 'EC2 密钥对' },
   azure: { label: 'Azure', credentials: [['tenantId', '租户 ID'], ['clientId', '应用 ID'], ['clientSecret', '客户端密钥'], ['subscriptionId', '订阅 ID'], ['resourceGroup', '资源组']], region: '区域', example: 'southeastasia', size: 'VM 机型', image: '发布者:套餐:SKU:版本', network: '子网资源 ID', firewall: '网络安全组资源 ID', password: true },
-  gcp: { label: 'GCP', credentials: [['serviceAccount', '服务账号 JSON']], region: '可用区', example: 'asia-east1-b', size: '机器类型', image: '镜像资源路径或镜像族路径', network: 'VPC 网络名称', subnet: 'VPC 子网名称' }
+  gcp: { label: 'GCP', credentials: [['serviceAccount', '服务账号 JSON']], region: '可用区', example: 'asia-east1-b', size: '机器类型', image: '镜像资源路径或镜像族路径', network: 'VPC 网络名称', subnet: 'VPC 子网名称' },
+  tencent: { label: '腾讯云国际站', credentials: [['secretId', 'SecretId'], ['secretKey', 'SecretKey'], ['sessionToken', '临时安全令牌（可选）']],
+    region: '地区', example: 'ap-tokyo', size: '套餐', image: '系统镜像', password: true }
 };
 
 export const CLOUD_STATES = {
@@ -48,5 +53,6 @@ export const CLOUD_STATES = {
   queued: '排队中', creating: '创建中', confirming: '核对中', provisioning: '开机中', awaiting_verification: '待验收', initializing: '初始化中', verifying: '探针验收中',
   ready: '可分配', in_service: '在用', allocated: '已领用', waiting_release: '待处理', held: '已保留', unhealthy: '地址不可用', uncertain: '待确认',
   deleting: '回收中', deleted: '已删除', rotating: '换 IP 中', running: '运行中', stopped: '已关机',
-  failed: '失败', success: '成功', pending: '处理中', missing: '云端未找到', unknown: '状态未知'
+  failed: '失败', success: '成功', pending: '处理中', missing: '云端未找到', unknown: '状态未知',
+  billing: '余额不足', clock_error: '签名时间异常', restricted: '云端限制', launch_failed: '云端创建失败', shutdown: '已退还', traffic_low: '流量不足'
 };

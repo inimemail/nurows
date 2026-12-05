@@ -1,6 +1,8 @@
 import { createPrivateKey } from 'node:crypto';
 import { CLOUD_PROVIDERS } from '../../shared/cloud-providers.js';
 
+const AWS_IMAGE_USERS = { amazon: 'ec2-user', debian: 'admin', ubuntu: 'ubuntu' };
+
 export const text = (value, max = 200) => typeof value === 'string' ? value.trim().slice(0, max) : '';
 export const fail = (message, statusCode = 400) => { throw Object.assign(new Error(message), { statusCode }); };
 export const listIds = value => Array.isArray(value) ? [...new Set(value.map(item => text(item, 100)).filter(Boolean))] : [];
@@ -56,13 +58,15 @@ export function accountCredentials(provider, input, old = {}, { discovery = fals
 
 export function normalizeCloudSpec(provider, input = {}, encrypt, old = {}) {
   const options = CLOUD_PROVIDERS[provider];
+  const imageSource = ['amazon', 'debian', 'ubuntu', 'custom'].includes(input.imageSource) ? input.imageSource : '';
+  const defaultUsername = ({ aws: AWS_IMAGE_USERS[imageSource] || 'ec2-user', azure: 'nurossh', gcp: 'nurossh' })[provider] || 'root';
   const spec = {
     size: required(input.size, '机型', 120), image: required(input.image, '镜像', 500),
-    imageSource: ['amazon', 'debian', 'ubuntu', 'custom'].includes(input.imageSource) ? input.imageSource : '',
+    imageSource,
     network: text(input.network, 500), subnet: text(input.subnet, 100), firewall: text(input.firewall, 500),
     keyName: ['aws', 'digitalocean'].includes(provider) ? text(input.keyName, 200) : '',
     sshKey: text(input.sshKey, 12000), ipv6: input.ipv6 === true,
-    username: provider === 'tencent' ? '' : text(input.username, 30) || ({ aws: 'ec2-user', azure: 'nurossh', gcp: 'nurossh' })[provider] || 'root'
+    username: provider === 'tencent' ? '' : text(input.username, 30) || defaultUsername
   };
   if (spec.username && !/^[a-z_][a-z0-9_-]*$/i.test(spec.username)) fail('SSH 用户名格式无效');
   if (spec.sshKey && !/^(?:ssh-(?:ed25519|rsa)|ecdsa-sha2-nistp\d+) [A-Za-z0-9+/=]+(?: [^\r\n]*)?$/.test(spec.sshKey)) fail('请输入单行 SSH 公钥');

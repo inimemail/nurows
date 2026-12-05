@@ -84,6 +84,9 @@ export function createCloudStore(db) {
     save, list,
     get: (kind, id) => decode(sql(`SELECT body FROM ${tables[kind]} WHERE id=?`).get(id)),
     delete: (kind, id) => sql(`DELETE FROM ${tables[kind]} WHERE id=?`).run(id),
+    accountInstanceAssets: id => sql(`SELECT id, json_extract(body,'$.assetId') AS assetId,
+      json_extract(body,'$.lastPooledAddress') AS lastPooledAddress FROM cloud_instances WHERE account_id=?`).all(id),
+    deleteAccountInstances: id => sql('DELETE FROM cloud_instances WHERE account_id=?').run(id).changes,
     transaction: fn => db.transaction(fn)(),
     prune: (cutoff, countFrom, dedupeFrom) => sql(`DELETE FROM cloud_events
       WHERE (created<? OR NOT (${visibleEvent})) AND NOT ${retainedEvent}`).run(cutoff, countFrom, dedupeFrom),
@@ -105,7 +108,7 @@ export function createCloudStore(db) {
       count(*) FILTER (WHERE json_extract(body,'$.managed')=1) AS managed FROM cloud_instances
       WHERE account_id=? AND phase NOT IN (${instanceTerminal})`).get(id),
     accountChoices: () => sql(`SELECT id,provider,json_extract(body,'$.name') AS name,
-      json_extract(body,'$.enabled') AS enabled FROM cloud_accounts ORDER BY created DESC`).all(),
+      json_extract(body,'$.enabled') AS enabled, json_extract(body,'$.proxyId') AS proxyId FROM cloud_accounts ORDER BY created DESC`).all(),
     ruleChoices: () => sql(`SELECT id,json_extract(body,'$.name') AS name,
       json_extract(body,'$.family') AS family FROM cloud_rules ORDER BY created DESC LIMIT 10000`).all(),
     ruleInstances: id => sql(`SELECT id, phase, account_id AS accountId, json_extract(body,'$.status') AS status,
@@ -117,9 +120,10 @@ export function createCloudStore(db) {
       json_extract(body,'$.operation.automatic') AS automaticOperation,
       json_extract(body,'$.monthlyPrice') AS monthlyPrice FROM cloud_instances
       WHERE rule_id=? AND phase NOT IN (${instanceTerminal})`).all(id),
-    syncedCandidates: accountId => sql(`SELECT body FROM cloud_instances WHERE account_id=? AND rule_id='' AND phase='running'
+    syncedCandidates: accountIds => accountIds.length ? sql(`SELECT body FROM cloud_instances
+      WHERE account_id IN (${accountIds.map(() => '?').join(',')}) AND rule_id='' AND phase='running'
       AND coalesce(json_extract(body,'$.held'),0)=0 AND json_extract(body,'$.operation') IS NULL
-      AND coalesce(json_extract(body,'$.cloudOperation'),'')='' ORDER BY created,rowid`).all(accountId).map(decode),
+      AND coalesce(json_extract(body,'$.cloudOperation'),'')='' ORDER BY account_id,created,rowid`).all(...accountIds).map(decode) : [],
     unsubmittedCreations: ruleId => sql(`SELECT body FROM cloud_instances WHERE rule_id=? AND phase='creating'
       AND coalesce(json_extract(body,'$.submitted'),0)=0 AND json_extract(body,'$.createCleanup') IS NULL
       ORDER BY created DESC,rowid DESC`).all(ruleId).map(decode),

@@ -5,7 +5,7 @@ import { EC2Client } from '@aws-sdk/client-ec2';
 import Database from 'better-sqlite3';
 import { createCloudService } from '../server/cloud/service.js';
 import { CloudError, createCloudProvider } from '../server/cloud/providers.js';
-import { retireCloudPoolAddress } from '../server/orchestration.js';
+import { retireCloudPoolAddress, retireCloudPoolAddresses } from '../server/orchestration.js';
 import { cloudInstanceActionReason, cloudRepairAction } from '../shared/cloud-providers.js';
 
 function fixture(t) {
@@ -78,6 +78,7 @@ function fixture(t) {
       for (const asset of state.ipAssets) if (ips.includes(asset.address)) asset.enabled = false;
     },
     retirePoolAddress: vm => retireCloudPoolAddress(state, vm, deps.currentProtection(state), time),
+    retirePoolAddresses: vms => retireCloudPoolAddresses(state, vms, deps.currentProtection(state), time, { detach: true }),
     publish: (id, address, vm) => {
       const pool = state.ipPools.find(p => p.id === id);
       let asset = state.ipAssets.find(a => a.address === address);
@@ -124,6 +125,259 @@ function fixture(t) {
   }
   return { cloud, db, deps, account, rule, state, instances, actions, notices, outcomes, delays, initializations, advance, moveClock, reports, enable, vms, beginVerification };
 }
+
+test('removing the last account pauses its rule and clears local instances and contributed pool addresses', async t => {
+  const f = fixture(t);
+  f.enable();
+  await f.beginVerification();
+  f.reports(true); await f.advance();
+  const [vm] = f.vms();
+  f.state.ipAssets.push({ id: 'manual', address: '178.128.12.250', enabled: false, cloudSuspendedBy: vm.id });
+  f.state.ipPools[0].assetIds.push('manual');
+  const revision = f.cloud.preview(f.rule.id).revision;
+  assert.deepEqual(f.cloud.removeAccount(f.account.id), { removedInstances: 1, updatedRules: 1, pausedRules: 1 });
+  assert.deepEqual(f.cloud.choices().accounts, []);
+  assert.deepEqual(f.vms(), []);
+  assert.deepEqual(f.state.ipAssets.map(item => item.id), ['manual']);
+  assert.deepEqual(f.state.ipPools[0].assetIds, ['manual']);
+  assert.equal(f.cloud.rule(f.rule.id).enabled, false);
+  assert.deepEqual(f.cloud.rule(f.rule.id).profiles, []);
+  assert.equal(f.cloud.preview(f.rule.id).reason, '请重新选择云账号');
+  assert.throws(() => f.cloud.enable(f.rule.id, true, revision), /重新预演/);
+  assert.throws(() => f.cloud.enable(f.rule.id, true, f.cloud.preview(f.rule.id).revision), /先编辑规则并选择云账号/);
+  const replacement = f.cloud.saveAccount({ provider: 'linode', name: '新账号', credentials: { token: 'replacement-token' } });
+  const updated = f.cloud.saveRule({ ...f.cloud.rule(f.rule.id), profiles: [
+    { ...f.rule.profiles[0], accountId: replacement.id }
+  ] }, f.rule.id);
+  assert.equal(updated.message, '');
+  assert.equal(f.cloud.enable(updated.id, true, f.cloud.preview(updated.id).revision).enabled, true);
+  assert.ok(f.instances.has(vm.remoteId));
+  assert.equal(f.actions.some(([action]) => action === 'delete'), false);
+});
+
+test('removing one account keeps the remaining rule active and unlinks protected addresses from its pool', async t => {
+  const f = fixture(t);
+  const another = f.cloud.saveAccount({ provider: 'linode', name: '备用账号', credentials: { token: 'another-token' } });
+  const [profile] = f.rule.profiles;
+  const rule = f.cloud.saveRule({ ...f.rule, profiles: [profile, { ...profile, accountId: another.id, regions: ['jp-tyo-3'] }] }, f.rule.id);
+  f.cloud.enable(rule.id, true, f.cloud.preview(rule.id).revision);
+  await f.beginVerification();
+  f.reports(true); await f.advance();
+  const [vm] = f.vms();
+  const [asset] = f.state.ipAssets;
+  f.deps.currentProtection = () => ({ ids: new Set([asset.id]), addresses: new Set() });
+  assert.deepEqual(f.cloud.removeAccount(f.account.id), { removedInstances: 1, updatedRules: 1, pausedRules: 0 });
+  assert.deepEqual(f.cloud.rule(rule.id).profiles.map(item => item.accountId), [another.id]);
+  assert.equal(f.cloud.rule(rule.id).enabled, true);
+  assert.deepEqual(f.state.ipPools[0].assetIds, []);
+  assert.equal(asset.enabled, false);
+  assert.equal(asset.cloudInstanceId, undefined);
+  assert.ok(f.instances.has(vm.remoteId));
+  await f.advance();
+  assert.equal(f.vms()[0].accountId, another.id);
+  assert.deepEqual(f.actions.map(([action, region]) => [action, region]), [['create', 'sg-sin-2'], ['create', 'jp-tyo-3']]);
+});
+
+test('a pool cleanup failure rolls back removal of an account and its rules and instance records', async t => {
+  const f = fixture(t);
+  f.enable();
+  await f.beginVerification();
+  f.reports(true); await f.advance();
+  const revision = f.cloud.rule(f.rule.id).revision;
+  f.deps.retirePoolAddresses = () => { throw new Error('write failed'); };
+  assert.throws(() => f.cloud.removeAccount(f.account.id), /write failed/);
+  assert.equal(f.cloud.choices().accounts.length, 1);
+  assert.equal(f.cloud.rule(f.rule.id).revision, revision);
+  assert.equal(f.vms().length, 1);
+  assert.equal(f.state.ipPools[0].assetIds.length, 1);
+});
+
+test('more than ten primary accounts submit concurrently while backups wait for primary capacity', async t => {
+  const f = fixture(t);
+  const profile = (index, role) => {
+    const account = f.cloud.saveAccount({ provider: 'linode', name: role + index, credentials: { token: role + index }, maxInstances: 1 });
+    return { ...f.rule.profiles[0], accountId: account.id, role, regions: [role + '-region-' + index] };
+  };
+  const primaries = Array.from({ length: 12 }, (_, index) => profile(index, 'primary'));
+  const backups = Array.from({ length: 14 }, (_, index) => profile(index, 'backup'));
+  f.cloud.saveRule({ ...f.rule, target: 26, parallel: '', profiles: [...backups, ...primaries] }, f.rule.id);
+  const plan = f.cloud.preview(f.rule.id);
+  assert.equal(plan.primaryCount, 12);
+  assert.equal(plan.backupCount, 14);
+  assert.equal(plan.starts, 12);
+  f.enable();
+  const gate = Promise.withResolvers();
+  for (const item of primaries) f.delays.set(item.regions[0], gate.promise);
+  const tick = f.advance();
+  try {
+    assert.deepEqual(f.actions.map(([, region]) => region), primaries.map(item => item.regions[0]));
+  } finally {
+    gate.resolve();
+    await tick;
+  }
+  await f.advance(11000);
+  assert.deepEqual(f.actions.slice(12).map(([, region]) => region), backups.slice(0, 2).map(item => item.regions[0]));
+  assert.equal(f.vms().length, 14);
+});
+
+test('grouped primary accounts exhaust their own regions before switching to the backup group', async t => {
+  const f = fixture(t);
+  const backup = f.cloud.saveAccount({ provider: 'linode', name: '备用账号', credentials: { token: 'backup' } });
+  const [profile] = f.rule.profiles;
+  f.outcomes.set('sg-sin-2', 'capacity');
+  f.outcomes.set('jp-tyo-3', 'capacity');
+  f.cloud.saveRule({ ...f.rule, parallel: '', profiles: [
+    { ...profile, role: 'primary' }, { ...profile, accountId: backup.id, role: 'backup', regions: ['us-ord'] }
+  ] }, f.rule.id);
+  f.enable();
+  await f.advance();
+  await f.advance(11000);
+  await f.advance(11000);
+  assert.deepEqual(f.actions.map(([, region]) => region), ['sg-sin-2', 'jp-tyo-3', 'us-ord']);
+  assert.equal(f.vms()[0].accountId, backup.id);
+});
+
+test('same-provider defaults update inherited orders while preserving the destination account environment', async t => {
+  const f = fixture(t);
+  const child = f.cloud.saveAccount({ provider: 'linode', name: '沿用账号', credentials: { token: 'separate-token' } });
+  const [original] = f.rule.profiles;
+  const source = { ...original, role: 'primary', monthlyPrice: 5,
+    spec: { ...original.spec, password: 'Source-password-A9!', network: 'source-network', firewall: 'source-firewall', username: 'source-user' },
+    regionOverrides: { 'jp-tyo-3': { size: 'g6-standard-1', network: 'source-vpc' } } };
+  const inherited = { accountId: child.id, role: 'backup', inheritFrom: f.account.id,
+    spec: { password: 'Separate-password-B8!', network: 'child-network', firewall: 'child-firewall' },
+    regionOverrides: { 'jp-tyo-3': { network: 'child-vpc' } } };
+  const saved = f.cloud.saveRule({ ...f.rule, profiles: [source, inherited] }, f.rule.id);
+  const [_, childProfile] = saved.profiles;
+  assert.equal(childProfile.inheritFrom, f.account.id);
+  assert.deepEqual(childProfile.regions, source.regions);
+  assert.equal(childProfile.spec.size, source.spec.size);
+  assert.equal(childProfile.spec.username, 'root');
+  assert.equal(childProfile.spec.network, 'child-network');
+  assert.equal(childProfile.spec.firewall, 'child-firewall');
+  assert.equal(childProfile.monthlyPrice, 5);
+  assert.deepEqual(childProfile.regionOverrides['jp-tyo-3'], { size: 'g6-standard-1', network: 'child-vpc' });
+  const stored = f.cloud.store.get('rules', f.rule.id).profiles[1];
+  assert.equal(f.deps.decrypt(stored.spec.passwordEnc), 'Separate-password-B8!');
+  assert.equal(childProfile.spec.passwordEnc, undefined);
+  const update = f.cloud.saveRule({ ...saved, profiles: [
+    { ...saved.profiles[0], spec: { ...saved.profiles[0].spec, image: 'linode/ubuntu24.04' } }, childProfile
+  ] }, saved.id);
+  assert.equal(update.profiles[1].spec.image, 'linode/ubuntu24.04');
+  assert.equal(update.profiles[1].spec.network, 'child-network');
+  f.cloud.removeAccount(f.account.id);
+  const detached = f.cloud.rule(f.rule.id).profiles[0];
+  assert.equal(detached.inheritFrom, undefined);
+  assert.equal(detached.spec.image, 'linode/ubuntu24.04');
+  assert.equal(detached.spec.network, 'child-network');
+});
+
+test('rule defaults reject cross-provider inheritance and circular account references', t => {
+  const f = fixture(t);
+  const foreign = f.cloud.saveAccount({ provider: 'digitalocean', name: 'DO', credentials: { token: 'another-provider-token' } });
+  const extra = f.cloud.saveAccount({ provider: 'linode', name: '备用', credentials: { token: 'another-linode-token' } });
+  const [profile] = f.rule.profiles;
+  assert.throws(() => f.cloud.saveRule({ ...f.rule, profiles: [
+    profile, { accountId: foreign.id, inheritFrom: f.account.id }
+  ] }, f.rule.id), /同平台、独立配置/);
+  assert.throws(() => f.cloud.saveRule({ ...f.rule, profiles: [
+    { ...profile, inheritFrom: extra.id }, { accountId: extra.id, inheritFrom: f.account.id }
+  ] }, f.rule.id), /同平台、独立配置/);
+});
+
+test('an inherited AWS image uses its operating-system login default and preserves an explicit account username', t => {
+  const f = fixture(t);
+  const accounts = ['source', 'inherited', 'custom'].map(name => f.cloud.saveAccount({ provider: 'aws', name,
+    credentials: { accessKeyId: name + '-id', secretAccessKey: name + '-secret' } }));
+  const [source, inherited, custom] = accounts;
+  const updated = f.cloud.saveRule({ ...f.rule, profiles: [
+    { accountId: source.id, regions: ['us-east-1'], spec: { size: 't3.nano', image: 'ami-0123456', imageSource: 'ubuntu', username: 'custom-source' } },
+    { accountId: inherited.id, inheritFrom: source.id },
+    { accountId: custom.id, inheritFrom: source.id, spec: { username: 'custom-user' } }
+  ] }, f.rule.id);
+  assert.deepEqual(updated.profiles.map(profile => profile.spec.username), ['custom-source', 'ubuntu', 'custom-user']);
+});
+
+test('Azure defaults share the launch settings and require each account to supply its own regional subnets', t => {
+  const f = fixture(t);
+  const first = '11111111-1111-1111-1111-111111111111';
+  const second = '22222222-2222-2222-2222-222222222222';
+  const azure = subscriptionId => f.cloud.saveAccount({ provider: 'azure', name: subscriptionId, credentials: {
+    subscriptionId, tenantId: first, clientId: second, clientSecret: 'mock-client-secret', resourceGroup: 'group'
+  } });
+  const a = azure(first), b = azure(second);
+  const subnet = (id, region) => '/subscriptions/' + id + '/resourceGroups/group/providers/Microsoft.Network/virtualNetworks/' + region + '/subnets/primary';
+  const [preferred, backup] = ['eastasia', 'southeastasia'];
+  const source = { accountId: a.id, regions: [preferred, backup], spec: {
+    size: 'Standard_B1s', image: 'Canonical:ubuntu-24_04-lts:server:latest', network: subnet(first, preferred)
+  }, regionOverrides: { [backup]: { network: subnet(first, backup) } } };
+  const inherited = { accountId: b.id, inheritFrom: a.id, spec: { network: subnet(second, preferred) } };
+  assert.throws(() => f.cloud.saveRule({ ...f.rule, profiles: [source, inherited] }, f.rule.id), /Azure 备用区域/);
+  const result = f.cloud.saveRule({ ...f.rule, profiles: [source, {
+    ...inherited, regionOverrides: { [backup]: { network: subnet(second, backup) } }
+  }] }, f.rule.id);
+  assert.equal(result.profiles[1].spec.image, source.spec.image);
+  assert.equal(result.profiles[1].spec.network, subnet(second, preferred));
+  assert.equal(result.profiles[1].regionOverrides[backup].network, subnet(second, backup));
+  const switched = f.cloud.saveRule({ ...result, profiles: [{
+    ...result.profiles[0], regions: [backup, preferred], spec: { ...result.profiles[0].spec, network: subnet(first, backup) },
+    regionOverrides: { [preferred]: { network: subnet(first, preferred) } }
+  }, result.profiles[1]] }, result.id);
+  assert.equal(switched.profiles[1].spec.network, subnet(second, backup));
+  assert.equal(switched.profiles[1].regionOverrides[preferred].network, subnet(second, preferred));
+});
+
+test('grouped replenishment reserves shared budget and daily limit before submitting multiple orders', async t => {
+  const f = fixture(t);
+  const accounts = [f.account, ...[1, 2, 3].map(index => f.cloud.saveAccount({
+    provider: 'linode', name: '账号 ' + index, credentials: { token: 'test-' + index }
+  }))];
+  f.cloud.saveRule({ ...f.rule, target: 120, parallel: 16, monthlyBudget: 10, dailyLimit: 3,
+    profiles: accounts.map(account => ({ ...f.rule.profiles[0], accountId: account.id, role: 'primary', monthlyPrice: 5 }))
+  }, f.rule.id);
+  f.enable();
+  await f.advance();
+  assert.equal(f.actions.length, 2);
+  assert.equal(f.cloud.preview(f.rule.id).reservedMonthly, 10);
+  assert.equal(f.cloud.preview(f.rule.id).starts, 0);
+});
+
+test('an unsent rate-limited primary order releases its slot for the backup group', async t => {
+  const f = fixture(t);
+  const backup = f.cloud.saveAccount({ provider: 'linode', name: '备用账号', credentials: { token: 'backup' } });
+  const [profile] = f.rule.profiles;
+  const block = { then(_resolve, reject) { reject(new CloudError(429, '', '60')); } };
+  f.delays.set('preflight:sg-sin-2', block);
+  f.cloud.saveRule({ ...f.rule, parallel: '', profiles: [
+    { ...profile, role: 'primary' }, { ...profile, accountId: backup.id, role: 'backup', regions: ['us-ord'] }
+  ] }, f.rule.id);
+  f.enable();
+  await f.advance();
+  assert.equal(f.cloud.preview(f.rule.id).pending, 0);
+  await f.advance(11000);
+  assert.deepEqual(f.actions.map(([, region]) => region), ['us-ord']);
+});
+
+test('a grouped rule moves on when a primary account is disabled with a queued order', async t => {
+  const f = fixture(t);
+  const backup = f.cloud.saveAccount({ provider: 'linode', name: '备用账号', credentials: { token: 'backup' } });
+  const [profile] = f.rule.profiles;
+  f.cloud.saveRule({ ...f.rule, parallel: '', profiles: [
+    { ...profile, role: 'primary' }, { ...profile, accountId: backup.id, role: 'backup', regions: ['us-ord'] }
+  ] }, f.rule.id);
+  const gate = Promise.withResolvers();
+  f.delays.set('preflight:sg-sin-2', gate.promise);
+  f.enable();
+  const pending = f.advance();
+  f.cloud.enable(f.rule.id, false);
+  gate.resolve();
+  await pending;
+  assert.equal(f.vms()[0].canCancel, true);
+  f.cloud.saveAccount({ ...f.account, enabled: false }, f.account.id);
+  f.enable();
+  await f.advance();
+  assert.deepEqual(f.actions.map(([, region]) => region), ['us-ord']);
+});
 
 test('queued instances share scheduling slots across accounts even while a cloud request is pending', async t => {
   const f = fixture(t);

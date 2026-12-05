@@ -27,7 +27,7 @@ export function registerCloudRoutes(app, cloud, { verifyPassword, sessionValid }
   route('put', '/accounts/:id', req => cloud.saveAccount(req.body, req.params.id));
   route('delete', '/accounts/:id', req => {
     if (req.body?.confirm !== true) fail('请确认移除账号');
-    cloud.removeAccount(req.params.id);
+    return cloud.removeAccount(req.params.id);
   });
   route('post', '/accounts/:id/test', req => cloud.testAccount(req.params.id));
   route('post', '/accounts/:id/token', async req => {

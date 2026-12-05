@@ -2,7 +2,8 @@ import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { Activity, Check, ChevronDown, CircleAlert, Cloud, Copy, Database, Eye, EyeOff, History, Layers, Plus, RefreshCw, Search, Server, ShieldCheck, X } from 'lucide-react';
 import { startPolling } from '../shared/polling.js';
 import { CLOUD_INSTANCE_ACTIONS as ACTIONS, CLOUD_NETWORK, CLOUD_PROVIDERS, CLOUD_STATES, DEFAULT_CLOUD_CHECK_INTERVAL, DEFAULT_LINODE_RULE_TARGET,
-  MAX_CLOUD_RULE_ACCOUNTS, MAX_CLOUD_RULE_REGIONS, cloudInstanceActionReason, cloudRepairAction } from '../shared/cloud-providers.js';
+  MAX_CLOUD_RULE_ACCOUNTS, MAX_CLOUD_RULE_REGIONS, MAX_CLOUD_RULE_TARGET, MAX_CLOUD_RULE_PARALLEL,
+  cloudInstanceActionReason, cloudProfileWithDefaults, cloudRepairAction } from '../shared/cloud-providers.js';
 import { copyNoteText } from './note-clipboard.js';
 import { readWorkspaceLocation, saveWorkspaceLocation } from './workspace-location.js';
 import Select from './CloudSelect.jsx';
@@ -28,14 +29,17 @@ const PROVIDERS = Object.entries(CLOUD_PROVIDERS).map(([id, info]) => ({ id, nam
 const EMPTY = { accounts: [], pools: [], probes: [], bots: [], tasks: [], rules: [], proxies: [] };
 const newAccount = provider => ({ name: '', provider: provider || 'linode', region: '', proxyId: '', maxInstances: 6, enabled: true, credentials: {}, botIds: [] });
 const newSpec = () => ({ size: '', image: '', network: '', firewall: '', keyName: '', sshKey: '', username: '', ipv6: false, password: '' });
-const newProfile = accountId => ({ accountId, regions: [], spec: newSpec() });
-const newRule = accountId => ({ name: '', poolId: '', family: 4, port: 22, interval: DEFAULT_CLOUD_CHECK_INTERVAL, parallel: 1, dailyLimit: '', rotationLimit: 1,
+const newProfile = (accountId, role = 'primary') => ({ accountId, role, regions: [], spec: newSpec() });
+const newRule = accountId => ({ name: '', poolId: '', family: 4, port: 22, interval: DEFAULT_CLOUD_CHECK_INTERVAL, parallel: '', dailyLimit: '', rotationLimit: 1,
   targetMode: 'instances', checkType: 'ping', timeout: 5, checkRounds: 3, attemptsPerRound: 3, failuresRequired: 2,
   repair: 'rotate', taskId: '', profiles: [newProfile(accountId || '')], probeIds: [], botIds: [] });
 const editRule = item => ({ ...item, targetMode: item.targetMode ?? 'inventory', checkType: item.checkType ?? 'tcp',
   interval: item.interval ?? DEFAULT_CLOUD_CHECK_INTERVAL, timeout: item.timeout ?? 5, checkRounds: item.checkRounds ?? 3,
   attemptsPerRound: item.attemptsPerRound ?? (item.checkType === 'ping' ? 3 : 2), failuresRequired: item.failuresRequired ?? 2,
-  profiles: item.profiles.map(p => ({ ...p, spec: { ...p.spec, password: '' } })) });
+  parallel: item.parallel === 1 && !item.profiles[0]?.role ? '' : item.parallel ?? '',
+  profiles: item.profiles.length ? item.profiles.map((p, index) => ({
+    ...p, role: p.role || (index ? 'backup' : 'primary'), spec: { ...p.spec, password: '' }
+  })) : [newProfile('')] });
 
 export default function CloudWorkspace({ api, toast, Dialog, cache, username, search = '', initialSection, onSectionChange, onSearchScopeChange, onConnect }) {
   const [saved] = useState(() => readWorkspaceLocation(username, 'cloud-filters') || {});
@@ -165,6 +169,18 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
       toast(removed ? '已清理 ' + removed + ' 条运行记录' : '没有符合条件的运行记录');
     }, true, '确认清理');
   }
+  function askRemoveAccount(account) {
+    ask('移除云账号', <>
+      <p><strong>{account.name}</strong></p>
+      <p>确认后从面板移除凭证、全部关联实例记录和这些实例加入的备用 IP。补机规则会移除此账号，没有其他账号的规则会暂停。</p>
+      <p>云端实例可能继续运行并计费。</p>
+    </>, async () => {
+      const { removedInstances, pausedRules } = await request('/accounts/' + account.id, 'DELETE', { confirm: true });
+      for (const key of catalogCache.keys()) if (key.startsWith('/accounts/' + account.id + '/catalog?')) catalogCache.delete(key);
+      resetPage();
+      toast('已移除账号及 ' + removedInstances + ' 条实例记录' + (pausedRules ? ' · 暂停 ' + pausedRules + ' 条规则' : ''));
+    }, true, '确认移除');
+  }
   function askAction(action, rows) {
     const label = ACTIONS.find(([key]) => key === action)?.[1];
     ask('确认' + label, <><p>涉及 {rows.length} 台虚拟机。操作提交后可在运行记录查看结果。</p>
@@ -240,8 +256,31 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
         if (failures.length) setResult({ title: '账号导入结果', rows: failures.map(f => ({ label: '第 ' + f.line + ' 项', message: f.message })) });
         toast('已导入 ' + (response.results.length - failures.length) + ' 个账号');
       } else {
+        if (kind === 'rules') {
+          const profilesById = new Map(value.profiles.map(profile => [profile.accountId, profile]));
+          const incomplete = value.profiles.find(profile => {
+            const source = profilesById.get(profile.inheritFrom) || profile;
+            return !profile.accountId || !source.regions.length || !source.spec.size || !source.spec.image;
+          });
+          if (incomplete) {
+            const name = choices.accounts.find(account => account.id === incomplete.accountId)?.name;
+            const accountId = profilesById.get(incomplete.inheritFrom)?.accountId || incomplete.accountId;
+            setEditor(previous => ({ ...previous, validationTarget: { accountId } }));
+            throw new Error(name ? '请配置「' + name + '」的地区、机型和镜像' : '请为规则选择云账号');
+          }
+          const missingAzureNetwork = value.profiles.find(profile => {
+            if (!profile.inheritFrom || choices.accounts.find(account => account.id === profile.accountId)?.provider !== 'azure') return false;
+            const effective = cloudProfileWithDefaults(profile, profilesById.get(profile.inheritFrom));
+            return !effective.spec.network || effective.regions.slice(1).some(region => !effective.regionOverrides?.[region]?.network);
+          });
+          if (missingAzureNetwork) {
+            const account = choices.accounts.find(row => row.id === missingAzureNetwork.accountId);
+            setEditor(previous => ({ ...previous, validationTarget: { accountId: account.id, environment: true } }));
+            throw new Error('请在「' + account.name + '」的账号环境中选择各地区的 Azure 子网');
+          }
+        }
         const body = kind === 'rules' ? { ...value, profiles: value.profiles.map(profile => ({
-          accountId: profile.accountId, regions: profile.regions, spec: profile.spec,
+          accountId: profile.accountId, role: profile.role, inheritFrom: profile.inheritFrom, regions: profile.regions, spec: profile.spec,
           regionOverrides: profile.regionOverrides, monthlyPrice: profile.monthlyPrice
         })) } : value;
         await request('/' + kind + (value.id ? '/' + value.id : ''), value.id ? 'PUT' : 'POST', body);
@@ -253,7 +292,10 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
       setEditor(null);
     });
   }
-  const patch = update => setEditor(previous => ({ ...previous, value: { ...previous.value, ...update } }));
+  const patch = update => {
+    setFormError('');
+    setEditor(previous => ({ ...previous, validationTarget: null, value: { ...previous.value, ...update } }));
+  };
   const rows = data?.items || [];
   const picked = rows.filter(row => selected.includes(row.id));
   const hasRowResult = section === 'accounts' || section === 'instances';
@@ -353,7 +395,7 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
               <div className="cloud-rule-meta">
                 <span className="cloud-rule-pool"><Database size={13} aria-hidden="true" />{item.plan.poolName || '备用池不可用'}</span>
                 <span className="cloud-rule-family">IPv{item.family}</span>
-                <span>{item.accountCount} 个账号</span>
+                <span>{item.primaryCount === undefined ? item.accountCount + ' 个账号' : '首选 ' + item.primaryCount + ' · 备用 ' + item.backupCount}</span>
               </div>
               {item.plan.reason ? <small className="cloud-rule-reason"><CircleAlert size={13} aria-hidden="true" />{item.plan.reason}</small>
                 : (item.message || item.regions) && <small>{item.message || item.regions}</small>}
@@ -382,11 +424,11 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
                 setEditor({ kind: 'sync', value: { id: item.id, name: item.name, provider: item.provider, region: item.region } });
               }}>同步实例</button>
               <button className="ghost" onClick={() => openEditor({ kind: 'accounts', value: { ...item, credentials: {} } })}>编辑</button>
-              <button className="ghost danger-text-button" onClick={() => ask('移除云账号', <p>{item.name} · 移除后从面板清除保存的凭证。</p>, () => request('/accounts/' + item.id, 'DELETE', { confirm: true }), true)}>移除</button>
+              <button className="ghost danger-text-button" disabled={busy} onClick={() => askRemoveAccount(item)}>移除</button>
             </>}
             {section === 'rules' && <>
               <button className="ghost" disabled={busy} onClick={() => showPreview(item)}>预演</button>
-              <button className={item.enabled ? 'ghost' : 'primary'} disabled={busy} onClick={() => item.enabled
+              <button className={item.enabled ? 'ghost' : 'primary'} disabled={busy || item.accountCount === 0} onClick={() => item.enabled
                 ? run(() => request('/rules/' + item.id + '/enable', 'POST', { enabled: false }))
                 : showPreview(item, true)}>{item.enabled ? '暂停' : '启用'}</button>
               {item.enabled && <button className="ghost" disabled={busy} onClick={() => run(async () => { await request('/rules/' + item.id + '/check', 'POST'); toast('已安排检查'); })}>立即检查</button>}
@@ -410,13 +452,17 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
 
     {editor && !confirm && <Dialog className={'cloud-dialog cloud-editor-dialog' + (['rules', 'instances'].includes(editor.kind) ? ' cloud-form-dialog' : '')}
       title={editor.duplicate ? '复制补机规则' : editor.kind === 'import' ? '批量导入云账号' : editor.kind === 'sync' ? '同步云端虚拟机' : editor.value.id ? '编辑' + title : actionLabel} onClose={closeEditor}
-      footer={<div className="dialog-actions"><button className="ghost" disabled={busy} onClick={closeEditor}>{editor.loading ? '关闭' : '取消'}</button>{!editor.loading && <button className="primary" type="submit" form="cloud-editor" disabled={busy}>{busy ? '处理中…' : editor.kind === 'sync' ? '同步' : editor.kind === 'instances' ? '确认创建' : '保存'}</button>}</div>}>
+      footer={<div className="cloud-editor-footer">
+        {!credential && formError && <p className="auth-error cloud-editor-error" role="alert">{formError}</p>}
+        <div className="dialog-actions"><button className="ghost" disabled={busy} onClick={closeEditor}>{editor.loading ? '关闭' : '取消'}</button>
+          {!editor.loading && <button className="primary" type="submit" form="cloud-editor" disabled={busy}>{busy ? '处理中…' : editor.kind === 'sync' ? '同步' : editor.kind === 'instances' ? '确认创建' : '保存'}</button>}</div>
+      </div>}>
       {editor.loading ? <DialogStatus label="正在读取规则设置…" error={editor.error} onRetry={() => openRule(editor.value, editor.duplicate)} /> : <form id="cloud-editor" className="cloud-form" onSubmit={e => { e.preventDefault(); if (editor.kind === 'sync') run(async () => {
         const response = await request('/accounts/' + editor.value.id + '/sync', 'POST', { region: editor.value.region });
         toast(syncedInstances(response)); setEditor(null);
       }); else saveEditor(); }}>
         {editor.kind === 'accounts' && <AccountForm value={editor.value} patch={patch} bots={choices.bots} proxies={choices.proxies || []} api={api} onViewToken={openAccountToken} />}
-        {editor.kind === 'rules' && <RuleForm value={editor.value} patch={patch} choices={choices} api={api} />}
+        {editor.kind === 'rules' && <RuleForm value={editor.value} patch={patch} choices={choices} api={api} validationTarget={editor.validationTarget} />}
         {editor.kind === 'instances' && <InstanceForm value={editor.value} patch={patch} accounts={choices.accounts} api={api} />}
         {editor.kind === 'sync' && <><p>{editor.value.name} · 匹配唯一启用规则的实例会自动纳入。</p>
           {['aws', 'tencent'].includes(editor.value.provider) && <SyncRegion value={editor.value} patch={patch} api={api} />}</>}
@@ -429,7 +475,6 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
               ? '[{"name":"账号一","credentials":{"secretId":"本地填入","secretKey":"本地填入"}}]'
               : '[{"name":"账号一","credentials":{"token":"本地填入"}}]'} value={editor.value.json} onChange={e => patch({ json: e.target.value })} required /></label>
         </>}
-        {!credential && formError && <p className="auth-error" role="alert">{formError}</p>}
       </form>}
     </Dialog>}
 
@@ -588,6 +633,7 @@ function Plan({ plan, name, api }) {
     if (!accounts.has(route.accountId)) accounts.set(route.accountId, []);
     accounts.get(route.accountId).push(route);
   }
+  const accountRoutes = [...accounts.values()];
   return <div className="cloud-plan">
     <section className="cloud-plan-overview">
       <div className="cloud-plan-heading"><span className="cloud-plan-icon"><Database size={18} /></span><div><h3>{name}</h3><p>{plan.poolName || '目标池不可用'}</p></div></div>
@@ -598,6 +644,7 @@ function Plan({ plan, name, api }) {
       </dl>
       <progress aria-label="备用库存进度" max={Math.max(1, plan.target)} value={Math.min(plan.available, plan.target)} />
       <div className="cloud-plan-meta"><span>{plan.probes.length} 个验收探针</span><span>今日已排队 {plan.attempts} 台</span>
+        {plan.parallel && <span>并行上限 {plan.parallel} 台</span>}
         {plan.monthlyBudget > 0 && <span>估算月费 ${plan.reservedMonthly.toFixed(2)} / ${plan.monthlyBudget.toFixed(2)} USD</span>}</div>
     </section>
     {plan.existingToVerify > 0 && <p className="cloud-plan-notice"><ShieldCheck size={16} />已有 {plan.existingToVerify} 台已同步实例可纳入，启用后先进行探针验收。</p>}
@@ -606,14 +653,32 @@ function Plan({ plan, name, api }) {
     {plan.tencentRebuild && <p className="cloud-plan-notice"><CircleAlert size={16} />规则纳入的腾讯云实例确认故障后会退还并彻底销毁，再按缺口补机。可在实例管理中单独关闭自动回收。</p>}
     {plan.reason && <p className="cloud-plan-notice"><CircleAlert size={16} />{plan.reason}</p>}
     {accounts.size > 0 && <section className="cloud-plan-routes">
-      <h3>补机顺序</h3>
-      {[...accounts].map(([id, routes]) => <div className="cloud-plan-account" key={id}>
-        <header><strong>{routes[0].accountName}</strong><span>已托管 {routes[0].managed} / {routes[0].maxInstances} 台</span></header>
-        <ol><PlanRoute api={api} row={routes[0]} primary /></ol>
-        {routes.length > 1 && <PlanBackupRegions routes={routes} api={api} />}
-      </div>)}
+      <h3>{plan.primaryCount === undefined ? '补机顺序' : '参与补机的云账号'}</h3>
+      {plan.primaryCount === undefined ? accountRoutes.map(routes => <PlanAccount key={routes[0].accountId} routes={routes} api={api} />)
+        : ['primary', 'backup'].map(role => (
+          <section className="cloud-plan-routes" key={role}>
+            <h4>{role === 'primary' ? `首选账号 ${plan.primaryCount} 个` : `备用账号 ${plan.backupCount} 个`}</h4>
+            {accountRoutes.filter(routes => routes[0].role === role).map(routes => (
+              <PlanAccount key={routes[0].accountId} routes={routes} api={api} collapsible />
+            ))}
+          </section>
+        ))}
     </section>}
   </div>;
+}
+
+function PlanAccount({ routes, api, collapsible }) {
+  const [open, setOpen] = useState(false);
+  const first = routes[0];
+  const summary = <><strong>{first.accountName}</strong><span>已托管 {first.managed} / {first.maxInstances} 台</span></>;
+  const details = (!collapsible || open) && <>
+    <ol><PlanRoute api={api} row={first} primary /></ol>
+    {routes.length > 1 && <PlanBackupRegions routes={routes} api={api} />}
+  </>;
+  return collapsible ? <details className="cloud-plan-account" onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>{summary}<ChevronDown size={14} aria-hidden="true" /></summary>
+    {details}
+  </details> : <div className="cloud-plan-account"><header>{summary}</header>{details}</div>;
 }
 
 function PlanBackupRegions({ routes, api }) {
@@ -906,16 +971,22 @@ function InstanceForm({ value, patch, accounts, api }) {
   </>;
 }
 
-function RuleForm({ value, patch, choices, api }) {
-  const [pickedAccounts, setPickedAccounts] = useState([]);
+function RuleForm({ value, patch, choices, api, validationTarget }) {
+  const [expandedAccount, setExpandedAccount] = useState(value.profiles[0]?.accountId || '');
+  const accountSection = useRef(null);
+  const accountFields = useRef(null);
+  const excludedProfiles = useRef(new Map());
   const configuredAccounts = value.profiles.filter(profile => profile.accountId);
-  const primaryProvider = choices.accounts.find(account => account.id === value.profiles[0]?.accountId)?.provider;
+  const accountsById = new Map(choices.accounts.map(account => [account.id, account]));
+  const profilesById = new Map(configuredAccounts.map(profile => [profile.accountId, profile]));
+  const proxiesById = new Map(choices.proxies?.map(proxy => [proxy.id, proxy.name]));
+  const effectiveProfile = profile => cloudProfileWithDefaults(profile, profilesById.get(profile.inheritFrom));
+  const primaryProvider = accountsById.get(value.profiles[0]?.accountId)?.provider;
   const tencent = primaryProvider === 'tencent';
-  const bundle = tencent ? value.profiles[0]?.spec.size || '' : '';
+  const bundleProfile = tencent ? configuredAccounts.find(profile => !profile.inheritFrom) : null;
+  const bundle = bundleProfile?.spec.size || '';
   const accountAllowed = account => !primaryProvider || (account.provider === 'tencent') === tencent;
-  const availableAccounts = choices.accounts.filter(account => accountAllowed(account) && !configuredAccounts.some(profile => profile.accountId === account.id));
   const remainingAccounts = MAX_CLOUD_RULE_ACCOUNTS - configuredAccounts.length;
-  const selectedAccounts = pickedAccounts.filter(id => availableAccounts.some(account => account.id === id)).slice(0, remainingAccounts);
   const pool = choices.pools.find(item => item.id === value.poolId);
   const defaultTarget = value.targetMode === 'instances' && primaryProvider === 'linode' ? DEFAULT_LINODE_RULE_TARGET : '';
   const ping = value.checkType === 'ping';
@@ -924,11 +995,52 @@ function RuleForm({ value, patch, choices, api }) {
   const boundProbes = choices.probes.filter(probe => pool?.probeIds?.includes(probe.id)).map(probe => ({
     ...probe, name: probe.name + ' · ' + (probe.enabled === false ? '已停用' : probe.status !== 'online' ? '离线' : ping && !supportsPoolHealthCheck(probe.agentVersion) ? '需升级' : '在线')
   }));
+  useEffect(() => {
+    if (!validationTarget) return;
+    const { accountId } = validationTarget;
+    if (accountId && expandedAccount !== accountId) {
+      setExpandedAccount(accountId);
+      return;
+    }
+    const target = validationTarget.environment ? accountFields.current?.querySelector('.cloud-account-environment > summary')
+      : (accountId ? accountFields.current : accountSection.current)?.querySelector('summary, [role="combobox"], input');
+    target?.scrollIntoView({ block: 'nearest' });
+  }, [validationTarget, expandedAccount]);
   function profilePatch(index, update) { patch({ profiles: value.profiles.map((row, i) => i === index ? { ...row, ...update } : row) }); }
   function reorder(index, delta) {
     const profiles = [...value.profiles], target = index + delta;
     [profiles[target], profiles[index]] = [profiles[index], profiles[target]];
     patch({ profiles });
+  }
+  function setProfiles(profiles) {
+    const sources = new Set(profiles.map(profile => profile.accountId));
+    const sorted = profiles.map(profile => profile.inheritFrom && !sources.has(profile.inheritFrom)
+      ? { ...effectiveProfile(profile), inheritFrom: undefined } : profile)
+      .sort((a, b) => Number(a.role === 'backup') - Number(b.role === 'backup'));
+    const nextTencent = accountsById.get(sorted[0]?.accountId)?.provider === 'tencent';
+    patch({ profiles: sorted.length ? sorted : [newProfile('')], ...(nextTencent ? { family: 4, targetMode: 'instances' } : {}) });
+    if (!sources.has(expandedAccount)) setExpandedAccount(sorted[0]?.accountId || '');
+  }
+  function selectAccounts(ids, role) {
+    const chosen = new Set(ids);
+    const profiles = configuredAccounts.filter(profile => profile.role !== role || chosen.has(profile.accountId));
+    const defaults = new Map();
+    for (const profile of profiles) {
+      const provider = accountsById.get(profile.accountId)?.provider;
+      if (!profile.inheritFrom && !defaults.has(provider)) defaults.set(provider, profile.accountId);
+    }
+    for (const removed of configuredAccounts.filter(profile => profile.role === role && !chosen.has(profile.accountId))) {
+      excludedProfiles.current.set(removed.accountId, effectiveProfile(removed));
+    }
+    for (const id of ids) {
+      if (profilesById.has(id)) continue;
+      const provider = accountsById.get(id)?.provider;
+      const prior = excludedProfiles.current.get(id);
+      const profile = prior ? { ...prior, role } : { ...newProfile(id, role), inheritFrom: defaults.get(provider) };
+      if (!profile.inheritFrom && !defaults.has(provider)) defaults.set(provider, id);
+      profiles.push(profile);
+    }
+    setProfiles(profiles);
   }
   return <>
     {value.enabled && <p>保存后规则会暂停，重新预演并确认即可继续。</p>}
@@ -936,60 +1048,85 @@ function RuleForm({ value, patch, choices, api }) {
       <h3>保持备用机</h3>
       <div className="cloud-form-grid">
         <Input label="规则名称" required value={value.name} onChange={name => patch({ name })} />
-        <Input label={value.targetMode === 'inventory' ? '目标可分配 IP 总数' : '规则目标可用实例总数'} required type="number" min={1} max={100} value={value.target ?? defaultTarget} onChange={target => patch({ target })} />
+        <Input label={value.targetMode === 'inventory' ? '目标可分配 IP 总数' : '规则目标可用实例总数'} required type="number" min={1} max={MAX_CLOUD_RULE_TARGET} value={value.target ?? defaultTarget} onChange={target => patch({ target })} />
         <Select label="通过检测后加入" required placeholder="请选择备用 IP 池" value={value.poolId} items={choices.pools} onChange={poolId => patch({ poolId, probeIds: [] })} />
         <Select label="地址类型" value={tencent ? 4 : value.family} onChange={family => patch({ family: Number(family) })}
           items={tencent ? [{ id: 4, name: 'IPv4' }] : [{ id: 4, name: 'IPv4' }, { id: 6, name: 'IPv6' }]} />
       </div>
     </section>
-    <section className="cloud-section">
+    <section className="cloud-section" ref={accountSection}>
       <h3>参与补机的云账号</h3>
-      <p>已配置 {configuredAccounts.length} / {MAX_CLOUD_RULE_ACCOUNTS} 个账号，共用本规则的目标台数。按下方顺序补机，账号不可用或已到上限时使用下一个。</p>
-      {remainingAccounts > 0 && availableAccounts.length > 0 ? <details className="cloud-rule-account-picker">
-        <summary><Plus size={16} aria-hidden="true" />添加云账号（可多选）</summary>
-        <fieldset className="cloud-rule-account-options">
-          <legend className="cloud-account-picker-label">选择参与补机的账号</legend>
-          {accountChoices(availableAccounts).map(account => <label className="cloud-toggle" key={account.id}>
-            <input type="checkbox" checked={selectedAccounts.includes(account.id)}
-              disabled={selectedAccounts.length >= remainingAccounts && !selectedAccounts.includes(account.id)}
-              onChange={event => setPickedAccounts(event.target.checked ? [...selectedAccounts, account.id] : selectedAccounts.filter(id => id !== account.id))} />
-            <span><strong>{account.name}</strong><small>{account.detail}</small></span>
-          </label>)}
-        </fieldset>
-        <button type="button" className="ghost cloud-compact-button" disabled={!selectedAccounts.length} onClick={event => {
-          event.currentTarget.closest('details').open = false;
-          const additions = selectedAccounts.map(id => {
-            const profile = newProfile(id);
-            if (tencent) profile.spec.size = bundle;
-            return profile;
-          });
-          patch({ profiles: [...configuredAccounts, ...additions] });
-          setPickedAccounts([]);
-        }}>添加所选账号{selectedAccounts.length ? '（' + selectedAccounts.length + '）' : ''}</button>
-      </details> : remainingAccounts > 0 && <p>{choices.accounts.length ? '要加入更多账号，请先在「云账号」中添加。' : '请先在「云账号」中添加账号。'}</p>}
+      <p>两个组共用规则的目标台数。首选账号并行补机，首选账号都无法继续创建时使用备用组。</p>
+      <Input label="同时补机上限" min={1} max={MAX_CLOUD_RULE_PARALLEL} type="number" value={value.parallel}
+        placeholder={'自动 · 最多 ' + MAX_CLOUD_RULE_PARALLEL + ' 台'} onChange={parallel => patch({ parallel })} />
+      {!choices.accounts.length && <p>请先在「云账号」中添加账号。</p>}
+      {remainingAccounts === 0 && <p>已达到每条规则 {MAX_CLOUD_RULE_ACCOUNTS} 个账号的上限。</p>}
+      <div className="cloud-account-groups">
+        {['primary', 'backup'].map(role => {
+          const group = role === 'primary' ? '首选账号' : '备用账号';
+          const members = configuredAccounts.filter(profile => profile.role === role);
+          const selected = members.some(profile => profile.accountId === expandedAccount) ? expandedAccount : '';
+          return <section className="cloud-account-group" key={role}>
+            <RuleAccountPicker label={group} selected={members.map(profile => profile.accountId)}
+              items={choices.accounts.filter(account => {
+                const existing = profilesById.get(account.id);
+                return existing ? existing.role === role : accountAllowed(account);
+              })} limit={remainingAccounts + members.length} onChange={ids => selectAccounts(ids, role)} />
+            {members.length > 0 && <Select label={'配置' + group} value={selected} none="选择要配置的账号"
+              items={members.map(profile => {
+                const { spec, regions } = profilesById.get(profile.inheritFrom) || profile;
+                return { id: profile.accountId, name: accountsById.get(profile.accountId)?.name || '账号不可用',
+                  detail: [profile.inheritFrom && '沿用默认', regions[0], spec.size].filter(Boolean).join(' · ') || '待配置' };
+              })} onChange={setExpandedAccount} />}
+          </section>;
+        })}
+      </div>
       {value.profiles.map((profile, index) => {
-        const account = choices.accounts.find(item => item.id === profile.accountId);
-        const used = value.profiles.filter((_, i) => i !== index).map(row => row.accountId);
-        return <fieldset className="cloud-form-panel" key={profile.accountId || 'empty'}>
-          <legend>{index ? '备用账号 ' + index : '首选账号'}</legend>
+        if (!profile.accountId || profile.accountId !== expandedAccount) return null;
+        const account = accountsById.get(profile.accountId);
+        const { role } = profile;
+        const inherited = profilesById.get(profile.inheritFrom);
+        const effective = effectiveProfile(profile);
+        const isSource = configuredAccounts.some(row => row.inheritFrom === profile.accountId);
+        const templates = configuredAccounts.filter(row => row.accountId !== profile.accountId && !row.inheritFrom
+          && accountsById.get(row.accountId)?.provider === account?.provider)
+          .map(row => ({ id: row.accountId, name: '沿用 ' + accountsById.get(row.accountId)?.name }));
+        const proxyName = account?.proxyId ? proxiesById.get(account.proxyId) || '代理不可用' : '直连';
+        const sharedConnection = account ? configuredAccounts.filter(row => {
+          const other = accountsById.get(row.accountId);
+          return other && other.id !== account.id && other.provider === account.provider && (other.proxyId || '') === (account.proxyId || '');
+        }).length : 0;
+        return <div className="cloud-profile-fields" key={profile.accountId} ref={accountFields}>
           <div className="cloud-profile-head">
-            <Select label="云账号" value={profile.accountId} required onChange={accountId => {
-              const next = newProfile(accountId);
-              const isTencent = choices.accounts.find(item => item.id === accountId)?.provider === 'tencent';
-              if (isTencent) {
-                next.spec.size = bundle;
-                patch({ family: 4, targetMode: 'instances', profiles: value.profiles.map((row, i) => i === index ? next : row) });
-              } else profilePatch(index, next);
-            }} items={accountChoices(choices.accounts.filter(item => !used.includes(item.id) && (!used.length || accountAllowed(item))))} />
-            {value.profiles.length > 1 && <div className="cloud-actions">
-              <button type="button" className="ghost" disabled={index === 0} onClick={() => reorder(index, -1)}>上移</button>
-              <button type="button" className="ghost" disabled={index === value.profiles.length - 1} onClick={() => reorder(index, 1)}>下移</button>
-              <button type="button" className="ghost danger-text-button" onClick={() => patch({ profiles: value.profiles.filter((_, i) => i !== index) })}>移除</button>
-            </div>}
+            <div className="cloud-profile-account"><strong>{account?.name || '账号不可用'}</strong>
+              <small>{[providerName(account?.provider), 'API：' + proxyName].filter(Boolean).join(' · ')}</small>
+              {sharedConnection > 0 && <small>同平台另有 {sharedConnection} 个账号使用相同的 API 连接配置</small>}
+            </div>
+            <div className="cloud-actions">
+              <button type="button" className="ghost" disabled={value.profiles[index - 1]?.role !== role} onClick={() => reorder(index, -1)}>上移</button>
+              <button type="button" className="ghost" disabled={value.profiles[index + 1]?.role !== role} onClick={() => reorder(index, 1)}>下移</button>
+              <button type="button" className="ghost" onClick={() => {
+                const next = role === 'primary' ? 'backup' : 'primary';
+                setProfiles(value.profiles.map((row, i) => i === index ? { ...row, role: next } : row));
+              }}>{role === 'primary' ? '移到备用' : '移到首选'}</button>
+              <button type="button" className="ghost danger-text-button" onClick={() => selectAccounts(configuredAccounts
+                .filter(row => row.role === role && row.accountId !== profile.accountId).map(row => row.accountId), role)}>移除</button>
+            </div>
           </div>
+          {isSource ? <p>同平台已有账号沿用此配置。</p> : templates.length > 0 && <Select label="实例配置" value={profile.inheritFrom || ''} none="单独配置"
+            items={templates} onChange={inheritFrom => profilePatch(index, { ...(inheritFrom ? profile : effective), inheritFrom: inheritFrom || undefined })} />}
+          {inherited ? <>
+            <div className="cloud-profile-inherited">
+              <span>{[effective.regions[0], effective.spec.size, effective.spec.image].filter(Boolean).join(' · ') || '请先完成默认账号的实例配置'}</span>
+              <button type="button" className="ghost" onClick={() => setExpandedAccount(inherited.accountId)}>编辑默认配置</button>
+            </div>
+            {account && <InheritedAccountEnvironment account={account} api={api} profile={profile} regions={effective.regions}
+              showNetworkError={Boolean(validationTarget?.environment && validationTarget.accountId === profile.accountId)}
+              wantsIpv6={Number(value.family) === 6 || effective.spec.ipv6 === true} onChange={next => profilePatch(index, next)} />}
+          </> : <>
           {Number(value.monthlyBudget) > 0 && <Input label="这个账号的单台月费估值（USD）" type="number" min="0.01" step="0.01" required value={profile.monthlyPrice} onChange={monthlyPrice => profilePatch(index, { monthlyPrice })} />}
           {account?.provider === 'tencent' ? <TencentSpecFields key={account.id} api={api} account={account}
-            value={{ ...profile.spec, size: bundle }} regions={profile.regions} multiple fixedBundle={index > 0}
+            value={{ ...profile.spec, size: bundle }} regions={profile.regions} multiple fixedBundle={profile.accountId !== bundleProfile?.accountId}
             onRegions={regions => profilePatch(index, { regions,
               regionOverrides: Object.fromEntries(Object.entries(profile.regionOverrides || {}).filter(([region]) => regions.slice(1).includes(region))) })}
             onChange={spec => patch({ profiles: value.profiles.map((row, i) => i === index ? { ...row, spec }
@@ -1001,7 +1138,8 @@ function RuleForm({ value, patch, choices, api }) {
               regionOverrides: Object.fromEntries(Object.entries(profile.regionOverrides || {}).filter(([region]) => regions.slice(1).includes(region))) })}
             onChange={spec => profilePatch(index, { spec })}
             overrides={profile.regionOverrides || {}} onOverride={(region, spec) => profilePatch(index, { regionOverrides: { ...profile.regionOverrides, [region]: spec } })} />}
-        </fieldset>;
+          </>}
+        </div>;
       })}
     </section>
     <section className="cloud-section">
@@ -1032,7 +1170,6 @@ function RuleForm({ value, patch, choices, api }) {
       <div className="cloud-form-grid">
         {!tencent && <Select label="目标统计" value={value.targetMode} onChange={targetMode => patch({ targetMode })}
           items={[{ id: 'instances', name: '按本规则的可用实例（含在用实例）' }, { id: 'inventory', name: '按整个池的可分配 IP' }]} />}
-        <Input label="同时补机上限" min={1} max={5} type="number" value={value.parallel} onChange={parallel => patch({ parallel })} />
         <Input label="每日创建次数上限" min={1} max={100} type="number" placeholder="留空不限" value={value.dailyLimit} onChange={dailyLimit => patch({ dailyLimit })} />
         <Input label="估算月费上限（USD，可选）" type="number" min={0} step="0.01" value={value.monthlyBudget} onChange={monthlyBudget => patch({ monthlyBudget })} />
         {tencent && <Input label="剩余流量告警（%）" type="number" min={0} max={99} value={value.trafficAlertPercent || ''}
@@ -1042,6 +1179,93 @@ function RuleForm({ value, patch, choices, api }) {
       <Checklist label="补机通知机器人" items={choices.bots.filter(bot => bot.enabled !== false)} value={value.botIds} onChange={botIds => patch({ botIds })} empty="未设置可用机器人" />
     </details>
   </>;
+}
+
+function InheritedAccountEnvironment({ account, api, profile, regions, wantsIpv6, onChange, showNetworkError }) {
+  const [open, setOpen] = useState(account.provider === 'azure' && !profile.spec.network);
+  useEffect(() => { if (showNetworkError) setOpen(true); }, [showNetworkError]);
+  const [selectedRegion, setSelectedRegion] = useState('');
+  const meta = CLOUD_PROVIDERS[account.provider];
+  const region = regions.includes(selectedRegion) ? selectedRegion : regions[0];
+  const localPrimary = profile.regions[0] || regions[0];
+  const isPrimary = region === localPrimary;
+  const patchSpec = spec => onChange({ spec: { ...profile.spec, ...spec } });
+  const hasRegionalSettings = meta.network || meta.keyName || account.provider === 'digitalocean';
+  const tencent = account.provider === 'tencent';
+  return <details className="cloud-form-advanced cloud-account-environment" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>账号环境</summary>
+    {open && <div className="cloud-form">
+      {hasRegionalSettings && region && <>
+        {regions.length > 1 && <Select label="配置地区" value={region} items={regions.map(id => ({
+          id, label: id, detail: id === regions[0] ? '首选地区' : '备用地区'
+        }))} onChange={setSelectedRegion} />}
+        <RegionSpec key={region} account={account} api={api} region={region} environmentOnly wantsIpv6={wantsIpv6}
+          fields={isPrimary ? profile.spec : profile.regionOverrides?.[region] || {}}
+          onChange={fields => onChange({
+            regions: profile.regions.length ? profile.regions : [localPrimary],
+            ...(isPrimary ? { spec: fields } : { regionOverrides: { ...profile.regionOverrides, [region]: fields } })
+          })} />
+      </>}
+      <div className="cloud-form-grid">
+        {!tencent && <Input label="SSH 用户名" value={profile.spec.username} onChange={username => patchSpec({ username })} />}
+        {meta.password && <Input label="实例登录密码（可选）" type="password" autoComplete="new-password"
+          minLength={12} maxLength={tencent ? 30 : 128} value={profile.spec.password}
+          placeholder={profile.spec.passwordConfigured ? '留空沿用此账号的已保存密码' : undefined}
+          onChange={password => patchSpec({ password, clearPassword: false, ...(tencent && password ? { autoPassword: false } : {}) })} />}
+        {tencent && <Toggle label="自动生成登录密码" checked={profile.spec.autoPassword === true}
+          onChange={autoPassword => patchSpec({ autoPassword, ...(autoPassword ? { clearPassword: true, password: '' } : {}) })} />}
+        {meta.password && profile.spec.passwordConfigured && <Toggle label="清除旧密码" checked={Boolean(profile.spec.clearPassword)}
+          onChange={clearPassword => patchSpec({ clearPassword, ...(clearPassword ? { password: '' } : {}) })} />}
+      </div>
+    </div>}
+  </details>;
+}
+
+function RuleAccountPicker({ label, selected, items, limit, onChange }) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const selectedIds = new Set(selected);
+  const itemIds = new Set(items.map(item => item.id));
+  const missing = selected.filter(id => !itemIds.has(id)).map(id => ({ id, name: '账号不可用' }));
+  const keyword = query.trim().toLowerCase();
+  const visible = [...items, ...missing].filter(item => !keyword || [item.name, providerName(item.provider)]
+    .some(value => value?.toLowerCase().includes(keyword)));
+  const firstMatch = visible.find(item => item.provider)?.provider;
+  const matchingIds = visible.filter(item => item.provider && (selected.length || (firstMatch === 'tencent') === (item.provider === 'tencent')))
+    .map(item => item.id);
+  const allMatchesSelected = matchingIds.length > 0 && matchingIds.every(id => selectedIds.has(id));
+  const allSelected = items.length > 0 && selected.length === items.length && items.every(item => selectedIds.has(item.id));
+  return <details className="cloud-backup-regions cloud-rule-account-picker" onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>
+      <strong>{label}</strong>
+      <span className="cloud-backup-summary">
+        <span className={selected.length ? 'selected' : undefined}>{allSelected ? `已全选 ${selected.length} 个` : selected.length ? `已选 ${selected.length} 个` : '选择账号'}</span>
+        <ChevronDown size={15} aria-hidden="true" />
+      </span>
+    </summary>
+    {open && <div className="cloud-backup-body">
+      <div className="cloud-backup-toolbar">
+        <label className="cloud-backup-search"><Search size={16} aria-hidden="true" />
+          <input type="search" value={query} onChange={event => setQuery(event.target.value)}
+            onKeyDown={event => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) event.preventDefault(); }}
+            placeholder="搜索账号或云厂商" aria-label={'搜索' + label} />
+        </label>
+        <button type="button" className="ghost" disabled={!matchingIds.length || !allMatchesSelected && selected.length >= limit} onClick={() => {
+          const matchingSet = new Set(matchingIds);
+          onChange(allMatchesSelected ? selected.filter(id => !matchingSet.has(id)) : [...new Set([...selected, ...matchingIds])].slice(0, limit));
+        }}>{allMatchesSelected ? '取消全选' : '全选匹配'}</button>
+      </div>
+      <div className="cloud-backup-list" role="group" aria-label={'选择' + label}>
+        {visible.map(account => <label className="cloud-backup-option" key={account.id}>
+          <input type="checkbox" checked={selectedIds.has(account.id)}
+            disabled={!selectedIds.has(account.id) && selected.length >= limit}
+            onChange={event => onChange(event.target.checked ? [...selected, account.id] : selected.filter(id => id !== account.id))} />
+          <span><strong>{account.name}</strong><small>{account.provider && (providerName(account.provider) + (account.enabled ? '' : ' · 已停用'))}</small></span>
+        </label>)}
+        {!visible.length && <p className="cloud-backup-empty">{keyword ? '没有匹配的账号' : '暂无可选账号'}</p>}
+      </div>
+    </div>}
+  </details>;
 }
 
 function resetRegionSpec(value) {
@@ -1207,7 +1431,9 @@ function BackupRegions({ options, selected, disabled, onChange, unavailableHint 
       <div className="cloud-backup-toolbar">
         <label className="cloud-backup-search">
           <Search size={16} aria-hidden="true" />
-          <input type="search" aria-label="搜索备用区域" placeholder="搜索区域名称或代码" value={query} onChange={event => setQuery(event.target.value)} />
+          <input type="search" aria-label="搜索备用区域" placeholder="搜索区域名称或代码" value={query}
+            onChange={event => setQuery(event.target.value)}
+            onKeyDown={event => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) event.preventDefault(); }} />
         </label>
         <button type="button" className="ghost" disabled={disabled || !available.size || available.size >= MAX_CLOUD_RULE_REGIONS} onClick={() => {
           onChange(allSelected ? [] : [...new Set([...selected.filter(id => available.has(id)), ...available])]);
@@ -1241,7 +1467,7 @@ function RegionOverride({ account, api, region, fields, onChange, inherited, wan
   </>;
 }
 
-function RegionSpec({ account, api, region, fields, onChange, inherited, wantsIpv6 }) {
+function RegionSpec({ account, api, region, fields, onChange, inherited, wantsIpv6, environmentOnly }) {
   const provider = account.provider;
   const info = useCatalog(api, account.id, { region });
   const { sizes, images, networks, firewalls, subnets, publishers, keys } = info.data;
@@ -1264,7 +1490,7 @@ function RegionSpec({ account, api, region, fields, onChange, inherited, wantsIp
   return <>
     <CatalogStatus query={info} />
     <div className="cloud-form-grid cloud-region-spec">
-      <div className="cloud-size-field">
+      {!environmentOnly && <><div className="cloud-size-field">
         {field('机型', 'size', sizes?.map(item => ({ ...item, detail: [priceText(item.price), item.detail].filter(Boolean).join(' · ') })), true, provider === 'aws' ? { image: '' } : {})}
         {selectedPrice && <small>官方机型价 {selectedPrice}</small>}
         {sizes && selectedSize && !sizes.some(item => item.id === selectedSize) && <small role="status">当前区域没有此机型，请更换机型。</small>}
@@ -1273,6 +1499,7 @@ function RegionSpec({ account, api, region, fields, onChange, inherited, wantsIp
         publishers={publishers} onChange={image => patch({ image })} /> :
         provider === 'aws' ? <AwsImages account={account} api={api} region={region} value={fields.image || ''} source={fields.imageSource} size={fields.size || inherited?.size}
           onChange={values => patch(values)} inherited={inherited?.image} /> : field('系统镜像', 'image', images, true)}
+      </>}
       {CLOUD_PROVIDERS[provider].network && field(provider === 'gcp' ? 'VPC 网络' : '子网', 'network', subnetOptions(networks), provider === 'azure', { subnet: '', firewall: '' })}
       {provider === 'gcp' && field('子网', 'subnet', subnetOptions(matchingSubnets))}
       {CLOUD_PROVIDERS[provider].firewall && field('安全组', 'firewall', firewalls?.filter(item => !networkChoice?.network || !item.network || item.network === networkChoice.network))}

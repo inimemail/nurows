@@ -58,6 +58,7 @@ import {
   requestWaitingIncidentRechecks,
   protectedIpAssets,
   retireCloudPoolAddress,
+  retireCloudPoolAddresses,
   isForbiddenProbeIp,
   runDueDnsGuards,
   processReadyDnsGuards,
@@ -373,6 +374,12 @@ const cloudService = createCloudService({
     if (!cachedState.ipAssets.some(asset => asset.id === vm.assetId)) return;
     updateState(draft => {
       retireCloudPoolAddress(draft, vm, cloudIpProtection(draft));
+      return draft;
+    });
+  },
+  retirePoolAddresses: instances => {
+    updateState(draft => {
+      retireCloudPoolAddresses(draft, instances, cloudIpProtection(draft), Date.now(), { detach: true });
       return draft;
     });
   },

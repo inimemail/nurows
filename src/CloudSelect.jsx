@@ -2,8 +2,8 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 're
 import { createPortal } from 'react-dom';
 import { autoUpdate, computePosition, flip, hide, offset, shift, size } from '@floating-ui/dom';
 import { Check, ChevronDown, Search, X } from 'lucide-react';
+import { MOBILE_DIALOG_MEDIA } from './mobile-viewport.js';
 
-const MOBILE = '(max-width: 760px)';
 const NO_OPTIONS = [];
 
 export default function CloudSelect({ label, hideLabel, value, onChange, items = NO_OPTIONS, none, required, disabled, placeholder, selectedLabel }) {
@@ -21,7 +21,8 @@ export default function CloudSelect({ label, hideLabel, value, onChange, items =
   const matched = useMemo(() => !keyword ? options : options.filter(option =>
     [option.id, option.name || option.label, option.detail].some(part => String(part ?? '').toLowerCase().includes(keyword))), [options, keyword]);
   const shown = matched.length > 120 ? matched.slice(0, 120) : matched;
-  const host = open && (anchor.current?.closest('.dialog') || document.body);
+  const dialog = open && anchor.current?.closest('.dialog');
+  const host = open && ((mobile ? dialog?.parentElement : dialog) || document.body);
 
   function close(focus = false) {
     setOpen(false);
@@ -69,7 +70,7 @@ export default function CloudSelect({ label, hideLabel, value, onChange, items =
       if (event.target.classList?.contains('cloud-select-scrim')) return;
       if (!popup.current?.contains(event.target) && !anchor.current?.contains(event.target)) setOpen(false);
     };
-    const viewport = matchMedia(MOBILE);
+    const viewport = matchMedia(MOBILE_DIALOG_MEDIA);
     const resize = event => setMobile(event.matches);
     viewport.addEventListener('change', resize);
     document.addEventListener('pointerdown', outside, true);
@@ -87,7 +88,7 @@ export default function CloudSelect({ label, hideLabel, value, onChange, items =
 
   function toggle() {
     if (open) { close(); return; }
-    setMobile(matchMedia(MOBILE).matches); setQuery(''); setActive(-1); setOpen(true);
+    setMobile(matchMedia(MOBILE_DIALOG_MEDIA).matches); setQuery(''); setActive(-1); setOpen(true);
   }
 
   function keydown(event) {
@@ -115,19 +116,9 @@ export default function CloudSelect({ label, hideLabel, value, onChange, items =
     if (event.key === 'Enter' && shown[active]) { event.preventDefault(); choose(shown[active]); }
   }
 
-  return <div className={'cloud-field ' + (hideLabel ? 'cloud-filter' : '')}>
-    {!hideLabel && <span>{label}</span>}
-    <button className="cloud-select-trigger" ref={anchor} type="button" role="combobox" aria-label={label}
-      aria-haspopup="listbox" aria-expanded={open} aria-controls={open ? id : undefined} aria-required={Boolean(required)}
-      aria-activedescendant={open && shown[active] ? id + '-' + active : undefined} disabled={disabled}
-      title={String(picked)} onClick={toggle} onKeyDown={keydown}>
-      <span className={value ? '' : 'placeholder'}>{picked}</span><ChevronDown size={15} />
-    </button>
-    {host && createPortal(<>
-      {mobile && <div className={'cloud-select-scrim ' + (host === document.body ? '' : 'in-dialog')} onClick={() => close(true)} />}
-      <div ref={popup} className={'cloud-select-popover ' + (mobile ? 'cloud-select-sheet' : '')}
-        role={mobile ? 'dialog' : undefined} aria-modal={mobile || undefined} aria-label={mobile ? label : undefined}
-        style={mobile ? undefined : { position: host === document.body ? 'fixed' : 'absolute', left: 0, top: 0, visibility: 'hidden' }} onKeyDown={keydown}>
+  const menu = host && <div ref={popup} className={'cloud-select-popover ' + (mobile ? 'cloud-select-sheet' : '')}
+      role={mobile ? 'dialog' : undefined} aria-modal={mobile || undefined} aria-label={mobile ? label : undefined}
+      style={mobile ? undefined : { position: host === document.body ? 'fixed' : 'absolute', left: 0, top: 0, visibility: 'hidden' }} onKeyDown={keydown}>
       {mobile && <div className="cloud-select-sheet-head"><strong>{label}</strong>
         <button ref={dismiss} type="button" className="ghost icon-button" aria-label={'关闭' + label + '列表'} onClick={() => close(true)}><X size={18} /></button>
       </div>}
@@ -144,6 +135,19 @@ export default function CloudSelect({ label, hideLabel, value, onChange, items =
         {!shown.length && <p>没有匹配的选项</p>}
         {matched.length > shown.length && <p>输入关键词继续筛选</p>}
       </div>
-    </div></>, host)}
+    </div>;
+
+  return <div className={'cloud-field ' + (hideLabel ? 'cloud-filter' : '')}>
+    {!hideLabel && <span>{label}</span>}
+    <button className="cloud-select-trigger" ref={anchor} type="button" role="combobox" aria-label={label}
+      aria-haspopup="listbox" aria-expanded={open} aria-controls={open ? id : undefined} aria-required={Boolean(required)}
+      aria-activedescendant={open && shown[active] ? id + '-' + active : undefined} disabled={disabled}
+      title={String(picked)} onClick={toggle} onKeyDown={keydown}>
+      <span className={value ? '' : 'placeholder'}>{picked}</span><ChevronDown size={15} />
+    </button>
+    {host && createPortal(mobile ? <div className={'cloud-select-mobile-layer' + (dialog ? ' in-dialog' : '')}>
+      <div className="cloud-select-scrim" onClick={() => close(true)} />
+      {menu}
+    </div> : menu, host)}
   </div>;
 }

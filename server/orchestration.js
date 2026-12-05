@@ -3516,16 +3516,37 @@ function removeIpAssets(state, ids, cancelGuardCandidates = false) {
 }
 
 export function retireCloudPoolAddress(state, vm, protection, now = Date.now()) {
-  const asset = state.ipAssets.find(item => item.id === vm.assetId);
-  const address = vm.lastPooledAddress;
-  if (!asset || !address || canonicalAssetAddress(asset.address) !== canonicalAssetAddress(address)) return;
-  const owner = asset.cloudInstanceId || asset.cloudSuspendedBy;
-  if (owner && owner !== vm.id) return;
+  retireCloudPoolAddresses(state, [vm], protection, now);
+}
 
-  if (availableIpAddresses(state, [address], protection, now).has(address)) {
-    removeIpAssets(state, new Set([asset.id]), true);
-  } else if (asset.enabled !== false) {
-    Object.assign(asset, { enabled: false, health: 'unhealthy', cloudSuspendedBy: vm.id, updatedAt: new Date(now).toISOString() });
+export function retireCloudPoolAddresses(state, instances, protection, now = Date.now(), { detach = false } = {}) {
+  const byAsset = new Map(instances.map(vm => [vm.assetId, vm]));
+  const matches = state.ipAssets.filter(asset => {
+    const vm = byAsset.get(asset.id);
+    const owner = asset.cloudInstanceId || asset.cloudSuspendedBy;
+    return vm?.lastPooledAddress && (!owner || owner === vm.id)
+      && canonicalAssetAddress(asset.address) === canonicalAssetAddress(vm.lastPooledAddress);
+  });
+  if (!matches.length) return;
+  const addresses = matches.map(asset => canonicalAssetAddress(asset.address).replace(/^\[|\]$/g, ''));
+  const available = availableIpAddresses(state, addresses, protection, now);
+  const remove = new Set(), unlink = new Set();
+  const updatedAt = new Date(now).toISOString();
+  for (const [index, asset] of matches.entries()) {
+    if (available.has(addresses[index])) remove.add(asset.id);
+    else if (detach) {
+      unlink.add(asset.id);
+      Object.assign(asset, { enabled: false, health: 'unhealthy', updatedAt });
+      delete asset.cloudInstanceId;
+      delete asset.cloudSuspendedBy;
+    } else if (asset.enabled !== false) {
+      Object.assign(asset, { enabled: false, health: 'unhealthy', cloudSuspendedBy: byAsset.get(asset.id).id, updatedAt });
+    }
+  }
+  removeIpAssets(state, remove, true);
+  if (unlink.size) for (const pool of state.ipPools) {
+    const remaining = (pool.assetIds || []).filter(id => !unlink.has(id));
+    if (remaining.length !== (pool.assetIds || []).length) Object.assign(pool, { assetIds: remaining, updatedAt });
   }
 }
 

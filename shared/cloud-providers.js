@@ -1,7 +1,39 @@
-export const MAX_CLOUD_RULE_ACCOUNTS = 10;
+export const MAX_CLOUD_RULE_ACCOUNTS = 200;
+export const MAX_CLOUD_RULE_TARGET = 1000;
+export const MAX_CLOUD_RULE_PARALLEL = 16;
 export const MAX_CLOUD_RULE_REGIONS = 500;
 export const DEFAULT_CLOUD_CHECK_INTERVAL = 60;
 export const DEFAULT_LINODE_RULE_TARGET = 4;
+
+// Shared launch settings never include account credentials or account-owned network resources.
+export function cloudProfileWithDefaults(profile, source) {
+  if (!source) return profile;
+  const regions = Array.isArray(source.regions) ? source.regions : [];
+  const sharedFields = ['size', 'image', 'imageSource', 'period', 'priceLimit', 'ipv6'];
+  const regionalFields = ['network', 'subnet', 'firewall', 'keyName'];
+  const priorPrimary = profile.regions?.[0];
+  const primaryChanged = priorPrimary && priorPrimary !== regions[0];
+  const spec = { ...profile.spec };
+  if (primaryChanged) for (const field of regionalFields) spec[field] = profile.regionOverrides?.[regions[0]]?.[field];
+  for (const field of sharedFields) spec[field] = source.spec?.[field];
+  const regionOverrides = {};
+  for (const region of regions.slice(1)) {
+    const override = { ...profile.regionOverrides?.[region] };
+    if (primaryChanged && region === priorPrimary) {
+      for (const field of regionalFields) {
+        if (profile.spec?.[field]) override[field] = profile.spec[field];
+        else delete override[field];
+      }
+    }
+    for (const field of ['size', 'image', 'imageSource']) {
+      const shared = source.regionOverrides?.[region]?.[field];
+      if (shared) override[field] = shared;
+      else delete override[field];
+    }
+    if (Object.keys(override).length) regionOverrides[region] = override;
+  }
+  return { ...profile, regions, monthlyPrice: source.monthlyPrice, spec, regionOverrides };
+}
 
 export const CLOUD_NETWORK = {
   linode: { ipv6: 'default', rotation: '', note: '新机通常自带公网 IPv6，地址以云端分配结果为准。' },

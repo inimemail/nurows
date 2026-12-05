@@ -1,7 +1,9 @@
 // One shared, frame-batched listener; never resize each terminal on viewport scroll.
+export const MOBILE_DIALOG_MEDIA = '(max-width: 760px), (max-height: 500px) and (pointer: coarse)';
+
 export function trackMobileViewport(win = window, doc = document) {
   const viewport = win.visualViewport;
-  const media = win.matchMedia('(max-width: 760px)');
+  const media = win.matchMedia(MOBILE_DIALOG_MEDIA);
   const style = doc.documentElement.style;
   const names = ['--mobile-viewport-height', '--mobile-viewport-top', '--mobile-viewport-bottom'];
   let frame = null;

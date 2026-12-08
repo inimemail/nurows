@@ -21,6 +21,7 @@ const creationConfirmAt = vm => (vm.submittedAt || vm.created)
 const CREATION_RECHECK_INTERVAL = 5 * MINUTE;
 const PROVISIONING_TIMEOUT = 12 * MINUTE;
 const TENCENT_DELETE_RECHECK = 2 * MINUTE;
+const DELETE_RECEIPT_RECHECK = 2 * MINUTE;
 const API_FAILURE_WINDOW = 2 * MINUTE;
 const WORK = ['creating', 'provisioning', 'awaiting_verification', 'initializing', 'verifying', 'ready', 'in_service', 'waiting_release', 'deleting', 'rotating', 'operating'];
 const PENDING = new Set(['creating', 'provisioning', 'awaiting_verification', 'initializing', 'verifying', 'rotating', 'uncertain']);
@@ -34,6 +35,7 @@ const providerLabel = key => CLOUD_PROVIDERS[key]?.label || key;
 const unique = values => [...new Set(values)];
 const delayError = error => error instanceof CloudError ? error.kind : 'uncertain';
 const publicError = error => error instanceof CloudError ? error.message : '操作未能完成，请检查状态后重试';
+const usesInstanceName = provider => provider === 'azure' || provider === 'gcp';
 const canRotate = vm => Boolean(CLOUD_NETWORK[vm.provider]?.rotation && vm.status === 'running' && vm.addresses.some(net.isIPv4));
 const passwordReady = vm => Boolean(vm.passwordEnc && (vm.provider !== 'tencent' || vm.passwordSetup?.ready));
 const creationRouteBlock = (rule, accountId, region, time) => {
@@ -787,7 +789,8 @@ export function createCloudService(deps) {
       if (use.used) fail(cloudInstanceActionReason(instance, kind, true), 409);
     }
     const phase = kind === 'delete' ? 'deleting' : kind === 'rotate' ? 'rotating' : 'operating';
-    return setPhase(vm, phase, instance.creationUnconfirmed ? '已排队核对云端创建结果' : '已排队执行云操作', now() + (automatic && !vm.targetFailure ? 2 * MINUTE : 0), {
+    const due = now() + (automatic && kind !== 'delete' && !vm.targetFailure ? 2 * MINUTE : 0);
+    return setPhase(vm, phase, instance.creationUnconfirmed ? '已排队核对云端创建结果' : '已排队执行云操作', due, {
       operation: { kind, automatic, oldAddresses: vm.addresses, priorPhase: vm.phase, started: now(), sent: false,
         ...(instance.creationUnconfirmed ? { cancelingCreation: true } : {}),
         ...(automatic ? { failedAddress, ruleRevision: store.get('rules', vm.ruleId)?.revision } : {}) },
@@ -800,6 +803,7 @@ export function createCloudService(deps) {
     if (vm.remoteId && api.get) {
       try {
         const info = await api.get(vm);
+        if (info && (info.remoteId !== vm.remoteId || info.region !== vm.region)) throw new CloudError(0, 'invalid_response');
         if (info && vm.resourceIdentity) {
           if (!info.resourceIdentity) throw new CloudError(0);
           if (info.resourceIdentity !== vm.resourceIdentity) throw new CloudError(400, 'instance_identity_changed');
@@ -1476,7 +1480,7 @@ export function createCloudService(deps) {
         else result = await api.action(vm, op.kind, beforeMutation);
       } catch (error) {
         const kind = delayError(error);
-        if (op.provisioningFailed && error?.operationAccepted) {
+        if (op.kind === 'delete' && error?.operationAccepted) {
           vm = store.save('instances', { ...vm, operation: { ...vm.operation, accepted: true } });
         }
         if (kind === 'api_cooldown') throw error;
@@ -1528,6 +1532,9 @@ export function createCloudService(deps) {
           event('failed', publicError(error), { account, rule, vm, notify: true, dedupe: op.kind + ':' + vm.id });
           return;
         }
+        if (op.kind === 'delete' && vm.provider !== 'tencent' && vm.operation.sent && kind === 'uncertain' && !vm.operation.accepted) {
+          store.save('instances', { ...vm, operation: { ...vm.operation, receiptUnknown: true } });
+        }
         throw error;
       }
       if (vm.provider === 'tencent' && vm.operation.deleteStage && result) {
@@ -1535,7 +1542,10 @@ export function createCloudService(deps) {
         setPhase(vm, 'deleting', message, now() + 8 * SECOND, {
           cloudRequestId: result.RequestId, operation: { ...vm.operation, accepted: true, cloudRequestId: result.RequestId }
         });
-      } else if (op.provisioningFailed) store.save('instances', { ...vm, operation: { ...vm.operation, accepted: true } });
+      } else if (op.kind === 'delete') {
+        setPhase(vm, 'deleting', '云商已受理删除，等待核对实例状态', now() + 8 * SECOND,
+          { operation: { ...vm.operation, accepted: true, receiptUnknown: false } });
+      }
       if (op.kind === 'reboot') {
         setPhase(vm, 'provisioning', '重启请求已受理，等待实例就绪', now() + 25 * SECOND, { operation: null, monitoring: false });
         event('success', '云商已受理重启请求', { account, rule, vm });
@@ -1556,6 +1566,20 @@ export function createCloudService(deps) {
       return;
     }
     if (op.kind === 'delete' && vm.provider === 'tencent' && info && await continueTencentDeletion(vm, info, api, account, rule)) return;
+    if (op.kind === 'delete' && vm.provider !== 'tencent' && info && !op.accepted && !op.retried
+      && (!usesInstanceName(vm.provider) || vm.resourceIdentity)
+      && ['running', 'stopped'].includes(info.status) && now() - sentAt >= DELETE_RECEIPT_RECHECK) {
+      const current = withRemote(vm, info);
+      const canRetry = op.provisioningFailed ? failedProvisioning(current, rule)
+        : op.receiptUnknown && (!op.automatic || rule?.enabled && now() - op.started <= 5 * MINUTE);
+      if (canRetry) {
+        setPhase(current, 'deleting', '云端仍存在，等待复核后重试一次删除', now(), {
+          operation: { ...op, sent: false, sentAt: null, missing: false, receiptUnknown: false, retried: true,
+            started: op.provisioningFailed ? now() : op.started }
+        });
+        return;
+      }
+    }
     if (op.kind === 'rotate' && api.resumeRotation && info?.status === 'stopped'
       && (!op.startSent || now() - (op.startSentAt || op.rotationAcceptedAt || sentAt) >= MINUTE)
       && now() - sentAt < 10 * MINUTE) {
@@ -1603,12 +1627,6 @@ export function createCloudService(deps) {
     }
     if (now() - sentAt >= 10 * MINUTE) {
       if (op.kind === 'delete') {
-        if (op.provisioningFailed && !op.accepted && !op.retried && info && failedProvisioning(withRemote(vm, info), rule)) {
-          setPhase(vm, 'deleting', '云端仍存在且缺少所需公网地址，等待复核后重试回收', now(), {
-            operation: { ...op, sent: false, sentAt: null, started: now(), missing: false, retried: true }
-          });
-          return;
-        }
         deferDeleteConfirmation(vm, account, rule, '云商尚未确认删除');
         return;
       }
@@ -1771,6 +1789,7 @@ export function createCloudService(deps) {
         return;
       }
       if (live.creationMissingAt) live.creationMissingAt = null;
+      if (live.operation?.missing) live.operation = { ...live.operation, missing: false };
       if (rule?.profiles[0]?.role && live.phase === 'creating' && !live.submitted
         && ['api_cooldown', 'limited', 'proxy_error', 'proxy_missing'].includes(kind)) {
         if (kind === 'limited') updateAccountStatus(account, kind, publicError(error), error);
@@ -2009,6 +2028,12 @@ export function createCloudService(deps) {
       const instanceKey = vm => vm.region + ':' + vm.remoteId;
       const regionalSync = account.provider === 'aws' || account.provider === 'tencent' && Boolean(region);
       const inScope = vm => vm.remoteId && (!regionalSync || vm.region === region);
+      const usesIntent = ['aws', 'tencent'].includes(account.provider);
+      const requiresOwnershipCheck = usesInstanceName(account.provider);
+      const byIntent = new Map(existing.filter(needsCreationLookup)
+        .map(vm => [vm.region + ':' + (usesIntent ? vm.id : vm.name), vm]));
+      const intentFor = info => byIntent.get(info.region + ':' + (usesIntent ? info.createToken : info.name));
+      const verifiedIntents = new Map();
       const confirmedMissing = [];
       const refreshed = new Map();
       syncingAccounts.add(id);
@@ -2024,11 +2049,22 @@ export function createCloudService(deps) {
             const resumed = vm.phase === 'stopped' && vm.ruleId && listing?.status === 'running';
             const pooledChanged = pooled && (!listing || POOLED_SYNC_PHASES.has(vm.phase) && ['running', 'stopped'].includes(listing.status)
               && (listing.status !== vm.status || !listing.addresses.map(canonicalCloudIp).includes(canonicalCloudIp(vm.lastPooledAddress))));
-            const missingManaged = account.provider === 'tencent' && !listing && vm.managed && ['running', 'stopped', 'held'].includes(vm.phase);
-            if (!resumed && !pooledChanged && !missingManaged) continue;
+            const missingSettled = !listing && !vm.cloudOperation && !vm.pollCreation && !vm.createCleanup
+              && ['running', 'stopped', 'held', 'allocated', 'ready', 'in_service'].includes(vm.phase);
+            const missingSynced = !listing && !vm.managed && vm.phase === 'unknown';
+            if (!resumed && !pooledChanged && !missingSettled && !missingSynced) continue;
             const info = await remote(vm, api);
             if (info) refreshed.set(vm.id, info);
             else confirmedMissing.push(vm);
+          }
+          if (requiresOwnershipCheck) {
+            for (const info of rows) {
+              const intent = intentFor(info);
+              if (!intent || verifiedIntents.has(intent.id)) continue;
+              const found = await remote(intent, api);
+              if (found && instanceKey(found) !== instanceKey(info)) throw new CloudError(0, 'invalid_response');
+              verifiedIntents.set(intent.id, found);
+            }
           }
         }
       } catch (error) {
@@ -2072,20 +2108,19 @@ export function createCloudService(deps) {
       }
       const seen = new Set();
       const byKey = new Map(existing.filter(v => v.remoteId).map(vm => [vm.region + ':' + vm.remoteId, vm]));
-      const usesIntent = ['aws', 'tencent'].includes(account.provider);
-      const byIntent = new Map(existing.filter(needsCreationLookup)
-        .map(vm => [vm.region + ':' + (usesIntent ? vm.id : vm.name), vm]));
       const rules = adoptionRules(id);
       const candidates = [];
       const managed = accountState(account).managed;
       let adopted = 0;
       store.transaction(() => {
-        for (const info of rows) {
+        for (const listed of rows) {
+          const intent = intentFor(listed);
+          const info = intent && requiresOwnershipCheck ? verifiedIntents.get(intent.id) : listed;
+          if (!info) continue;
           const key = info.region + ':' + info.remoteId;
           if (seen.has(key)) continue;
           seen.add(key);
-          const vm = byKey.get(key)
-            || byIntent.get(info.region + ':' + (usesIntent ? info.createToken : info.name));
+          const vm = byKey.get(key) || intent;
           if (!vm) {
             const updated = store.save('instances', withRemote({ id: randomUUID(), accountId: id, provider: account.provider, ruleId: '',
               created: now(), managed: false, phase: info.status, due: 0 }, info));
@@ -2098,7 +2133,7 @@ export function createCloudService(deps) {
             });
           } else if (vm.phase === 'uncertain' && vm.operation) {
             setPhase(vm, vm.operation.kind === 'delete' ? 'deleting' : vm.operation.kind === 'rotate' ? 'rotating' : 'operating',
-              '同步后继续核实云端操作', now(), { operation: { ...vm.operation, started: now() }, stepErrors: 0 });
+              '同步后继续核实云端操作', now(), { operation: { ...vm.operation, missing: false } });
           } else if (isReconcilingCreation(vm)) {
             recordRecoveredCreation(vm, info);
           } else if (vm.phase === 'provisioning' && !vm.cloudOperation && vm.ruleId && info.status === 'running'
@@ -2125,10 +2160,8 @@ export function createCloudService(deps) {
             continue;
           }
           if (!inScope(vm) || seen.has(instanceKey(vm)) || missingIds.has(vm.id) || refreshed.has(vm.id)) continue;
-          if ((!vm.managed || vm.observationOnly) && !vm.operation) setPhase(vm, 'missing', '同步时云端未找到该实例', 0,
-            { status: 'unknown', verifiedAddress: '', check: null, monitoring: false });
-          else if (vm.phase === 'uncertain' && vm.operation?.kind === 'delete') {
-            setPhase(vm, 'deleting', '同步时未找到实例，等待查询确认', now(), { operation: { ...vm.operation, missing: true, started: now() }, stepErrors: 0 });
+          if (vm.phase === 'uncertain' && vm.operation?.kind === 'delete') {
+            setPhase(vm, 'deleting', '同步时未找到实例，等待查询确认', now(), { operation: { ...vm.operation, missing: false }, stepErrors: 0 });
           }
         }
         if (candidates.length) {

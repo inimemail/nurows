@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useRef, useState } from 'react';
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, Check, ChevronDown, CircleAlert, Cloud, Copy, Database, Eye, EyeOff, History, Layers, Plus, RefreshCw, Search, Server, ShieldCheck, X } from 'lucide-react';
 import { startPolling } from '../shared/polling.js';
 import { CLOUD_INSTANCE_ACTIONS as ACTIONS, CLOUD_NETWORK, CLOUD_PROVIDERS, CLOUD_STATES, DEFAULT_CLOUD_CHECK_INTERVAL, DEFAULT_LINODE_RULE_TARGET,
@@ -44,7 +44,7 @@ const editRule = item => ({ ...item, targetMode: item.targetMode ?? 'inventory',
 export default function CloudWorkspace({ api, toast, Dialog, cache, username, search = '', initialSection, onSectionChange, onSearchScopeChange, onConnect }) {
   const [saved] = useState(() => readWorkspaceLocation(username, 'cloud-filters') || {});
   const [section, setSection] = useState(() => sections.some(([id]) => id === initialSection) ? initialSection : 'rules');
-  const [, refreshList] = useState(0);
+  const [list, setList] = useState(null);
   const [choices, setChoices] = useState(() => cache.choices?.data || EMPTY);
   const [provider, setProvider] = useState(saved.provider || '');
   const [accountFilter, setAccountFilter] = useState(saved.accountFilter || '');
@@ -61,7 +61,6 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
   const [result, setResult] = useState(null);
   const [credential, setCredential] = useState(null);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
   const [choicesError, setChoicesError] = useState('');
   const [formError, setFormError] = useState('');
   const lock = useRef(false);
@@ -75,7 +74,9 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
     && (details.creationUnconfirmed || details.pollCreation || details.operationPending || ['creating', 'provisioning'].includes(details.phase)));
   const listPath = '/list/' + section + '?' + new URLSearchParams({ provider, accountId: section === 'instances' ? accountFilter : '',
     region: section === 'instances' ? regionFilter : '', status: section === 'instances' ? instanceStatus : '', search: query, page, summary: '1' });
-  const data = cache.lists.get(listPath)?.data;
+  const listRequest = useMemo(() => ({ path: listPath, revision }), [listPath, revision]);
+  const currentList = list?.request === listRequest ? list : null;
+  const { data, error } = currentList || {};
 
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; dialogRequest.current?.abort(); }; }, []);
   useEffect(() => { onSearchScopeChange?.({ tab: 'cloud', section: 'cloud' }); }, [onSearchScopeChange]);
@@ -88,28 +89,25 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
     return () => clearTimeout(timer);
   }, [search, query]);
   useEffect(() => {
-    if (dialogOpen) return;
-    setError('');
+    if (dialogOpen || busy) return;
     let interval = 20000;
-    const stop = startPolling(async signal => {
+    return startPolling(async signal => {
       if (lock.current) return;
-      const cached = cache.lists.get(listPath);
-      const age = Date.now() - (cached?.updated || 0);
-      const refreshAfter = cached?.data.active ? 5000 : 20000;
-      if (age < refreshAfter) { interval = refreshAfter - age; return; }
       const before = version.current;
-      const next = await api(ROOT + listPath, { signal });
+      const next = await api(ROOT + listRequest.path, { signal });
       if (signal.aborted || before !== version.current) return;
       interval = next.active ? 5000 : 20000;
       const signature = JSON.stringify(next);
-      cache.lists.delete(listPath);
-      if (cache.lists.size >= 12) cache.lists.delete(cache.lists.keys().next().value);
-      cache.lists.set(listPath, { data: cached?.signature === signature ? cached.data : next, signature, updated: Date.now() });
-      if (cached?.signature !== signature) refreshList(value => value + 1);
-      setError('');
-    }, () => interval, { onError: err => { interval = 20000; setError(err.message); } });
-    return stop;
-  }, [api, cache, listPath, revision, dialogOpen]);
+      setList(previous => previous?.request === listRequest && previous.signature === signature && !previous.error
+        ? previous : { request: listRequest, data: next, signature });
+    }, () => interval, { onError: err => {
+      interval = 20000;
+      setList(previous => ({
+        ...(previous?.request === listRequest ? previous : { request: listRequest }),
+        error: err.message || '请重试'
+      }));
+    } });
+  }, [api, listRequest, dialogOpen, busy]);
   useEffect(() => {
     if (!refreshDetails) return;
     return startPolling(async signal => {
@@ -138,7 +136,6 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
   }
   const reload = () => {
     cache.choices = null;
-    for (const entry of cache.lists.values()) entry.updated = 0;
     setRevision(value => value + 1);
   };
   const request = (path, method = 'GET', body) => api(ROOT + path, {
@@ -340,7 +337,7 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
       <div className="ops-content-head cloud-list-head">
         <div className="cloud-list-title">
           <strong>{title}</strong>
-          <span>{data ? '共 ' + data.total + ' 项' : '正在读取…'}</span>
+          <span>{data ? '共 ' + data.total + ' 项' : error ? '读取失败' : '正在读取…'}</span>
         </div>
         <div className="ops-content-actions cloud-actions">
           {section === 'events' && <button type="button" className="ghost danger-text-button" disabled={busy || !data?.total || query !== search}
@@ -359,7 +356,8 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
           } })}><Plus size={16} />{actionLabel}</button>}
         </div>
       </div>
-      {(error || choicesError) && <p className="auth-error" role="alert">{error || choicesError}</p>}
+      {(error || choicesError) && <p className="auth-error" role="alert">{error
+        ? (data ? '刷新失败，当前显示上次结果。' : '列表读取失败。') + error : choicesError}</p>}
       {rows.length > 0 && ['accounts', 'instances'].includes(section) &&
         <div className={'cloud-bulk ' + (picked.length ? 'has-selection' : '')}>
           <label><input type="checkbox" checked={picked.length === rows.length} onChange={() => setSelected(picked.length === rows.length ? [] : rows.map(row => row.id))} /> 全选本页</label>
@@ -448,7 +446,7 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
             </>}
           </div>
         </article>;
-      })}</div> : <div className="ops-empty"><Cloud size={32} /><strong>{data ? '没有匹配的' + title : '正在读取…'}</strong></div>}
+      })}</div> : <div className="ops-empty"><Cloud size={32} /><strong>{data ? '没有匹配的' + title : error ? '无法读取' + title : '正在读取…'}</strong></div>}
       {data?.pages > 1 && <div className="cloud-pagination">
         <button className="ghost" disabled={data.page <= 1} onClick={() => { setPage(data.page - 1); setSelected([]); }}>上一页</button>
         <span>{data.page} / {data.pages}</span><button className="ghost" disabled={data.page >= data.pages} onClick={() => { setPage(data.page + 1); setSelected([]); }}>下一页</button>

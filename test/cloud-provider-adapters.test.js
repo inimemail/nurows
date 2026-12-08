@@ -374,6 +374,7 @@ test('GCP requires an external dual-stack subnet on the selected VPC before subm
 test('AWS adapter uses EC2 idempotency tokens and keeps region tied to each instance', async t => {
   const sent = [];
   let ipv6AddressAttribute = 'public';
+  let matchedToken = 'request-id';
   t.mock.method(EC2Client.prototype, 'send', async function (command) {
     sent.push([command.constructor.name, await this.config.region(), command.input]);
     if (command.constructor.name === 'DescribeSubnetsCommand') return { Subnets: [{
@@ -381,7 +382,7 @@ test('AWS adapter uses EC2 idempotency tokens and keeps region tied to each inst
     }] };
     if (command.constructor.name === 'RunInstancesCommand') return { Instances: [{ InstanceId: 'i-test', State: { Name: 'pending' } }] };
     if (command.constructor.name === 'DescribeInstancesCommand') return { Reservations: [{ Instances: [{
-      InstanceId: 'i-test', State: { Name: 'running' }, RootDeviceType: 'ebs', PublicIpAddress: '192.0.2.1',
+      InstanceId: 'i-test', ClientToken: matchedToken, State: { Name: 'running' }, RootDeviceType: 'ebs', PublicIpAddress: '192.0.2.1',
       NetworkInterfaces: [{ Association: { PublicIp: '192.0.2.1' }, PrivateIpAddresses: [{ Association: { PublicIp: '192.0.2.2' } }],
         Ipv6Addresses: [{ Ipv6Address: '2001:db8::2' }] }]
     }] }] };
@@ -400,6 +401,8 @@ test('AWS adapter uses EC2 idempotency tokens and keeps region tied to each inst
   assert.deepEqual((await provider.get(instance)).addresses, ['192.0.2.1', '192.0.2.2', '2001:db8::2']);
   assert.equal((await provider.findCreated({ id: 'request-id', region: instance.region })).remoteId, 'i-test');
   assert.deepEqual(sent.at(-1)[2].Filters, [{ Name: 'client-token', Values: ['request-id'] }]);
+  matchedToken = 'unrelated-id';
+  await assert.rejects(provider.findCreated({ id: 'request-id', region: instance.region }), /响应格式异常/);
   await assert.rejects(() => provider.rotate({ ...instance, addresses: ['192.0.2.1'] }, () => {
     throw new CloudError(400, 'operation_address_busy');
   }), { kind: 'address_busy' });

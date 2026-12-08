@@ -463,7 +463,7 @@ test('Tencent reclaims an adopted instance after a later failed check and fills 
   await f.tick(61000);
   f.report(false); await f.tick();
   assert.deepEqual(f.state.ipAssets, []);
-  await f.tick(120000);
+  await f.tick(5000);
   assert.equal(f.vendor.instances.get('lhins-adopted').InstanceState, 'SHUTDOWN');
   await f.tick(9000);
   await f.tick(9000);

@@ -644,6 +644,40 @@ test('account sync retires the IP only after confirming an instance missing from
   assert.deepEqual(f.actions.map(([kind]) => kind), ['create']);
 });
 
+test('a synced instance omitted from the account list remains available when its direct lookup succeeds', async t => {
+  const f = fixture(t);
+  const remoteId = 'sync-visible-by-id';
+  f.instances.set(remoteId, { remoteId, name: remoteId, region: 'sg-sin-2', status: 'running', addresses: ['178.128.12.70'] });
+  await f.cloud.syncAccount(f.account.id);
+  const [vm] = f.vms();
+  f.outcomes.set('list:' + remoteId, 'omitted');
+  await f.cloud.syncAccount(f.account.id);
+  assert.equal(f.cloud.inspect(vm.id).phase, 'running');
+  f.instances.delete(remoteId);
+  await f.cloud.syncAccount(f.account.id);
+  assert.equal(f.cloud.inspect(vm.id).phase, 'missing');
+});
+
+test('sync verifies ownership before attaching an Azure listing to a pending create', async t => {
+  const f = fixture(t);
+  const factory = f.deps.factory;
+  const tenant = '9b24587c-a856-46af-9aa3-df9fbc654eb1';
+  const cloud = createCloudService({ ...f.deps, factory: (provider, ...args) => ({
+    ...factory(provider, ...args),
+    findCreated: async () => { throw new CloudError(400, 'instance_identity_changed'); }
+  }) });
+  const account = cloud.saveAccount({ provider: 'azure', name: 'Azure', credentials: {
+    tenantId: tenant, clientId: tenant, subscriptionId: tenant, clientSecret: 'fixture', resourceGroup: 'rg'
+  } });
+  cloud.store.save('instances', { id: 'pending', accountId: account.id, provider: 'azure', phase: 'creating', status: 'unknown',
+    region: 'southeastasia', addresses: [], name: 'nr-original', submitted: true, managed: true, created: f.deps.now() });
+  f.instances.set('nr-original', { remoteId: 'nr-original', name: 'nr-original', region: 'southeastasia', status: 'running',
+    addresses: ['178.128.12.70'] });
+  await assert.rejects(cloud.syncAccount(account.id), /同名实例/);
+  assert.equal(cloud.inspect('pending').remoteId, undefined);
+  assert.equal(cloud.list('instances', { accountId: account.id }).total, 1);
+});
+
 test('account sync clears legacy suspended assets from confirmed deletions with matching ownership', async t => {
   const f = fixture(t);
   f.enable(); await f.beginVerification(); f.reports(true); await f.advance();
@@ -859,7 +893,8 @@ test('a DNS-bound instance that fails rechecking is replaced through the rule', 
   await f.advance(61000);
   f.reports(false); await f.advance();
   assert.equal(f.cloud.preview(f.rule.id).available, 0);
-  await f.advance(120000);
+  await f.advance(5000);
+  assert.deepEqual(f.actions, [['delete', remoteId]]);
   await f.advance(8000);
   await f.advance(15000);
   await f.advance(11000);
@@ -877,7 +912,7 @@ test('a synced instance outside the creation regions is replaced in a configured
   f.reports(false); await f.advance();
   const vm = f.vms()[0];
   assert.equal(vm.phase, 'deleting');
-  await f.advance(120000);
+  await f.advance(5000);
   await f.advance(8000);
   await f.advance(15000);
   await f.advance(11000);
@@ -1637,6 +1672,42 @@ test('manual deletion resumes confirmation automatically after a long cloud API 
   assert.deepEqual(f.actions.map(([kind]) => kind), ['create', 'delete']);
 });
 
+test('an interrupted absence check requires two successful deletion lookups again', async t => {
+  const f = fixture(t);
+  f.enable(); await f.advance();
+  const [vm] = f.vms();
+  f.cloud.enable(f.rule.id, false);
+  assert.equal(f.cloud.act([vm.id], 'delete')[0].ok, true);
+  await f.advance();
+  await f.advance(8000);
+  assert.match(f.cloud.inspect(vm.id).message, /正在复核/);
+  f.outcomes.set('get:' + vm.remoteId, 'reset');
+  await f.advance(15000);
+  f.outcomes.delete('get:' + vm.remoteId);
+  await f.advance(21000);
+  assert.equal(f.cloud.inspect(vm.id).phase, 'deleting');
+  assert.match(f.cloud.inspect(vm.id).message, /正在复核/);
+  await f.advance(15000);
+  assert.equal(f.cloud.inspect(vm.id).phase, 'deleted');
+});
+
+test('a lost ordinary deletion can be retried once after confirming the original VM still exists', async t => {
+  const f = fixture(t);
+  f.enable(); await f.advance();
+  const [vm] = f.vms();
+  f.cloud.enable(f.rule.id, false);
+  f.outcomes.set('operation:' + vm.region, 'reset');
+  assert.equal(f.cloud.act([vm.id], 'delete')[0].ok, true);
+  await f.advance();
+  await f.advance(120000);
+  assert.equal(f.actions.filter(([kind]) => kind === 'delete').length, 1);
+  assert.match(f.cloud.inspect(vm.id).message, /复核后重试一次删除/);
+  await f.advance();
+  await f.advance(601000);
+  assert.equal(f.actions.filter(([kind]) => kind === 'delete').length, 2);
+  assert.equal(f.cloud.inspect(vm.id).phase, 'uncertain');
+});
+
 test('automatic reclaim retries a lost delete only after checking that the incomplete VM still exists', async t => {
   const f = fixture(t);
   f.enable(); await f.advance();
@@ -1681,7 +1752,7 @@ test('automatic deletion is blocked when the same cloud resource name points to 
   const { id, remoteId } = f.vms()[0];
   f.reports(false); await f.advance();
   f.instances.get(remoteId).resourceIdentity = 'replacement-id';
-  await f.advance(121000);
+  await f.advance(5000);
   assert.equal(f.cloud.inspect(id).phase, 'held');
   assert.ok(!f.actions.some(([kind]) => kind === 'delete'));
 });
@@ -1697,9 +1768,8 @@ test('a Linode with an unreachable IP is rebuilt before SSH initialization and a
   assert.equal(f.cloud.inspect(original.id).phase, 'deleting');
   assert.equal(f.initializations.length, 0);
   assert.equal(f.state.ipAssets.length, 0);
-  await f.advance(30000);
-  assert.deepEqual(f.actions.map(([kind]) => kind), ['create']);
-  await f.advance(91000);
+  await f.advance(5000);
+  assert.deepEqual(f.actions.map(([kind]) => kind), ['create', 'delete']);
   await f.advance(9000);
   await f.advance(16000);
   await f.advance(10000);

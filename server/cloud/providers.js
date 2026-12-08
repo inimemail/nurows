@@ -755,7 +755,7 @@ function aws(credentials, defaultRegion, transport, dispatch) {
         Filters: [{ Name: 'client-token', Values: [vm.id] }], MaxResults: 100
       }, 'Reservations');
       const matches = rows.flatMap(row => row.Instances || []).filter(instance => instance.State?.Name !== 'terminated');
-      if (matches.length > 1) throw new CloudError(0);
+      if (matches.length > 1 || matches.some(instance => instance.ClientToken !== vm.id)) throw new CloudError(0, 'invalid_response');
       return matches[0] ? map(matches[0], vm.region) : null;
     },
     get: async vm => {

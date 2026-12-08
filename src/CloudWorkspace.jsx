@@ -16,6 +16,18 @@ const EMPTY_OPTIONS = {};
 const sections = [
   ['rules', '补机规则', Layers], ['accounts', '云账号', Cloud], ['instances', '虚拟机', Server], ['events', '运行记录', History]
 ];
+const listUrl = (section, { provider = '', accountId = '', region = '', status = '', search = '', page = 1 } = {}) =>
+  '/list/' + section + '?' + new URLSearchParams({ provider, accountId, region, status, search, page, summary: '1' });
+
+function rememberList(lists, path, data) {
+  const signature = JSON.stringify(data);
+  const cached = lists.get(path);
+  const entry = cached?.signature === signature ? cached : { data, signature };
+  lists.delete(path);
+  lists.set(path, entry);
+  if (lists.size > 12) lists.delete(lists.keys().next().value);
+  return entry;
+}
 const providerName = id => CLOUD_PROVIDERS[id]?.label || id;
 const stateName = phase => CLOUD_STATES[phase] || phase || '—';
 function instanceBadgePhase(item) {
@@ -45,6 +57,7 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
   const [saved] = useState(() => readWorkspaceLocation(username, 'cloud-filters') || {});
   const [section, setSection] = useState(() => sections.some(([id]) => id === initialSection) ? initialSection : 'rules');
   const [list, setList] = useState(null);
+  const [canPrefetch, setCanPrefetch] = useState(false);
   const [choices, setChoices] = useState(() => cache.choices?.data || EMPTY);
   const [provider, setProvider] = useState(saved.provider || '');
   const [accountFilter, setAccountFilter] = useState(saved.accountFilter || '');
@@ -72,11 +85,13 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
   const detailId = details?.id;
   const refreshDetails = Boolean(detailId && !details.loading && !confirm && !credential && !busy
     && (details.creationUnconfirmed || details.pollCreation || details.operationPending || ['creating', 'provisioning'].includes(details.phase)));
-  const listPath = '/list/' + section + '?' + new URLSearchParams({ provider, accountId: section === 'instances' ? accountFilter : '',
-    region: section === 'instances' ? regionFilter : '', status: section === 'instances' ? instanceStatus : '', search: query, page, summary: '1' });
+  const listPath = listUrl(section, { provider, accountId: section === 'instances' ? accountFilter : '',
+    region: section === 'instances' ? regionFilter : '', status: section === 'instances' ? instanceStatus : '', search: query, page });
   const listRequest = useMemo(() => ({ path: listPath, revision }), [listPath, revision]);
   const currentList = list?.request === listRequest ? list : null;
-  const { data, error } = currentList || {};
+  const data = currentList?.entry?.data ?? cache.lists.get(listPath)?.data;
+  const error = currentList?.error;
+  const refreshingCachedList = Boolean(data && !currentList?.entry && !error);
 
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; dialogRequest.current?.abort(); }; }, []);
   useEffect(() => { onSearchScopeChange?.({ tab: 'cloud', section: 'cloud' }); }, [onSearchScopeChange]);
@@ -97,9 +112,10 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
       const next = await api(ROOT + listRequest.path, { signal });
       if (signal.aborted || before !== version.current) return;
       interval = next.active ? 5000 : 20000;
-      const signature = JSON.stringify(next);
-      setList(previous => previous?.request === listRequest && previous.signature === signature && !previous.error
-        ? previous : { request: listRequest, data: next, signature });
+      const entry = rememberList(cache.lists, listRequest.path, next);
+      setList(previous => previous?.request === listRequest && previous.entry === entry && !previous.error
+        ? previous : { request: listRequest, entry });
+      setCanPrefetch(true);
     }, () => interval, { onError: err => {
       interval = 20000;
       setList(previous => ({
@@ -107,7 +123,21 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
         error: err.message || '请重试'
       }));
     } });
-  }, [api, listRequest, dialogOpen, busy]);
+  }, [api, cache, listRequest, dialogOpen, busy]);
+  useEffect(() => {
+    if (!canPrefetch) return;
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
+    const before = version.current;
+    for (const [id] of sections) {
+      const path = listUrl(id);
+      if (cache.lists.has(path)) continue;
+      api(ROOT + path, { signal }).then(data => {
+        if (!signal.aborted && before === version.current && !cache.lists.has(path)) rememberList(cache.lists, path, data);
+      }).catch(() => {});
+    }
+    return () => controller.abort();
+  }, [api, cache, canPrefetch]);
   useEffect(() => {
     if (!refreshDetails) return;
     return startPolling(async signal => {
@@ -338,6 +368,7 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
         <div className="cloud-list-title">
           <strong>{title}</strong>
           <span>{data ? '共 ' + data.total + ' 项' : error ? '读取失败' : '正在读取…'}</span>
+          {refreshingCachedList && <span className="cloud-list-refresh" role="status"><RefreshCw size={13} className="cloud-syncing" />正在更新</span>}
         </div>
         <div className="ops-content-actions cloud-actions">
           {section === 'events' && <button type="button" className="ghost danger-text-button" disabled={busy || !data?.total || query !== search}

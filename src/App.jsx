@@ -415,7 +415,7 @@ export default function App() {
   // In-memory, login-scoped list cache; never persist task/API data in browser storage.
   const dynamicGuardCache = useRef(null);
   const webhookCache = useRef(null);
-  const cloudCache = useMemo(() => ({ catalogs: new Map(), choices: null }), [auth.authenticated, auth.username]);
+  const cloudCache = useMemo(() => ({ lists: new Map(), catalogs: new Map(), choices: null }), [auth.authenticated, auth.username]);
   const [authForm, setAuthForm] = useState({ username: '', password: '', confirmPassword: '' });
   const [authError, setAuthError] = useState('');
   const [settingsDialogOpen, setSettingsDialogOpen] = useState(false);

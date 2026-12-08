@@ -20,10 +20,12 @@
 }
 .cloud-list-title {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   gap: 10px;
 }
 .cloud-list-head .cloud-list-title > span { margin: 0; white-space: nowrap; }
+.cloud-list-refresh { display: inline-flex; align-items: center; gap: 4px; }
 .cloud-actions {
   display: flex;
   align-items: center;

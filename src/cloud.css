@@ -206,6 +206,8 @@
   gap: 12px;
 }
 .cloud-region-spec { align-items: start; }
+.cloud-rule-region-groups { align-items: start; }
+.cloud-region-reference { color: var(--text-muted); overflow-wrap: anywhere; }
 .cloud-field {
   display: grid;
   gap: 5px;

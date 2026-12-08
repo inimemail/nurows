@@ -236,7 +236,9 @@ function linode(credentials, fetchImpl, dispatch) {
         }) };
       }
       const [sizes, images, availability] = await Promise.all([
-        list('/linode/types'), list('/images'), request('/regions/' + enc(region) + '/availability').catch(error => optional(error, () => null))
+        list('/linode/types'),
+        list('/images', 'data', { 'X-Filter': JSON.stringify({ is_public: true }) }),
+        request('/regions/' + enc(region) + '/availability').catch(error => optional(error, () => null))
       ]);
       const plans = Array.isArray(availability) ? availability : availability?.data;
       const available = Array.isArray(plans) ? new Set(plans.filter(item => item.available === true).map(item => item.plan)) : null;
@@ -244,7 +246,7 @@ function linode(credentials, fetchImpl, dispatch) {
         const price = item.region_prices?.find(entry => entry.id === region) || item.price;
         return { id: item.id, label: item.label || item.id, ...sizePrice(price?.monthly, price?.hourly),
           detail: [item.id, item.vcpus ? item.vcpus + ' 核' : '', item.memory ? item.memory + ' MB' : ''].filter(Boolean).join(' · ') };
-      }), images: choices(images.filter(item => !item.deprecated && !['pending', 'creating', 'unavailable'].includes(item.status)
+      }), images: choices(images.filter(item => item.is_public === true && !item.deprecated && !['pending', 'creating', 'unavailable'].includes(item.status)
         && (!item.regions?.length || item.regions.some(entry => (entry.region || entry) === region && (!entry.status || entry.status === 'available'))))) };
     },
     create: async (spec, name, password, _requestId, beforeMutation) => map(await request('/linode/instances', 'POST', {

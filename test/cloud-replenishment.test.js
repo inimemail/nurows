@@ -974,7 +974,7 @@ test('the outcome of a submitted order cannot cool routes in the newly saved rul
   pending.resolve();
   await tick;
   assert.equal(f.cloud.inspect(old.id).phase, 'failed');
-  assert.ok(f.cloud.preview(f.rule.id).routes.every(route => route.usable));
+  assert.ok(f.cloud.preview(f.rule.id).routes.every(route => !route.blocked));
   await f.advance();
   assert.deepEqual(f.actions.map(([, region]) => region), ['sg-sin-2', 'jp-tyo-3']);
 });
@@ -1187,6 +1187,76 @@ test('a definite region capacity error advances to the configured fallback regio
   f.enable(); await f.advance();
   await f.advance(11000);
   assert.deepEqual(f.actions.map(([, region]) => region), ['sg-sin-2', 'jp-tyo-3']);
+  const fallback = f.cloud.list('events', {}).items.find(event => event.message.includes('使用备用区域'));
+  assert.equal(fallback.region, 'jp-tyo-3');
+  assert.match(fallback.message, /sg-sin-2.*容量不足/);
+});
+
+test('an older instance verification cooldown keeps the backup regions idle', async t => {
+  const f = fixture(t);
+  const [profile] = f.rule.profiles;
+  const rule = f.cloud.saveRule({ ...f.rule, profiles: [{ ...profile, regions: ['jp-tyo-3', 'sg-sin-2', 'gb-lon'] }] }, f.rule.id);
+  const key = f.account.id + ':jp-tyo-3';
+  f.cloud.store.save('rules', { ...f.cloud.store.get('rules', rule.id), routeCooldowns: {
+    [key]: { kind: 'verification', message: '该地区的新实例未通过首次验收', until: f.deps.now() + 300000 }
+  } });
+  f.enable(); await f.advance();
+  const plan = f.cloud.preview(rule.id);
+  assert.match(plan.reason, /稍后重试该区域/);
+  assert.ok(plan.routes.slice(1).every(route => route.waitingForPrimary && !route.usable));
+  assert.deepEqual(f.actions, []);
+  await f.advance(60000);
+  assert.deepEqual(f.actions.map(([, region]) => region), ['jp-tyo-3']);
+});
+
+test('one available primary region takes precedence over empty backup regions', async t => {
+  const f = fixture(t);
+  const [profile] = f.rule.profiles;
+  const rule = f.cloud.saveRule({ ...f.rule, target: 2,
+    profiles: [{ ...profile, primaryRegionCount: 1 }] }, f.rule.id);
+  f.enable();
+  await f.beginVerification();
+  f.reports(true); await f.advance(11000);
+  await f.advance(11000);
+  assert.equal(f.cloud.rule(rule.id).profiles[0].primaryRegionCount, 1);
+  assert.deepEqual(f.actions.map(([, region]) => region), ['sg-sin-2', 'sg-sin-2']);
+});
+
+test('multiple primary regions balance against the account inventory and all-primary mode has no backup routes', async t => {
+  const f = fixture(t);
+  const [profile] = f.rule.profiles;
+  const regions = ['sg-sin-2', 'jp-tyo-3', 'us-east'];
+  const rule = f.cloud.saveRule({ ...f.rule,
+    profiles: [{ ...profile, regions, primaryRegionCount: 2 }] }, f.rule.id);
+  const now = f.deps.now();
+  f.cloud.store.save('instances', { id: 'account-existing', accountId: f.account.id, provider: 'linode',
+    region: 'sg-sin-2', phase: 'running', status: 'running', addresses: [], created: now });
+  let plan = f.cloud.preview(rule.id);
+  assert.equal(plan.routes[plan.selectedRoutes[0]].region, 'jp-tyo-3');
+  assert.deepEqual(plan.routes.map(route => route.primaryRegion), [true, true, false]);
+  f.cloud.store.save('instances', { id: 'account-queued', accountId: f.account.id, provider: 'linode',
+    region: 'jp-tyo-3', phase: 'creating', status: 'unknown', addresses: [], created: now, due: now + 600000 });
+  f.cloud.saveRule({ ...rule, profiles: [{ ...rule.profiles[0], allPrimaryRegions: true }] }, rule.id);
+  plan = f.cloud.preview(rule.id);
+  assert.equal(plan.routes[plan.selectedRoutes[0]].region, 'us-east');
+  assert.ok(plan.routes.every(route => route.primaryRegion));
+  f.enable(); await f.advance();
+  assert.deepEqual(f.actions.map(([, region]) => region), ['us-east']);
+});
+
+test('fallback waits for every primary region to fail and distributes across the fallback regions', async t => {
+  const f = fixture(t);
+  const [profile] = f.rule.profiles;
+  const regions = ['sg-sin-2', 'jp-tyo-3', 'us-east', 'us-west'];
+  f.cloud.saveRule({ ...f.rule, target: 2,
+    profiles: [{ ...profile, primaryRegionCount: 2, regions }] }, f.rule.id);
+  f.outcomes.set('sg-sin-2', 'capacity');
+  f.outcomes.set('jp-tyo-3', 'capacity');
+  f.enable();
+  await f.advance(); await f.advance(11000); await f.advance(11000);
+  await f.advance(6000); f.reports(true); await f.advance(11000);
+  await f.advance(11000);
+  assert.deepEqual(f.actions.map(([, region]) => region), regions);
 });
 
 test('a queued fallback yields to the preferred region if its cooldown expired before submission', async t => {
@@ -1423,7 +1493,7 @@ test('repair depends on the provider, the rule address family and the rotation l
   }
 });
 
-test('an incomplete new instance is reclaimed and replenished in the backup region after the startup grace period', async t => {
+test('an incomplete new instance is reclaimed and replenished in the same primary region', async t => {
   const f = fixture(t);
   f.cloud.saveRule({ ...f.rule, family: 6 }, f.rule.id);
   assert.equal(f.cloud.rule(f.rule.id).profiles[0].spec.ipv6, true);
@@ -1443,8 +1513,11 @@ test('an incomplete new instance is reclaimed and replenished in the backup regi
   await f.advance(15000);
   assert.equal(f.cloud.inspect(vm.id).phase, 'deleted');
   await f.advance();
+  assert.match(f.cloud.preview(f.rule.id).reason, /未获所需公网地址/);
+  assert.deepEqual(f.actions.map(([kind]) => kind), ['create', 'delete']);
+  await f.advance(60000);
   assert.deepEqual(f.actions.map(([kind, target]) => [kind, target]), [
-    ['create', 'sg-sin-2'], ['delete', vm.remoteId], ['create', 'jp-tyo-3']
+    ['create', 'sg-sin-2'], ['delete', vm.remoteId], ['create', 'sg-sin-2']
   ]);
   assert.deepEqual(f.state.ipAssets, []);
 });
@@ -1630,10 +1703,11 @@ test('a Linode with an unreachable IP is rebuilt before SSH initialization and a
   await f.advance(9000);
   await f.advance(16000);
   await f.advance(10000);
-  await f.advance();
+  assert.equal(f.vms().length, 0);
+  await f.advance(60000);
   const replacement = f.vms().find(vm => vm.id !== original.id);
   assert.ok(f.actions.some(([kind, id]) => kind === 'delete' && id === original.remoteId));
-  assert.equal(replacement.region, 'jp-tyo-3');
+  assert.equal(replacement.region, original.region);
   await f.advance(6000); await f.advance();
   assert.equal(f.initializations.length, 0);
   f.reports(true); await f.advance();
@@ -2229,6 +2303,22 @@ test('rule defaults depend on the primary provider and an empty daily cap allows
   assert.equal(f.cloud.saveRule({ ...limited, dailyLimit: '' }, limited.id).dailyLimit, null);
   assert.equal(f.cloud.preview(linode.id).attempts, 7);
   assert.equal(f.cloud.preview(linode.id).starts, 1);
+});
+
+test('cloud history expires after seven days and keeps notifications awaiting delivery', async t => {
+  const f = fixture(t);
+  const day = 24 * 60 * 60 * 1000;
+  const now = f.deps.now();
+  f.cloud.store.save('events', { id: 'expired', phase: 'success', created: now - 7 * day - 1 });
+  f.cloud.store.save('events', { id: 'recent', phase: 'success', created: now - 7 * day + 1 });
+  f.cloud.store.save('events', { id: 'pending', phase: 'error', created: now - 8 * day, due: now + day, notification: 'pending', botIds: ['bot'] });
+
+  await f.advance();
+  assert.equal(f.cloud.store.get('events', 'expired'), undefined);
+  assert.ok(f.cloud.store.get('events', 'recent'));
+  assert.equal(f.cloud.store.get('events', 'pending').notification, 'pending');
+  await f.advance(60 * 60 * 1000);
+  assert.equal(f.cloud.store.get('events', 'recent'), undefined);
 });
 
 test('clearing matching cloud history spans all pages and preserves the daily creation limit', t => {

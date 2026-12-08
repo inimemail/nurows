@@ -2,9 +2,10 @@ import net from 'node:net';
 import { generateKeyPair, randomBytes, randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
 import { CLOUD_INSTANCE_ACTIONS, CLOUD_NETWORK, CLOUD_PROVIDERS, DEFAULT_CLOUD_CHECK_INTERVAL, DEFAULT_LINODE_RULE_TARGET, MAX_CLOUD_RULE_ACCOUNTS, MAX_CLOUD_RULE_REGIONS,
-  MAX_CLOUD_RULE_TARGET, MAX_CLOUD_RULE_PARALLEL, cloudProfileWithDefaults,
+  MAX_CLOUD_RULE_TARGET, MAX_CLOUD_RULE_PARALLEL, cloudPrimaryRegionCount, cloudProfileWithDefaults,
   cloudInstanceActionReason, cloudRepairAction } from '../../shared/cloud-providers.js';
 import { availableIpAddresses, lookupIpUsage, IP_USAGE_KEYS } from '../ip-usage-lookup.js';
+import { HISTORY_RETENTION_DAYS } from '../history.js';
 import { CloudError, createCloudProvider } from './providers.js';
 import { createCloudStore } from './store.js';
 import { accountCredentials, fail, integer, listIds, normalizeCloudSpec, required, safeSpec, tencentPeriod, text } from './config.js';
@@ -13,6 +14,7 @@ import { applyCloudReport, canonicalCloudIp, cloudPingSucceeded, cloudProbeConfi
 
 const SECOND = 1000, MINUTE = 60 * SECOND, DAY = 24 * 60 * MINUTE;
 const EVENT_DEDUPE_WINDOW = 20 * MINUTE;
+const VERIFICATION_RETRY_DELAY = MINUTE;
 const CREATION_LOOKUP_INTERVAL = 30 * SECOND;
 const creationConfirmAt = vm => (vm.submittedAt || vm.created)
   + (['azure', 'tencent'].includes(vm.provider) ? 10 : 5) * MINUTE;
@@ -36,11 +38,14 @@ const canRotate = vm => Boolean(CLOUD_NETWORK[vm.provider]?.rotation && vm.statu
 const passwordReady = vm => Boolean(vm.passwordEnc && (vm.provider !== 'tencent' || vm.passwordSetup?.ready));
 const creationRouteBlock = (rule, accountId, region, time) => {
   const block = rule.routeCooldowns?.[accountId + ':' + region];
-  return block?.until > time && block.kind !== 'missing' && block.kind !== 'uncertain'
-    && !block.message?.startsWith('两次复核均未找到') ? block : null;
+  if (!(block?.until > time) || ['missing', 'uncertain'].includes(block.kind) || block.message?.startsWith('两次复核均未找到')) return null;
+  if (block.message === '该地区的新实例未通过首次验收') {
+    const until = block.until - 5 * MINUTE + VERIFICATION_RETRY_DELAY;
+    return until > time ? { kind: 'verification', until, message: '上一台实例未通过验收，稍后重试该区域' } : null;
+  }
+  return block;
 };
-const firstCreationRegion = (rule, profile, time) => profile.regions
-  .find(region => !creationRouteBlock(rule, profile.accountId, region, time));
+const regionUnavailable = block => Boolean(block && ['capacity', 'quota', 'price_limit', 'image_incompatible'].includes(block.kind));
 const canAutoReclaim = vm => vm.provider !== 'tencent' || Boolean(isAutomaticCreation(vm) || vm.allowAutoReclaim);
 const isAutomaticCreation = vm => vm.submitted && vm.managed && Number.isInteger(vm.routeIndex) && !vm.held;
 const failedProvisioning = (vm, rule) => Boolean(rule?.enabled && rule.repair !== 'notify'
@@ -347,7 +352,10 @@ export function createCloudService(deps) {
       }
       const profile = cloudProfileWithDefaults(entry, source?.profile);
       const regions = listIds(profile.regions);
-      if (!regions.length || regions.length > MAX_CLOUD_RULE_REGIONS || regions.some(region => !/^[a-z][a-z0-9-]*$/.test(region))) fail('请选择有效区域，首选区域排第一');
+      if (!regions.length || regions.length > MAX_CLOUD_RULE_REGIONS || regions.some(region => !/^[a-z][a-z0-9-]*$/.test(region))) fail('请选择有效的补机区域');
+      const allPrimaryRegions = profile.allPrimaryRegions === true;
+      const primaryRegionCount = allPrimaryRegions ? regions.length : profile.primaryRegionCount ?? 1;
+      if (!Number.isInteger(primaryRegionCount) || primaryRegionCount < 1 || primaryRegionCount > regions.length) fail('请至少选择一个首选区域');
       const spec = normalizeCloudSpec(account.provider, profile.spec, deps.encrypt, priorProfiles.get(account.id)?.spec);
       const regionOverrides = {};
       for (const region of regions) {
@@ -361,15 +369,16 @@ export function createCloudService(deps) {
           regionOverrides[region] = fields;
         }
       }
-      for (const region of regions.slice(1)) {
-        if (account.provider === 'aws' && !regionOverrides[region]?.image) fail('请给 AWS 备用区域 ' + region + ' 选择该区域的 AMI');
-        if (account.provider === 'azure' && !regionOverrides[region]?.network) fail('请给 Azure 备用区域 ' + region + ' 选择该区域的子网');
+      for (const [index, region] of regions.slice(1).entries()) {
+        const tier = index + 1 < primaryRegionCount ? '首选区域' : '备用区域';
+        if (account.provider === 'aws' && !regionOverrides[region]?.image) fail('请给 AWS ' + tier + ' ' + region + ' 选择该区域的 AMI');
+        if (account.provider === 'azure' && !regionOverrides[region]?.network) fail('请给 Azure ' + tier + ' ' + region + ' 选择该区域的子网');
       }
       const monthlyPrice = Number(profile.monthlyPrice || 0);
       if (!Number.isFinite(monthlyPrice) || monthlyPrice < 0 || monthlyPrice > 100000) fail('月费估值格式不正确');
       const role = profile.role ?? priorProfiles.get(account.id)?.role ?? (index === 0 ? 'primary' : 'backup');
       if (grouped && !['primary', 'backup'].includes(role)) fail('请选择首选或备用账号组');
-      return { accountId: account.id, regions, spec, regionOverrides, monthlyPrice, ...(grouped ? { role } : {}),
+      return { accountId: account.id, regions, primaryRegionCount, allPrimaryRegions, spec, regionOverrides, monthlyPrice, ...(grouped ? { role } : {}),
         ...(inheritFrom ? { inheritFrom } : {}) };
     });
     if (grouped) profiles.sort((a, b) => Number(a.role === 'backup') - Number(b.role === 'backup'));
@@ -442,6 +451,31 @@ export function createCloudService(deps) {
     const available = addresses.size ? availableIpAddresses(state, addresses, deps.currentProtection(state), now()) : addresses;
     return { state, pools, candidates, available };
   }
+
+  function creationRegions(rule, profile, time) {
+    const primary = profile.regions.slice(0, cloudPrimaryRegionCount(profile));
+    const primaryBlocks = primary.map(region => creationRouteBlock(rule, profile.accountId, region, time));
+    const fallback = primary.length > 0 && primaryBlocks.every(regionUnavailable);
+    const candidates = fallback ? profile.regions.slice(primary.length) : primary;
+    const fallbackReason = fallback ? primary.slice(0, 3).map((region, index) => region + ' · ' + primaryBlocks[index].message).join('；') : '';
+    return {
+      eligible: candidates.filter(region => !regionUnavailable(creationRouteBlock(rule, profile.accountId, region, time))),
+      ready: candidates.filter(region => !creationRouteBlock(rule, profile.accountId, region, time)),
+      fallbackReason: fallback && primary.length > 3 ? '全部 ' + primary.length + ' 个首选区域暂不可创建。' + fallbackReason : fallbackReason
+    };
+  }
+
+  function leastUsedRegion(profile, regions, time) {
+    if (regions.length < 2) return regions[0];
+    const usage = new Map(store.accountRegions(profile.accountId, time - 7 * DAY).map(row => [row.region, row]));
+    const unused = { total: 0, lastUsed: 0 };
+    return regions.reduce((best, region) => {
+      const left = usage.get(region) || unused;
+      const right = usage.get(best) || unused;
+      return left.total < right.total || left.total === right.total && left.lastUsed < right.lastUsed ? region : best;
+    });
+  }
+
   function preview(rule, inventory = inventoryFor([rule]), accountSnapshots = new Map(), existingToVerify = 0, includeRoutes = true) {
     const { state, pools, candidates, available: free } = inventory;
     const pool = pools.get(rule.poolId);
@@ -525,7 +559,9 @@ export function createCloudService(deps) {
         repairAction: cloudRepairAction(account?.provider, rule.family, rule.repair, 0, rule.rotationLimit) };
     });
     const routeAt = now();
-    const hasRoute = (route, index) => route.usable && Boolean(firstCreationRegion(rule, rule.profiles[index], routeAt));
+    const regionPlans = rule.profiles.map(profile => creationRegions(rule, profile, routeAt));
+    const hasRoute = (route, index) => route.usable && regionPlans[index].eligible.length > 0;
+    const hasReadyRoute = (route, index) => route.usable && regionPlans[index].ready.length > 0;
     const target = rule.target * (perAccount ? primaryCount : 1);
     let available = isMachineTarget ? readyAddresses.size : availableAddresses.size;
     let shortage = Math.max(0, target - available - pending - existingToVerify);
@@ -556,18 +592,7 @@ export function createCloudService(deps) {
       shortage = Math.max(0, primaryShortage - Math.min(blockedShortage, backupAvailable + backupPending) - existingToVerify);
       available = primaryAvailable + Math.min(blockedTarget, backupAvailable);
     }
-    const routes = includeRoutes ? accountRoutes.flatMap((route, index) => {
-      const profile = rule.profiles[index];
-      const regions = grouped && includeRoutes === 'schedule'
-        ? [route.usable && firstCreationRegion(rule, profile, routeAt)].filter(Boolean)
-        : profile.regions;
-      return regions.map(region => {
-        const blocked = creationRouteBlock(rule, route.accountId, region, routeAt);
-        return { ...route, region, usable: route.usable && !blocked, ...(blocked ? { blocked } : {}),
-          ...(rule.bundleId ? { bundleId: rule.bundleId, image: profile.regionOverrides?.[region]?.image || profile.spec.image, period: profile.spec.period } : {}) };
-      });
-    }) : [];
-    const canStart = accountRoutes.some((route, index) => hasRoute(route, index)
+    const canStart = accountRoutes.some((route, index) => hasReadyRoute(route, index)
       && (!perAccount || (route.role === 'primary' ? route.needsInstances : backupRoom > 0)));
     const blockedRoutes = !canStart && shortage ? accountRoutes.map((route, index) => {
       if (perAccount && (route.role === 'primary' ? !route.needsInstances : backupRoom <= 0)) return '';
@@ -579,7 +604,27 @@ export function createCloudService(deps) {
       : !shortage ? '' : remainingToday <= 0 ? '已达每日创建上限'
       : canStart ? '' : unique(blockedRoutes).join(' · ') || '等待可用的补机账号';
     const startLimit = reason || syncing || existingToVerify || waitingForSynced ? 0 : Math.max(0, Math.min(shortage, parallel - pending, remainingToday));
-    const firstRoute = !grouped && startLimit ? routes.findIndex(route => route.usable && !locks.has(route.accountId)) : -1;
+    const primaryRouteAvailable = grouped && !perAccount && accountRoutes.some((route, index) => route.role === 'primary' && hasRoute(route, index));
+    const routes = includeRoutes ? accountRoutes.flatMap((route, index) => {
+      const profile = rule.profiles[index];
+      const canQueue = startLimit > 0 && route.usable && !locks.has(route.accountId) && !route.creating
+        && (perAccount ? (route.role === 'primary' ? route.needsInstances : backupRoom > 0) : !primaryRouteAvailable || route.role === 'primary');
+      const { ready, fallbackReason } = regionPlans[index];
+      const selectedRegion = canQueue ? leastUsedRegion(profile, ready, routeAt) : undefined;
+      const regions = includeRoutes === 'schedule' ? (selectedRegion ? [selectedRegion] : []) : profile.regions;
+      const primaryRegions = new Set(profile.regions.slice(0, cloudPrimaryRegionCount(profile)));
+      return regions.map(region => {
+        const blocked = creationRouteBlock(rule, route.accountId, region, routeAt);
+        const primaryRegion = primaryRegions.has(region);
+        const waitingForPrimary = !primaryRegion && !fallbackReason;
+        return { ...route, region, usable: route.usable && !blocked && !waitingForPrimary, primaryRegion,
+          ...(waitingForPrimary ? { waitingForPrimary } : {}),
+          ...(!primaryRegion && fallbackReason && region === selectedRegion ? { fallbackReason } : {}),
+          selectedRegion: region === selectedRegion, ...(blocked ? { blocked } : {}),
+          ...(rule.bundleId ? { bundleId: rule.bundleId, image: profile.regionOverrides?.[region]?.image || profile.spec.image, period: profile.spec.period } : {}) };
+      });
+    }) : [];
+    const firstRoute = !grouped && startLimit ? routes.findIndex(route => route.selectedRegion) : -1;
     const selectedRoutes = grouped && includeRoutes ? groupedCreationRoutes(routes, startLimit, rule.monthlyBudget, reservedMonthly,
       perAccount ? backupRoom : null) : firstRoute >= 0 ? [firstRoute] : [];
     return { revision: rule.revision, poolName: pool?.name || '', target, available, pending, shortage, probes, attempts, routes, reason, existingToVerify, waitingForSynced, syncing,
@@ -598,7 +643,7 @@ export function createCloudService(deps) {
     if (!limit) return [];
     const byAccount = new Map();
     routes.forEach((route, index) => {
-      if (route.usable && !byAccount.has(route.accountId)) byAccount.set(route.accountId, { ...route, index });
+      if (route.selectedRegion) byAccount.set(route.accountId, { ...route, index });
     });
     const accounts = [...byAccount.values()];
     const primary = accounts.filter(route => route.role === 'primary' && (backupRoom === null || route.needsInstances));
@@ -806,7 +851,7 @@ export function createCloudService(deps) {
       cancelUnsubmittedCreation(vm, rule, '备用机数量已达标，已取消尚未提交的创建');
       return false;
     }
-    if (vm.region !== firstCreationRegion(rule, profile, now())) {
+    if (!creationRegions(rule, profile, now()).ready.includes(vm.region)) {
       store.transaction(() => {
         cancelUnsubmittedCreation(vm, rule, '区域优先顺序已重新评估，按当前可用区域重新排队');
         store.save('rules', { ...rule, due: now() });
@@ -1165,8 +1210,10 @@ export function createCloudService(deps) {
     if (vm.operation.automatic && isAutomaticCreation(vm) && !vm.verifiedAt && !vm.assetId) {
       const current = store.get('rules', vm.ruleId);
       if (current?.enabled && current.revision === vm.operation.ruleRevision) {
-        const routeCooldowns = !vm.ruleRevision || vm.ruleRevision === current.revision
-          ? coolCreationRoute(current, vm, '该地区的新实例未通过首次验收', 5, 'verification') : current.routeCooldowns;
+        const detail = vm.operation.provisioningFailed ? '上一台实例未获所需公网地址' : '上一台实例的公网地址未通过验收';
+        const routeCooldowns = (!vm.ruleRevision || vm.ruleRevision === current.revision)
+          && !regionUnavailable(creationRouteBlock(current, vm.accountId, vm.region, now()))
+          ? coolCreationRoute(current, vm, detail + '，稍后重试该区域', VERIFICATION_RETRY_DELAY / MINUTE, 'verification') : current.routeCooldowns;
         store.save('rules', { ...current, routeCooldowns, due: now() });
       }
     }
@@ -1814,14 +1861,16 @@ export function createCloudService(deps) {
       store.transaction(() => {
         store.save('rules', { ...rule, due: now() + (plan.reason ? 30 : 10) * SECOND, message: plan.reason });
         for (const index of plan.selectedRoutes) {
-          const { accountId, region } = routes[index];
+          const { accountId, region, primaryRegion, fallbackReason } = routes[index];
           const profile = rule.profiles.find(item => item.accountId === accountId);
           const account = get('accounts', accountId);
           const vm = newInstance(account, { ...profile.spec, ...profile.regionOverrides?.[region] }, region, rule);
           accountSnapshots.delete(accountId);
           store.save('instances', { ...vm, routeIndex: index, monthlyPrice: profile.monthlyPrice || 0 });
-          if (profile.role === 'backup' || region !== profile.regions[0] || !grouped && profile !== rule.profiles[0]) {
-            event('success', '正在使用备用账号或备用区域补机', { rule, account, vm, notify: true, dedupe: account.id + ':' + region });
+          if (!primaryRegion) {
+            event('success', '已排队使用备用区域补机。' + fallbackReason, { rule, account, vm, notify: true, dedupe: account.id + ':' + region });
+          } else if (profile.role === 'backup' || !grouped && profile !== rule.profiles[0]) {
+            event('success', '已排队使用备用账号补机', { rule, account, vm, notify: true, dedupe: account.id + ':' + region });
           }
         }
       });
@@ -1916,9 +1965,9 @@ export function createCloudService(deps) {
       return locked(vm.accountId, () => step(vm)).catch(() => deps.log?.('自动补机调度失败'))
         .finally(() => activeJobs.delete(vm.id));
     });
-    if (now() - lastPrune >= DAY) {
+    if (now() - lastPrune >= 60 * MINUTE) {
       const time = now();
-      store.prune(time - 90 * DAY, time - DAY, time - EVENT_DEDUPE_WINDOW);
+      store.prune(time - HISTORY_RETENTION_DAYS * DAY, time - DAY, time - EVENT_DEDUPE_WINDOW);
       lastPrune = time;
     }
     const notices = deliverNotifications();
@@ -2345,7 +2394,8 @@ export function createCloudService(deps) {
             return { id: item.id, name: item.name, family: item.family, phase: item.phase, enabled: item.enabled,
               target: plan.target, message: item.message, accountCount: item.profiles.length,
               ...(plan.primaryCount !== undefined ? { primaryCount: plan.primaryCount, backupCount: plan.backupCount } : {}),
-              regions: item.profiles.map(profile => profile.regions[0] + (profile.regions.length > 1 ? ` +${profile.regions.length - 1}` : '')).join(' / '),
+              regions: item.profiles.map(profile => profile.allPrimaryRegions ? `全部首选 · ${profile.regions.length} 个`
+                : profile.regions[0] + (profile.regions.length > 1 ? ` +${profile.regions.length - 1}` : '')).join(' / '),
               plan: { poolName: plan.poolName, reason: plan.reason, available: plan.available, pending: plan.pending, waitingForSynced: plan.waitingForSynced,
                 targetMode: plan.targetMode, active: plan.active } };
           }

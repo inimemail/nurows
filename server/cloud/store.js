@@ -107,6 +107,13 @@ export function createCloudStore(db) {
     accountCounts: id => sql(`SELECT count(*) AS total,
       count(*) FILTER (WHERE json_extract(body,'$.managed')=1) AS managed FROM cloud_instances
       WHERE account_id=? AND phase NOT IN (${instanceTerminal})`).get(id),
+    accountRegions: (id, recent) => sql(`SELECT json_extract(body,'$.region') AS region, max(created) AS lastUsed,
+      count(*) FILTER (WHERE phase NOT IN (${instanceTerminal},'deleting','unhealthy')
+        AND coalesce(json_extract(body,'$.operation.kind'),'') <> 'delete'
+        AND (json_extract(body,'$.status') IN ('running','provisioning')
+          OR phase IN ('creating','provisioning','awaiting_verification','initializing','verifying','rotating')
+          OR (phase='uncertain' AND json_extract(body,'$.submitted')=1 AND json_extract(body,'$.verifiedAt') IS NULL))) AS total
+      FROM cloud_instances WHERE account_id=? AND (created>=? OR phase NOT IN (${instanceTerminal})) GROUP BY region`).all(id, recent),
     accountChoices: () => sql(`SELECT id,provider,json_extract(body,'$.name') AS name,
       json_extract(body,'$.enabled') AS enabled, json_extract(body,'$.proxyId') AS proxyId FROM cloud_accounts ORDER BY created DESC`).all(),
     ruleChoices: () => sql(`SELECT id,json_extract(body,'$.name') AS name,

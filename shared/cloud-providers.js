@@ -5,23 +5,29 @@ export const MAX_CLOUD_RULE_REGIONS = 500;
 export const DEFAULT_CLOUD_CHECK_INTERVAL = 60;
 export const DEFAULT_LINODE_RULE_TARGET = 4;
 
-export function cloudProfileWithRegions(profile, regions, provider) {
+export const cloudPrimaryRegionCount = profile => profile.allPrimaryRegions
+  ? profile.regions.length : profile.primaryRegionCount ?? Math.min(1, profile.regions.length);
+
+export function cloudProfileWithRegions(profile, regions, provider, selection) {
   const [previousPrimary, ...previousBackups] = profile.regions;
   const [primary] = regions;
   const promoted = primary !== previousPrimary && previousBackups.includes(primary);
-  if (promoted) {
+  if (promoted && !selection) {
     regions = [primary, ...previousBackups.map(region => region === primary ? previousPrimary : region)];
   }
   const regionOverrides = Object.fromEntries(Object.entries(profile.regionOverrides || {}).filter(([region]) => regions.slice(1).includes(region)));
-  if (primary === previousPrimary) return { regions, regionOverrides };
+  const updated = { ...selection, regions, regionOverrides };
+  if (primary === previousPrimary) return updated;
 
   const fields = provider === 'tencent' ? ['image'] : ['size', 'image', 'imageSource', 'network', 'subnet', 'firewall', 'keyName'];
-  if (promoted) {
+  if (regions.includes(previousPrimary)) {
     regionOverrides[previousPrimary] = Object.fromEntries(fields.map(field => [field, profile.spec[field]]).filter(([, value]) => value));
   }
   const resetFields = provider === 'tencent' ? [] : fields.filter(field => provider !== 'linode' || !['size', 'image'].includes(field));
-  const spec = { ...profile.spec, ...Object.fromEntries(resetFields.map(field => [field, ''])), ...profile.regionOverrides?.[primary] };
-  return { regions, regionOverrides, spec };
+  const spec = { ...profile.spec, ...Object.fromEntries(resetFields.map(field => [field, ''])),
+    ...(promoted && selection ? { size: profile.spec.size, image: provider === 'aws' ? '' : profile.spec.image } : {}),
+    ...profile.regionOverrides?.[primary] };
+  return { ...updated, spec };
 }
 
 // Shared launch settings never include account credentials or account-owned network resources.
@@ -51,7 +57,8 @@ export function cloudProfileWithDefaults(profile, source) {
     }
     if (Object.keys(override).length) regionOverrides[region] = override;
   }
-  return { ...profile, regions, monthlyPrice: source.monthlyPrice, spec, regionOverrides };
+  return { ...profile, regions, primaryRegionCount: cloudPrimaryRegionCount({ ...source, regions }),
+    allPrimaryRegions: source.allPrimaryRegions === true, monthlyPrice: source.monthlyPrice, spec, regionOverrides };
 }
 
 export const CLOUD_NETWORK = {

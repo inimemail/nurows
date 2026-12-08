@@ -538,17 +538,22 @@ test('GCP exposes asynchronous insert errors and rejects a partial inventory', a
 });
 
 test('Linode selector respects region capacity, regional pricing and image availability', async () => {
-  const provider = createCloudProvider('linode', {}, '', async (url, request) => {
+  const provider = createCloudProvider('linode', { token: 'fixture' }, '', async (url, request) => {
     const path = new URL(url).pathname;
     if (path === '/v4/regions/availability') {
       assert.deepEqual(JSON.parse(request.headers['X-Filter']), { plan: 'g6-nanode-1' });
       return response({ data: [{ region: 'sg-sin-2', plan: 'g6-nanode-1', available: true }, { region: 'jp-tyo-3', plan: 'g6-nanode-1', available: false }], pages: 1 });
     }
     if (path.endsWith('/availability')) return response([{ plan: 'g6-nanode-1', available: true }, { plan: 'g6-standard-1', available: false }]);
+    if (path.endsWith('/images')) assert.deepEqual(JSON.parse(request.headers['X-Filter']), { is_public: true });
     const data = path.endsWith('/regions') ? [{ id: 'sg-sin-2', label: 'Singapore 2' }, { id: 'jp-tyo-3', label: 'Tokyo' }, { id: 'us-east', label: 'Newark' }]
       : path.endsWith('/types') ? [{ id: 'g6-nanode-1', label: 'Nanode', price: { monthly: 5 }, region_prices: [{ id: 'sg-sin-2', monthly: 6, hourly: 0.009 }] }, { id: 'g6-standard-1', label: 'Standard' }]
-      : [{ id: 'linode/debian12', status: 'available' }, { id: 'linode/old', deprecated: true },
-        { id: 'private/22', regions: [{ region: 'us-east', status: 'available' }] }];
+      : [{ id: 'linode/debian12', label: 'Debian 12', is_public: true, status: 'available' },
+        { id: 'linode/old', is_public: true, deprecated: true },
+        { id: 'linode/regional', is_public: true, regions: [{ region: 'us-east', status: 'available' }] },
+        { id: 'private/22', label: 'nr-fixture – Debian 12 Disk', is_public: false, type: 'automatic', status: 'available',
+          regions: [{ region: 'sg-sin-2', status: 'available' }] },
+        { id: 'private/23', label: 'Custom image', is_public: false, type: 'manual', status: 'available' }];
     return response({ data, pages: 1 });
   });
   const catalog = await provider.catalogs('sg-sin-2');

@@ -10,26 +10,34 @@ import { createProxySocket } from '../server/proxy-socket.js';
 const response = (value, status = 200) => new Response(value === undefined ? null : JSON.stringify(value), { status });
 const fixtureKey = 'ssh-ed25519 AAAA fixture';
 
-test('cloud transport retries a transient read within its original deadline and never replays a write', async () => {
+test('cloud transport gives a retry its own deadline and submits a write once', async t => {
   const url = 'https://api.linode.com/v4/linode/instances/10';
   const reset = () => new TypeError('fetch failed', { cause: Object.assign(new Error('fixture'), { code: 'ECONNRESET' }) });
-  const signals = [];
+  const deadlines = [];
+  const controllers = [];
+  t.mock.method(AbortSignal, 'timeout', ms => {
+    deadlines.push(ms);
+    const controller = new AbortController();
+    controllers.push(controller);
+    return controller.signal;
+  });
   const read = await cloudRequest(url, { fetchImpl: async (_url, options) => {
-    signals.push(options.signal);
-    if (signals.length === 1) {
-      return new Response(new ReadableStream({ start(controller) { controller.error(reset()); } }));
+    if (controllers.length === 1) {
+      controllers[0].abort(new DOMException('fixture timeout', 'TimeoutError'));
+      options.signal.throwIfAborted();
     }
+    assert.equal(options.signal.aborted, false);
     return response({ id: 10 });
   } });
   assert.deepEqual(read, { id: 10 });
-  assert.equal(signals.length, 2);
-  assert.notEqual(signals[0], signals[1]);
+  assert.deepEqual(deadlines, [60000, 60000]);
   let writes = 0;
   await assert.rejects(cloudRequest(url, { method: 'DELETE', fetchImpl: async () => {
     writes++;
     throw reset();
   } }), { kind: 'uncertain', transportFailure: true, message: '云 API 连接中断（ECONNRESET）' });
   assert.equal(writes, 1);
+  assert.deepEqual(deadlines, [60000, 60000, 60000]);
 });
 
 test('cloud transport reports safe DNS and TLS details without retrying permanent failures', async () => {
@@ -537,7 +545,7 @@ test('Linode selector respects region capacity, regional pricing and image avail
       return response({ data: [{ region: 'sg-sin-2', plan: 'g6-nanode-1', available: true }, { region: 'jp-tyo-3', plan: 'g6-nanode-1', available: false }], pages: 1 });
     }
     if (path.endsWith('/availability')) return response([{ plan: 'g6-nanode-1', available: true }, { plan: 'g6-standard-1', available: false }]);
-    const data = path.endsWith('/regions') ? [{ id: 'sg-sin-2', label: 'Singapore 2' }, { id: 'jp-tyo-3', label: 'Tokyo' }]
+    const data = path.endsWith('/regions') ? [{ id: 'sg-sin-2', label: 'Singapore 2' }, { id: 'jp-tyo-3', label: 'Tokyo' }, { id: 'us-east', label: 'Newark' }]
       : path.endsWith('/types') ? [{ id: 'g6-nanode-1', label: 'Nanode', price: { monthly: 5 }, region_prices: [{ id: 'sg-sin-2', monthly: 6, hourly: 0.009 }] }, { id: 'g6-standard-1', label: 'Standard' }]
       : [{ id: 'linode/debian12', status: 'available' }, { id: 'linode/old', deprecated: true },
         { id: 'private/22', regions: [{ region: 'us-east', status: 'available' }] }];
@@ -548,5 +556,6 @@ test('Linode selector respects region capacity, regional pricing and image avail
   assert.deepEqual(catalog.sizes[0].price, { monthly: 6, hourly: 0.009 });
   assert.deepEqual(catalog.images.map(item => item.id), ['linode/debian12']);
   const { regions } = await provider.catalogs('', { instanceType: 'g6-nanode-1' });
-  assert.deepEqual(regions.map(item => [item.id, item.disabled === true]), [['sg-sin-2', false], ['jp-tyo-3', true]]);
+  assert.deepEqual(regions.map(item => [item.id, item.disabled === true]), [['sg-sin-2', false], ['jp-tyo-3', true], ['us-east', false]]);
+  assert.equal(regions[2].detail, '当前机型库存待核实');
 });

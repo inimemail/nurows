@@ -118,6 +118,9 @@ export function createCloudStore(db) {
       json_extract(body,'$.lastPooledAddress') AS lastPooledAddress, json_extract(body,'$.monitoring') AS monitoring,
       json_extract(body,'$.operation.kind') AS operationKind,
       json_extract(body,'$.operation.automatic') AS automaticOperation,
+      (json_extract(body,'$.operation.kind')='delete'
+        AND (json_extract(body,'$.operation.cancelingCreation')=1
+          OR (coalesce(json_extract(body,'$.remoteId'),'')='' AND json_extract(body,'$.submitted')=1))) AS cancelingCreation,
       json_extract(body,'$.monthlyPrice') AS monthlyPrice FROM cloud_instances
       WHERE rule_id=? AND phase NOT IN (${instanceTerminal})`).all(id),
     syncedCandidates: accountIds => accountIds.length ? sql(`SELECT body FROM cloud_instances
@@ -136,7 +139,7 @@ export function createCloudStore(db) {
       return decode(sql(`SELECT account.body FROM cloud_accounts AS account
         WHERE json_extract(account.body,'$.enabled')=1 AND account.due<=? ${excluded}
         AND account.phase NOT IN ('bad_credentials','permission','billing','restricted')
-        AND (account.phase IN ('limited','error','proxy_error','api_unavailable') OR json_array_length(account.body,'$.botIds')>0 OR EXISTS (
+        AND (account.phase IN ('limited','error','proxy_error','api_unavailable','clock_error') OR json_array_length(account.body,'$.botIds')>0 OR EXISTS (
           SELECT 1 FROM cloud_rules AS rule, json_each(rule.body,'$.profiles') AS profile
           WHERE rule.phase='online' AND json_extract(profile.value,'$.accountId')=account.id
         )) ORDER BY account.due LIMIT 1`).get(now, ...busy));

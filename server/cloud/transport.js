@@ -3,6 +3,8 @@ import https from 'node:https';
 import tls from 'node:tls';
 import { Readable } from 'node:stream';
 
+export const CLOUD_REQUEST_TIMEOUT = 60000;
+
 export class CloudProxyConnectionError extends Error {
   constructor(cause) {
     super('无法通过所选代理建立云 API 连接', { cause });
@@ -13,7 +15,7 @@ export class CloudProxyConnectionError extends Error {
 // REST and EC2 both use per-account agents, independent of global proxy and TLS defaults.
 export function createCloudTransport(connect) {
   const agent = new https.Agent({
-    keepAlive: true, maxSockets: 8, maxFreeSockets: 2, timeout: 15000, rejectUnauthorized: true, autoSelectFamily: true
+    keepAlive: true, maxSockets: 8, maxFreeSockets: 2, timeout: CLOUD_REQUEST_TIMEOUT, rejectUnauthorized: true, autoSelectFamily: true
   });
   const httpAgent = new http.Agent();
   httpAgent.createConnection = (_options, callback) => callback(new CloudProxyConnectionError());
@@ -32,14 +34,14 @@ export function createCloudTransport(connect) {
           callback(new CloudProxyConnectionError(error));
         } else callback(null, secured);
       };
-      const timer = setTimeout(() => finish(Object.assign(new Error('Proxy connection timed out'), { code: 'ETIMEDOUT' })), 6000);
+      const timer = setTimeout(() => finish(Object.assign(new Error('Proxy connection timed out'), { code: 'ETIMEDOUT' })), CLOUD_REQUEST_TIMEOUT);
       timer.unref();
       pending.add(finish);
       if (disposed) {
         finish(new Error('Cloud transport closed'));
         return;
       }
-      Promise.resolve().then(() => connect(options.host, Number(options.port) || 443)).then(socket => {
+      Promise.resolve().then(() => connect(options.host, Number(options.port) || 443, CLOUD_REQUEST_TIMEOUT)).then(socket => {
         if (complete) { socket.destroy(); return; }
         try {
           secured = tls.connect({ socket, servername: options.servername || options.host, rejectUnauthorized: true });

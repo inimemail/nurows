@@ -6,7 +6,7 @@ import Database from 'better-sqlite3';
 import { createCloudService } from '../server/cloud/service.js';
 import { CloudError, createCloudProvider } from '../server/cloud/providers.js';
 import { retireCloudPoolAddress, retireCloudPoolAddresses } from '../server/orchestration.js';
-import { cloudInstanceActionReason, cloudRepairAction } from '../shared/cloud-providers.js';
+import { cloudInstanceActionReason, cloudProfileWithRegions, cloudRepairAction } from '../shared/cloud-providers.js';
 
 function fixture(t) {
   const db = new Database(':memory:');
@@ -37,6 +37,7 @@ function fixture(t) {
         const outcome = outcomes.get(spec.region);
         if (outcome === 'capacity') throw new CloudError(400, 'insufficient-capacity');
         if (outcome === 'limited') throw new CloudError(429, 'rate limit exceeded');
+        if (outcome === 'timeout') throw new CloudError(0, 'request_timeout', '', 'ETIMEDOUT');
         const remoteId = 'vm-' + serial;
         const vm = { remoteId, resourceIdentity: remoteId, name, region: spec.region, status: 'running', addresses: ['178.128.12.' + serial++, '2001:4860::8888'] };
         instances.set(remoteId, vm);
@@ -46,6 +47,7 @@ function fixture(t) {
       list: async region => {
         const pending = delays.get('sync:' + credentials.token);
         if (pending) await pending;
+        if (outcomes.get('list:' + region) === 'timeout') throw new CloudError(0, 'request_timeout', '', 'ETIMEDOUT');
         return [...instances.values()].filter(vm => (!region || vm.region === region) && outcomes.get('list:' + vm.remoteId) !== 'omitted');
       },
       get: async vm => {
@@ -933,15 +935,48 @@ test('pausing a rule discards probe reports from its previous run', async t => {
   assert.equal(f.state.ipAssets.length, 0);
 });
 
-test('saving a changed rule removes old queued creation settings before enabling it again', async t => {
+test('saving a running rule cancels in-flight preflight and applies the inherited primary region', async t => {
   const f = fixture(t);
-  f.cloud.store.save('instances', { id: 'old-queued', provider: 'linode', accountId: f.account.id, ruleId: f.rule.id,
-    phase: 'creating', status: 'unknown', managed: true, due: f.deps.now(), created: f.deps.now(), addresses: [],
-    region: 'sg-sin-2', name: 'old-queued', spec: f.rule.profiles[0].spec });
-  f.cloud.saveRule({ ...f.rule, profiles: [{ ...f.rule.profiles[0], regions: ['jp-tyo-3'] }] }, f.rule.id);
-  assert.equal(f.cloud.inspect('old-queued').phase, 'failed');
-  f.enable(); await f.advance();
-  assert.deepEqual(f.actions.map(([kind, region]) => [kind, region]), [['create', 'jp-tyo-3']]);
+  const backup = f.cloud.saveAccount({ provider: 'linode', name: '备用账号', credentials: { token: 'backup' } });
+  const primary = { ...f.rule.profiles[0], role: 'primary' };
+  const secondary = { ...primary, accountId: backup.id, role: 'backup', regions: ['us-ord'] };
+  f.cloud.saveRule({ ...f.rule, profiles: [primary, secondary], parallel: '' }, f.rule.id);
+  const preflight = Promise.withResolvers();
+  f.delays.set('preflight:sg-sin-2', preflight.promise);
+  f.enable();
+  const tick = f.advance();
+  const [old] = f.vms();
+  const saved = f.cloud.saveRule({ ...f.rule, enabled: false, parallel: '', profiles: [
+    { ...primary, regions: ['jp-tyo-3'] }, { ...secondary, role: 'primary', inheritFrom: primary.accountId }
+  ] }, f.rule.id);
+  preflight.resolve();
+  await tick;
+  assert.equal(saved.enabled, true);
+  assert.deepEqual(saved.profiles.map(profile => profile.regions), [['jp-tyo-3'], ['jp-tyo-3']]);
+  assert.equal(f.cloud.inspect(old.id).phase, 'failed');
+  await f.advance();
+  assert.deepEqual(f.actions.map(([kind, region]) => [kind, region]), [['create', 'jp-tyo-3'], ['create', 'jp-tyo-3']]);
+  assert.equal(f.cloud.preview(f.rule.id).target, 2);
+});
+
+test('the outcome of a submitted order cannot cool routes in the newly saved rule', async t => {
+  const f = fixture(t);
+  const profile = { ...f.rule.profiles[0], role: 'primary' };
+  f.cloud.saveRule({ ...f.rule, profiles: [profile] }, f.rule.id);
+  const pending = Promise.withResolvers();
+  f.delays.set('sg-sin-2', pending.promise);
+  f.outcomes.set('sg-sin-2', 'capacity');
+  f.enable();
+  const tick = f.advance();
+  const [old] = f.vms();
+  assert.equal(old.creationUnconfirmed, true);
+  f.cloud.saveRule({ ...f.rule, profiles: [{ ...profile, regions: ['jp-tyo-3', 'sg-sin-2'] }] }, f.rule.id);
+  pending.resolve();
+  await tick;
+  assert.equal(f.cloud.inspect(old.id).phase, 'failed');
+  assert.ok(f.cloud.preview(f.rule.id).routes.every(route => route.usable));
+  await f.advance();
+  assert.deepEqual(f.actions.map(([, region]) => region), ['sg-sin-2', 'jp-tyo-3']);
 });
 
 test('sync leaves the rule choice open when more than one pool matches an instance', async t => {
@@ -1005,7 +1040,7 @@ test('a timed-out creation keeps checking after restart and while the rule is pa
   assert.equal(f.cloud.inspect(vm.id).phase, 'uncertain');
   f.instances.set(late.remoteId, late);
   const restarted = createCloudService(f.deps);
-  f.moveClock(299000); await restarted.tick();
+  f.moveClock(29000); await restarted.tick();
   assert.equal(restarted.inspect(vm.id).phase, 'uncertain');
   f.moveClock(1000); await restarted.tick(); await restarted.tick();
   assert.equal(restarted.inspect(vm.id).phase, 'awaiting_verification');
@@ -1013,20 +1048,25 @@ test('a timed-out creation keeps checking after restart and while the rule is pa
   assert.deepEqual(f.actions.map(([kind]) => kind), ['create']);
 });
 
-test('two complete negative lookups after the grace period release a lost automatic creation', async t => {
+test('a timed-out submission releases its slot after two negative lookups without marking the region unavailable', async t => {
   const f = fixture(t);
-  f.outcomes.set('sg-sin-2', 'lost');
+  f.cloud.store.save('rules', { ...f.rule, cursor: 1, routeCooldowns: {
+    [f.account.id + ':sg-sin-2']: { message: '两次复核均未找到原创建请求的实例', until: f.deps.now() + 600000 }
+  } });
+  f.outcomes.set('sg-sin-2', 'timeout');
   f.enable(); await f.advance();
   const vm = f.vms()[0];
-  f.instances.clear();
-  await f.advance(600000);
+  assert.match(vm.message, /超时.*ETIMEDOUT/);
+  await f.advance(300000);
   assert.equal(f.cloud.inspect(vm.id).phase, 'uncertain');
   assert.equal(f.cloud.preview(f.rule.id).pending, 1);
-  await f.advance(300000);
+  await f.advance(30000);
   assert.equal(f.cloud.inspect(vm.id).phase, 'failed');
   assert.equal(f.cloud.preview(f.rule.id).pending, 0);
+  assert.equal(f.cloud.preview(f.rule.id).routes.some(route => route.blocked), false);
+  f.outcomes.delete('sg-sin-2');
   await f.advance(10000);
-  assert.deepEqual(f.actions.map(([kind, region]) => [kind, region]), [['create', 'sg-sin-2'], ['create', 'jp-tyo-3']]);
+  assert.deepEqual(f.actions.map(([kind, region]) => [kind, region]), [['create', 'sg-sin-2'], ['create', 'sg-sin-2']]);
 });
 
 test('a cloud lookup failure cannot count as confirmation of a missing new instance', async t => {
@@ -1104,17 +1144,23 @@ test('a confirmed deletion clears an absent creation after the grace period and 
   f.enable(); await f.advance();
   const vm = f.vms()[0];
   f.instances.clear();
-  f.cloud.enable(f.rule.id, false);
   assert.equal(f.cloud.act([vm.id], 'delete')[0].ok, true);
+  assert.equal(f.cloud.preview(f.rule.id).pending, 1);
   await f.advance();
-  await f.advance(21000);
+  await f.advance(300000);
   assert.equal(f.cloud.inspect(vm.id).phase, 'deleting');
-  await f.advance(600000);
+  f.outcomes.set('list:sg-sin-2', 'timeout');
+  await f.advance(30000);
+  assert.match(f.cloud.inspect(vm.id).message, /ETIMEDOUT/);
+  f.outcomes.delete('list:sg-sin-2');
+  await f.advance(20000);
   assert.equal(f.cloud.inspect(vm.id).phase, 'deleting');
-  await f.advance(15000);
+  await f.advance(30000);
   assert.equal(f.cloud.inspect(vm.id).phase, 'deleted');
   assert.equal(f.vms().length, 0);
   assert.deepEqual(f.actions.map(([kind]) => kind), ['create']);
+  await f.advance();
+  assert.deepEqual(f.actions.map(([kind]) => kind), ['create', 'create']);
 });
 
 test('a paused rule allows deletion of an identified VM still in provisioning', async t => {
@@ -1141,6 +1187,35 @@ test('a definite region capacity error advances to the configured fallback regio
   f.enable(); await f.advance();
   await f.advance(11000);
   assert.deepEqual(f.actions.map(([, region]) => region), ['sg-sin-2', 'jp-tyo-3']);
+});
+
+test('a queued fallback yields to the preferred region if its cooldown expired before submission', async t => {
+  const f = fixture(t);
+  const preflight = Promise.withResolvers();
+  f.delays.set('preflight:jp-tyo-3', preflight.promise);
+  f.outcomes.set('sg-sin-2', 'capacity');
+  f.enable(); await f.advance();
+  const plan = f.cloud.preview(f.rule.id);
+  assert.equal(plan.routes[plan.selectedRoutes[0]].region, 'jp-tyo-3');
+  const queued = f.advance(11000);
+  f.outcomes.delete('sg-sin-2');
+  f.moveClock(300000);
+  preflight.resolve();
+  await queued;
+  await f.advance();
+  assert.deepEqual(f.actions.map(([, region]) => region), ['sg-sin-2', 'sg-sin-2']);
+});
+
+test('promoting a backup region preserves both regional configurations when the rule is saved', t => {
+  const f = fixture(t);
+  const [previous] = f.rule.profiles;
+  const profile = { ...previous, regionOverrides: { 'jp-tyo-3': { size: 'g6-standard-1', image: 'linode/ubuntu24.04' } } };
+  const change = cloudProfileWithRegions(profile, ['jp-tyo-3'], 'linode');
+  const saved = f.cloud.saveRule({ ...f.rule, profiles: [{ ...profile, ...change }] }, f.rule.id).profiles[0];
+  assert.deepEqual(saved.regions, ['jp-tyo-3', 'sg-sin-2']);
+  assert.equal(saved.spec.size, 'g6-standard-1');
+  assert.equal(saved.spec.image, 'linode/ubuntu24.04');
+  assert.deepEqual(saved.regionOverrides['sg-sin-2'], { size: previous.spec.size, image: previous.spec.image });
 });
 
 test('a rate-limited account skips its other regions and leaves another account available', async t => {
@@ -1249,7 +1324,7 @@ test('a creation limit pauses the account for five minutes, then the enabled rul
   await f.advance(1000);
   assert.equal(f.cloud.list('accounts', {}).items[0].phase, 'online');
   await f.advance(31000);
-  assert.deepEqual(f.actions.map(([, region]) => region), ['sg-sin-2', 'jp-tyo-3']);
+  assert.deepEqual(f.actions.map(([, region]) => region), ['sg-sin-2', 'sg-sin-2']);
 });
 
 test('an explicitly rate-limited delete waits for account recovery before retrying', async t => {
@@ -2004,7 +2079,7 @@ test('four accounts fill a shared four-instance target', async t => {
   assert.equal(f.actions.filter(([kind]) => kind === 'create').length, 4);
 });
 
-test('the configured monthly estimate blocks cloud creation and a rule edit requires new approval', async t => {
+test('the monthly estimate blocks creation until the running rule budget is updated', async t => {
   const f = fixture(t);
   const [profile] = f.rule.profiles;
   const before = f.cloud.saveRule({ ...f.rule, monthlyBudget: 4, profiles: [{ ...profile, monthlyPrice: 5 }] }, f.rule.id);
@@ -2014,9 +2089,8 @@ test('the configured monthly estimate blocks cloud creation and a rule edit requ
   const prior = f.cloud.preview(before.id);
   assert.match(prior.reason, /预算/);
   const updated = f.cloud.saveRule({ ...before, monthlyBudget: 10 }, before.id);
-  assert.equal(updated.enabled, false);
+  assert.equal(updated.enabled, true);
   assert.throws(() => f.cloud.enable(updated.id, true, prior.revision), /重新预演/);
-  f.cloud.enable(updated.id, true, f.cloud.preview(updated.id).revision);
   await f.advance();
   assert.equal(f.actions.length, 1);
 });

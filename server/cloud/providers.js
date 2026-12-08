@@ -1,15 +1,13 @@
 import { createSign } from 'node:crypto';
 import net from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
-import { CloudProxyConnectionError, createCloudTransport } from './transport.js';
+import { CloudProxyConnectionError, CLOUD_REQUEST_TIMEOUT, createCloudTransport } from './transport.js';
 import { createTencentCloudProvider } from './tencent.js';
 
 const enc = encodeURIComponent;
 const ARM = 'https://management.azure.com';
 const COMPUTE = 'https://compute.googleapis.com/compute/v1';
 const TOKEN = 'https://oauth2.googleapis.com/token';
-const CLOUD_REQUEST_TIMEOUT = 12000;
-const CLOUD_FIRST_READ_TIMEOUT = 7000;
 const TRANSIENT_HTTP = new Set([408, 500, 502, 503, 504]);
 const TRANSIENT_NETWORK = new Set(['EAI_AGAIN', 'ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_SOCKET']);
 const NETWORK_TIMEOUT = new Set(['ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT']);
@@ -82,15 +80,13 @@ export class CloudError extends Error {
 }
 
 async function boundedCloudRequest(request, allowRetry) {
-  const budget = AbortSignal.timeout(CLOUD_REQUEST_TIMEOUT);
-  const first = allowRetry ? AbortSignal.any([budget, AbortSignal.timeout(CLOUD_FIRST_READ_TIMEOUT)]) : budget;
+  if (!allowRetry) return request(AbortSignal.timeout(CLOUD_REQUEST_TIMEOUT));
   try {
-    return await request(first);
+    return await request(AbortSignal.timeout(CLOUD_REQUEST_TIMEOUT));
   } catch (error) {
-    if (!allowRetry || budget.aborted || !error?.retryable || error.retryAt !== undefined || error.retryAfterMs !== undefined) throw error;
-    try { await delay(200 + Math.floor(Math.random() * 201), undefined, { signal: budget }); }
-    catch (abort) { throw requestFailure(abort, budget); }
-    return request(budget);
+    if (!error?.retryable || error.retryAt !== undefined || error.retryAfterMs !== undefined) throw error;
+    await delay(200 + Math.floor(Math.random() * 201));
+    return request(AbortSignal.timeout(CLOUD_REQUEST_TIMEOUT));
   }
 }
 
@@ -107,12 +103,13 @@ function httpCloudError(response, data) {
 function requestFailure(error, signal) {
   const proxyError = error instanceof CloudProxyConnectionError ? error : error?.cause instanceof CloudProxyConnectionError ? error.cause : null;
   if (proxyError) {
-    const code = proxyError.cause?.code;
+    const cause = proxyError.cause;
+    const code = [cause, cause?.cause].some(item => item?.name === 'TimeoutError') ? 'ETIMEDOUT' : cause?.code;
     const wrapped = new CloudError(400, 'proxy_connect', '', code);
     wrapped.retryable = TRANSIENT_NETWORK.has(code) || NETWORK_TIMEOUT.has(code);
     return wrapped;
   }
-  const code = error?.cause?.code || error?.code;
+  const code = signal.aborted ? 'ETIMEDOUT' : error?.cause?.code || error?.code;
   if (signal.aborted || error?.name === 'TimeoutError' || NETWORK_TIMEOUT.has(code)) return new CloudError(0, 'request_timeout', '', code);
   if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') return new CloudError(0, 'dns_failed', '', code);
   if (TLS_ERRORS.has(code)) return new CloudError(0, 'tls_failed', '', code);
@@ -230,9 +227,13 @@ function linode(credentials, fetchImpl, dispatch) {
       if (!region) {
         const rows = await list('/regions');
         const availability = instanceType ? await list('/regions/availability', 'data', { 'X-Filter': JSON.stringify({ plan: instanceType }) }) : null;
-        const available = availability && new Set(availability.filter(item => item.plan === instanceType && item.available === true).map(item => item.region));
-        return { regions: rows.map(item => regionOption(item.id, item.label || item.id,
-          item.status === 'outage' ? '云商报告区域故障' : available && !available.has(item.id) ? '当前机型不可用' : '')) };
+        const stock = new Map((availability || []).filter(item => item.plan === instanceType).map(item => [item.region, item.available]));
+        return { regions: rows.map(item => {
+          const label = item.label || item.id;
+          if (item.status === 'outage') return regionOption(item.id, label, '云商报告区域故障');
+          if (stock.get(item.id) === false) return { ...regionOption(item.id, label, '当前机型不可用'), typeUnavailable: true };
+          return { id: item.id, label, ...(availability && stock.get(item.id) !== true ? { detail: '当前机型库存待核实' } : {}) };
+        }) };
       }
       const [sizes, images, availability] = await Promise.all([
         list('/linode/types'), list('/images'), request('/regions/' + enc(region) + '/availability').catch(error => optional(error, () => null))
@@ -717,7 +718,8 @@ function aws(credentials, defaultRegion, transport, dispatch) {
     if (!/^[a-z]{2}(?:-[a-z0-9]+)+-\d+$/.test(selected)) throw new CloudError(400);
     if (!clients.has(selected)) clients.set(selected, new sdk.EC2Client({
       region: selected, credentials, maxAttempts: 1, ignoreConfiguredEndpointUrls: true,
-      requestHandler: { httpsAgent: transport.agent, httpAgent: transport.httpAgent, connectionTimeout: CLOUD_REQUEST_TIMEOUT }
+      requestHandler: { httpsAgent: transport.agent, httpAgent: transport.httpAgent,
+        connectionTimeout: CLOUD_REQUEST_TIMEOUT, socketTimeout: CLOUD_REQUEST_TIMEOUT }
     }));
     beforeMutation?.();
     return boundedCloudRequest(async signal => {

@@ -5,6 +5,25 @@ export const MAX_CLOUD_RULE_REGIONS = 500;
 export const DEFAULT_CLOUD_CHECK_INTERVAL = 60;
 export const DEFAULT_LINODE_RULE_TARGET = 4;
 
+export function cloudProfileWithRegions(profile, regions, provider) {
+  const [previousPrimary, ...previousBackups] = profile.regions;
+  const [primary] = regions;
+  const promoted = primary !== previousPrimary && previousBackups.includes(primary);
+  if (promoted) {
+    regions = [primary, ...previousBackups.map(region => region === primary ? previousPrimary : region)];
+  }
+  const regionOverrides = Object.fromEntries(Object.entries(profile.regionOverrides || {}).filter(([region]) => regions.slice(1).includes(region)));
+  if (primary === previousPrimary) return { regions, regionOverrides };
+
+  const fields = provider === 'tencent' ? ['image'] : ['size', 'image', 'imageSource', 'network', 'subnet', 'firewall', 'keyName'];
+  if (promoted) {
+    regionOverrides[previousPrimary] = Object.fromEntries(fields.map(field => [field, profile.spec[field]]).filter(([, value]) => value));
+  }
+  const resetFields = provider === 'tencent' ? [] : fields.filter(field => provider !== 'linode' || !['size', 'image'].includes(field));
+  const spec = { ...profile.spec, ...Object.fromEntries(resetFields.map(field => [field, ''])), ...profile.regionOverrides?.[primary] };
+  return { regions, regionOverrides, spec };
+}
+
 // Shared launch settings never include account credentials or account-owned network resources.
 export function cloudProfileWithDefaults(profile, source) {
   if (!source) return profile;

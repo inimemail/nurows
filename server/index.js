@@ -351,7 +351,7 @@ function cloudIpProtection(state) {
 const cloudService = createCloudService({
   db: getSqliteDb(), readState: readCloudState, encrypt: encryptSecret, decrypt: decryptSecret,
   getProxy: id => cachedState?.proxies.find(proxy => proxy.id === id),
-  connectProxy: (proxy, host, port) => createProxySocket({ ...proxy, password: getStoredSecretValue(proxy) }, host, port, 8000),
+  connectProxy: (proxy, host, port, timeout) => createProxySocket({ ...proxy, password: getStoredSecretValue(proxy) }, host, port, timeout),
   readTarget: id => cachedState.probeTargets.find(target => target.id === id),
   readTargets: () => cachedState?.probeTargets,
   currentProtection: cloudIpProtection,

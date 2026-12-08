@@ -3,6 +3,7 @@ import { CalendarClock, Plus, Settings, Trash2, Copy, Pencil, MoreHorizontal, X,
 import { startPolling } from '../shared/polling.js';
 import { filterWorkspaceRecords } from '../shared/workspace-search.js';
 import { copyName } from './copy-name.js';
+import { recordsInDisplayOrder } from '../shared/orchestration-order.js';
 import { DEFAULT_RENEWAL_SETTINGS, RENEWAL_CURRENCIES, RENEWAL_PERIODS, beijingDate, renewalStatus, renewalAmount, sortRenewals, renewalIdentityIndex, renewalDuplicateField, renewalBotIds, renewalExtension } from '../shared/renewals.js';
 import './renewals.css';
 
@@ -62,6 +63,7 @@ export default function RenewalWorkspace({ state, search = '', api, onState, toa
   const identities = useMemo(() => editor ? renewalIdentityIndex(data.renewals, editor.id) : null, [data.renewals, editor?.id, Boolean(editor)]);
   const duplicate = editor ? renewalDuplicateField(editor, identities) : '';
   const botNames = useMemo(() => new Map(data.bots.map((bot) => [bot.id, bot.name])), [data.bots]);
+  const botChoices = useMemo(() => recordsInDisplayOrder(data.bots, state.telegramBotOrder), [data.bots, state.telegramBotOrder]);
   const notificationNames = (ids) => ids.map((id) => botNames.get(id) || '已删除的机器人').join('、') || '未选择';
   const pages = Math.max(1, Math.ceil(filtered.length / 50)), currentPage = Math.min(page, pages);
   const visible = filtered.slice((currentPage - 1) * 50, currentPage * 50);
@@ -114,10 +116,10 @@ export default function RenewalWorkspace({ state, search = '', api, onState, toa
     </Dialog> : null}
     {editor ? <Dialog title={editor.id ? '编辑续费记录' : '添加续费记录'} className="ops-editor-dialog renewal-dialog" onClose={() => !busy && setEditor(null)} footer={<><span /><div className="dialog-actions"><button className="ghost" disabled={busy} onClick={() => setEditor(null)}>取消</button><button className="primary" form="renewal-form" type="submit" disabled={busy || Boolean(duplicate)}>{busy ? '保存中...' : '保存'}</button></div></>}>
       <form id="renewal-form" className="ops-editor-grid" onSubmit={(event) => { event.preventDefault(); if (!duplicate) mutate(editor.id ? `/api/renewals/${encodeURIComponent(editor.id)}` : '/api/renewals', editor, editor.id ? 'PUT' : 'POST'); }}>
-        <RenewalEditor value={editor} bots={data.bots} duplicate={duplicate} notificationNames={notificationNames(renewalBotIds(editor, data.renewalSettings))} patch={(patch) => setEditor((prior) => ({ ...prior, ...patch }))} />
+        <RenewalEditor value={editor} bots={botChoices} duplicate={duplicate} notificationNames={notificationNames(renewalBotIds(editor, data.renewalSettings))} patch={(patch) => setEditor((prior) => ({ ...prior, ...patch }))} />
       </form>
     </Dialog> : null}
-    {settings ? <Dialog title="续费提醒设置" className="renewal-dialog" onClose={() => !busy && setSettings(null)} footer={<><span /><div className="dialog-actions"><button className="ghost" disabled={busy} onClick={() => setSettings(null)}>取消</button><button className="primary" type="submit" form="renewal-settings" disabled={busy}>{busy ? '保存中...' : '保存设置'}</button></div></>}><RenewalSettings value={settings} bots={data.bots} onChange={setSettings} onSave={(next) => mutate('/api/renewals/settings', next, 'PUT')} /></Dialog> : null}
+    {settings ? <Dialog title="续费提醒设置" className="renewal-dialog" onClose={() => !busy && setSettings(null)} footer={<><span /><div className="dialog-actions"><button className="ghost" disabled={busy} onClick={() => setSettings(null)}>取消</button><button className="primary" type="submit" form="renewal-settings" disabled={busy}>{busy ? '保存中...' : '保存设置'}</button></div></>}><RenewalSettings value={settings} bots={botChoices} onChange={setSettings} onSave={(next) => mutate('/api/renewals/settings', next, 'PUT')} /></Dialog> : null}
     {deletion ? <Dialog title={deletion.all ? '删除全部续费记录' : '删除续费记录'} onClose={() => !busy && setDeletion(null)} footer={<><span /><div className="dialog-actions"><button className="ghost" disabled={busy} onClick={() => setDeletion(null)}>取消</button><button className="primary danger-action" disabled={busy} onClick={() => mutate('/api/renewals/delete', { ...deletion, confirm: true })}>{busy ? '删除中...' : '确认删除'}</button></div></>}><p className="confirm-copy">将永久删除{deletion.all ? '全部' : '所选'} {deletion.count} 条续费记录及其提醒状态。{deletion.all ? '包含当前搜索或筛选中未显示的记录。' : ''}实际服务器、SSH 和守护任务不受影响。</p></Dialog> : null}
   </section>;
 }

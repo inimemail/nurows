@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import { transformSync } from 'esbuild';
+import * as listOrder from '../shared/orchestration-order.js';
 import * as renewals from '../shared/renewals.js';
 import * as searchHelpers from '../shared/workspace-search.js';
 import { copyName } from '../src/copy-name.js';
@@ -22,6 +23,7 @@ function harness(api = async () => fixture()) {
   const module = { exports: {} }, document = { hidden: false, addEventListener() {}, removeEventListener() {} };
   vm.runInNewContext(compiled, { module, exports: module.exports, Date, structuredClone, document,
     require(name) {
+      if (name.endsWith('orchestration-order.js')) return listOrder;
       if (name === 'react') return hooks;
       if (name === 'react/jsx-runtime') return { jsx, jsxs: jsx, Fragment: 'fragment' };
       if (name === 'lucide-react') return Object.fromEntries(['CalendarClock', 'Plus', 'Settings', 'Trash2', 'Copy', 'Pencil', 'MoreHorizontal', 'X', 'RefreshCw'].map((key) => [key, key]));

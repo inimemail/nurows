@@ -3,7 +3,7 @@ import test from 'node:test';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import { dnsGuardOrder, moveDnsGuard } from '../shared/dns-guard-order.js';
-import { ORCHESTRATION_ORDERS } from '../shared/orchestration-order.js';
+import { DISPLAY_ORDER_KEYS, ORCHESTRATION_ORDERS, mergeDisplayOrders } from '../shared/orchestration-order.js';
 import { normalizeOrchestrationState, orchestrationDefaults, registerOrchestrationRoutes } from '../server/orchestration.js';
 
 const guards = ['a', 'hidden', 'b', 'c'].map(id => ({ id, name: id, cycle: { id: `cycle-${id}` }, currentValues: ['192.0.2.1'] }));
@@ -86,6 +86,34 @@ test('every configuration list saves its own display order without moving runtim
   assert.equal(f.writes(), sections.length);
   assert.deepEqual(f.state().dnsGuardOrder, []);
   assert.deepEqual(f.state().dnsBindingOrder, []);
+});
+
+test('automation order is persisted and included in dependent status views along with DNS binding order', () => {
+  const tasks = [{ id: 'a', name: '任务一', passwordEnc: 'synthetic' }, { id: 'b', name: '任务二' }];
+  const f = fixture({ automationTasks: tasks });
+  const res = f.call({ id: 'b', targetId: 'a', placement: 'before' }, 'put /api/automation-tasks/order');
+  assert.deepEqual(res.data, { automationTaskOrder: ['b', 'a'] });
+  assert.deepEqual(f.state().automationTasks, tasks);
+  const normalized = normalizeOrchestrationState(f.state());
+  assert.deepEqual(normalized.automationTaskOrder, ['b', 'a']);
+  f.call({ id: 'c', targetId: 'a', placement: 'before' }, 'put /api/dns-bindings/order');
+  const policy = f.call({}, 'get /api/orchestration/status/:section', { section: 'policies' }).data;
+  assert.deepEqual(policy.dnsBindingOrder, ['c', 'a', 'hidden', 'b']);
+  assert.deepEqual(policy.automationTaskOrder, ['b', 'a']);
+  assert.equal(policy.automationTasks[0].passwordEnc, undefined);
+  assert.deepEqual(f.call({}, 'get /api/orchestration/status/:section', { section: 'bots' }).data.automationTaskOrder, ['b', 'a']);
+  const orders = f.call({}, 'get /api/orchestration/orders').data;
+  assert.deepEqual(Object.keys(orders), DISPLAY_ORDER_KEYS);
+  assert.deepEqual(orders.automationTaskOrder, ['b', 'a']);
+  assert.deepEqual(orders.dnsBindingOrder, ['c', 'a', 'hidden', 'b']);
+});
+
+test('display order updates merge independently and identical polls preserve references', () => {
+  const original = { automationTaskOrder: ['b', 'a'], probeOrder: ['p1', 'p2'] };
+  const next = mergeDisplayOrders(original, { automationTaskOrder: ['a', 'b'], automationTasks: [] });
+  assert.deepEqual(next, { automationTaskOrder: ['a', 'b'], probeOrder: ['p1', 'p2'] });
+  assert.equal(next.probeOrder, original.probeOrder);
+  assert.equal(mergeDisplayOrders(next, { automationTaskOrder: ['a', 'b'], probeOrder: ['p1', 'p2'] }), next);
 });
 
 test('production order storage projects only IDs, keeps all runtime objects, and publishes only after a successful write', () => {

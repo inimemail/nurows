@@ -95,7 +95,7 @@ test('phone management search remains visible on a full-width row', () => {
 });
 
 const source = fs.readFileSync(new URL('../src/OrchestrationWorkspace.jsx', import.meta.url), 'utf8');
-const compiled = transformSync(`${source}\nexport { renderSection, DataView, UsageRecordsView };`, { loader: 'jsx', format: 'cjs', jsx: 'automatic' }).code;
+const compiled = transformSync(`${source}\nexport { renderSection, renderEditor, DataView, UsageRecordsView };`, { loader: 'jsx', format: 'cjs', jsx: 'automatic' }).code;
 function harness() {
   const module = { exports: {} }, jsx = (type, props) => ({ type, props });
   const slots = [], effects = [];
@@ -143,6 +143,31 @@ test('actual list renderers filter rows and preserve unfiltered editing context'
     const emptyView = ui.renderSection(section, { state, search: 'absent', guardSyncingIds: [] });
     assert.match(text(ui.DataView(emptyView.props)), /没有匹配结果/);
   }
+});
+
+test('policy editor follows the latest DNS binding and automation order while retaining selected IDs', () => {
+  const { ui } = harness();
+  const value = { name: '策略', poolIds: [], dnsBindingIds: ['a'], automationTaskId: 'first' };
+  const state = {
+    dnsBindings: [{ id: 'a', recordType: 'A' }, { id: 'txt', recordType: 'TXT' }, { id: 'b', recordType: 'AAAA' }],
+    dnsBindingOrder: ['txt', 'b', 'a'],
+    automationTasks: [{ id: 'first', name: '第一项' }, { id: 'second', name: '第二项' }],
+    automationTaskOrder: ['second', 'first']
+  };
+  const render = () => nodes(ui.renderEditor('policy', value, () => assert.fail('renders must not change the draft'), state));
+  let fields = render();
+  let bindings = fields.find(node => node.props?.label === 'A/AAAA 解析绑定');
+  let task = fields.find(node => node.type === 'select' && node.props.value === 'first');
+  assert.deepEqual(Array.from(bindings.props.items, item => item.id), ['b', 'a']);
+  assert.deepEqual(bindings.props.value, ['a']);
+  assert.deepEqual(nodes(task).filter(node => node.type === 'option').map(node => node.props.value), ['', 'second', 'first']);
+  state.dnsBindingOrder = ['a', 'b', 'txt'];
+  state.automationTaskOrder = ['first', 'second'];
+  fields = render();
+  bindings = fields.find(node => node.props?.label === 'A/AAAA 解析绑定');
+  task = fields.find(node => node.type === 'select' && node.props.value === 'first');
+  assert.deepEqual(Array.from(bindings.props.items, item => item.id), ['a', 'b']);
+  assert.deepEqual(nodes(task).filter(node => node.type === 'option').map(node => node.props.value), ['', 'first', 'second']);
 });
 
 test('search propagates through workspace, follows sub-menu changes, and reaches dynamic guards', () => {

@@ -27,6 +27,21 @@ test("notes are row-based, paginated and exclude body from listings", (t) => {
   assert.equal(second.documents.length, 5);
   assert.ok(first.documents.every((d) => !Object.hasOwn(d, "body")));
 });
+test("note sorting follows the latest sibling order and rejects a target in another folder", t => {
+  const { store, book } = fixture(t);
+  const [a, b, c, folder] = ["A", "B", "C", "目录"].map(title => store.create({ title }).document);
+  const move = (doc, target, placement) => store.move({
+    id: doc.id, notebookId: book, parentId: doc.parentId, revision: doc.revision, targetId: target.id, placement
+  }).document;
+  const order = () => store.list({ notebookId: book }).documents.map(item => item.id);
+  const movedB = move(b, folder, "after");
+  assert.deepEqual(order(), [a.id, c.id, folder.id, b.id]);
+  move(a, b, "before");
+  assert.deepEqual(order(), [c.id, folder.id, a.id, b.id]);
+  store.move({ id: b.id, notebookId: book, parentId: folder.id, revision: movedB.revision });
+  assert.throws(() => move(c, b, "before"), error => error.statusCode === 409);
+  assert.deepEqual(order(), [c.id, folder.id, a.id]);
+});
 test("directory metadata supports safe trash without loading the body and rejects stale deletions", (t) => {
   const { store, book } = fixture(t);
   const active = store.create({ title: "正在编辑", body: "<p>保留正文</p>" }).document;

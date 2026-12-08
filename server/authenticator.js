@@ -151,7 +151,11 @@ export function registerAuthenticatorRoutes(app, store, verifyPassword, { now = 
     res.set('Cache-Control', 'no-store');
     try { await fn(req, res); } catch (error) { res.status(error.statusCode || 400).json({ error: error.code ? '验证器操作失败，请稍后重试' : error.message || '验证器操作失败' }); }
   };
-  app.get('/api/authenticator', route((_req, res) => res.json(snapshot())));
+  app.get('/api/authenticator', route((req, res) => {
+    const unlocked = Boolean(req.headers?.['x-authenticator-unlock']);
+    if (unlocked) requireGrant(req, false);
+    res.json(snapshot(unlocked));
+  }));
   app.get('/api/authenticator/history', route((req, res) => { requireGrant(req); res.json({ records: store.history() }); }));
   app.post('/api/authenticator/unlock', route(privateJob(async (req, res) => {
     await verifyPassword(req);

@@ -10,6 +10,15 @@
 .guard-sort-item.drop-before::before, .guard-sort-item.drop-after::after { content: ''; position: absolute; left: 0; right: 0; height: 3px; border-radius: 3px; background: #5b8def; pointer-events: none; z-index: 1; }
 .guard-sort-item.drop-before::before { top: -2px; }
 .guard-sort-item.drop-after::after { bottom: -2px; }
+.automation-list-heading { display: flex; flex: 1 0 100%; align-items: center; justify-content: space-between; gap: 8px; }
+.automation-sort-toggle { flex: 0 0 auto; }
+.automation-task-list .guard-sort-list { display: flex; flex-direction: column; gap: 8px; }
+.automation-task-list .guard-sort-item { padding-left: 0; border: 0; }
+.automation-task-list .guard-sort-handle { z-index: 1; inset: 0 auto auto 0; width: 36px; height: 42px; background: transparent; }
+.automation-task-list .guard-sort-handle svg { display: none; }
+.automation-task-list.is-sorting .automation-task-mark { outline: 1px solid var(--border-soft); }
+.automation-task-list .guard-sort-handle:hover ~ .automation-task-card .automation-task-mark,
+.automation-task-list .guard-sort-handle:focus-visible ~ .automation-task-card .automation-task-mark { outline-color: var(--accent-solid); }
 @media (max-width: 760px) {
   .guard-sort-list { display: flex; flex-direction: column; gap: 12px; }
   .guard-sort-item { padding-left: 0; border: 0; }
@@ -18,4 +27,5 @@
   .guard-sort-handle { left: auto; right: 8px; top: 8px; width: 40px; height: 44px; z-index: 1; background: var(--button-ghost-bg); border-color: var(--border-soft); }
   .guard-sort-item.drop-before::before { top: -7px; }
   .guard-sort-item.drop-after::after { bottom: -7px; }
+  .automation-task-list .guard-sort-handle { width: 38px; height: 44px; }
 }

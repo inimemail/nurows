@@ -61,6 +61,20 @@ test('touch and mouse save only on drop, preserve actions, and disable repeated 
   }
 });
 
+test('hiding the handles keeps the saved display order and cancels an unfinished drag', () => {
+  const h = harness(() => assert.fail('hiding a handle must not submit a move'));
+  h.props.order = ['b', 'a', 'c'];
+  const handle = h.handle(h.render(), 0);
+  handle.onPointerDown(h.event(35));
+  handle.onPointerMove(h.event(125));
+  h.props.showHandle = false;
+  const tree = h.render();
+  handle.onPointerUp(h.event(125));
+  assert.equal(h.frames.size, 0);
+  assert.ok(tree.props.children.every(row => row.props.children[0] === null));
+  assert.deepEqual(Array.from(tree.props.children, row => row.props.children[1]), ['b', 'a', 'c']);
+});
+
 test('cancellation, tap and changing search never save; keyboard errors restore previous order', async () => {
   let calls = 0;
   const h = harness(async () => { calls++; throw new Error('offline'); });

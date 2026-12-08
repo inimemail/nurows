@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { GripVertical } from 'lucide-react';
 import { dnsGuardOrder, moveDnsGuard } from '../shared/dns-guard-order.js';
 
-export default function GuardSortableList({ items, records, order, scope, api, onState, toast, onSaving, onReorder, resource = 'dns-guards', orderKey = 'dnsGuardOrder', disabled = false, children }) {
+export default function GuardSortableList({ items, records, order, scope, api, onState, onOrder, toast, onSaving, onReorder, resource = 'dns-guards', orderKey = 'dnsGuardOrder', disabled = false, showHandle = true, children }) {
   const [preview, setPreview] = useState(null);
   const [dragging, setDragging] = useState(null);
   const [saving, setSaving] = useState(false);
@@ -15,7 +15,7 @@ export default function GuardSortableList({ items, records, order, scope, api, o
   const visible = useMemo(() => {
     const byId = new Map(items.map(item => [item.id, item]));
     return (preview ? dnsGuardOrder(records, preview) : currentOrder).map(id => byId.get(id)).filter(Boolean);
-  }, [items, currentOrder, preview]);
+  }, [items, records, currentOrder, preview]);
 
   const cancel = () => {
     cancelAnimationFrame(frame.current);
@@ -41,7 +41,7 @@ export default function GuardSortableList({ items, records, order, scope, api, o
   }, []);
   // Filtering while dragging must not drop onto a now-hidden task.
   const ids = items.map(item => item.id).join('|');
-  useEffect(() => { cancel(); }, [scope, ids, disabled]);
+  useEffect(() => { cancel(); }, [scope, ids, disabled, showHandle]);
   useEffect(() => { if (drag.current) drag.current.rows = null; }, [visible]);
 
   const save = async (id, targetId, placement) => {
@@ -56,7 +56,9 @@ export default function GuardSortableList({ items, records, order, scope, api, o
       if (onReorder) await onReorder({ id, targetId, placement });
       else {
         const data = await api(`/api/${resource}/order`, { method: 'PUT', timeoutMs: 15000, body: JSON.stringify({ id, targetId, placement }) });
-        onState(current => ({ ...current, [orderKey]: data[orderKey] }));
+        if (!Array.isArray(data[orderKey])) throw new Error('服务器未返回排序结果');
+        if (onOrder) onOrder(data);
+        else onState(current => ({ ...current, [orderKey]: data[orderKey] }));
       }
       toast('排序已保存');
     } catch (error) { toast(`排序保存失败：${error.message}`); }
@@ -135,7 +137,7 @@ export default function GuardSortableList({ items, records, order, scope, api, o
   return <div className={`guard-sort-list${saving ? ' is-saving' : ''}`} ref={root} aria-busy={saving}>
     {visible.map((item, index) => <div key={item.id} data-guard-sort-id={item.id}
       className={`guard-sort-item${dragging?.id === item.id ? ' is-dragging' : ''}${dragging?.targetId === item.id ? ` drop-${dragging.placement}` : ''}`}>
-      <button className="guard-sort-handle" type="button" disabled={disabled || saving || visible.length < 2}
+      {showHandle ? <button className="guard-sort-handle" type="button" disabled={disabled || saving || visible.length < 2}
         aria-label={`拖动排序：${item.name}`} title="拖动排序，也可用上下方向键移动"
         onPointerDown={event => start(event, item.id)} onPointerMove={move} onPointerUp={finish}
         onPointerCancel={cancel} onLostPointerCapture={cancel}
@@ -147,8 +149,8 @@ export default function GuardSortableList({ items, records, order, scope, api, o
           cancel();
           void save(item.id, target.id, event.key === 'ArrowUp' ? 'before' : 'after');
         }}>
-        <GripVertical size={18} aria-hidden="true" />
-      </button>
+        <GripVertical size={14} aria-hidden="true" />
+      </button> : null}
       {children(item)}
     </div>)}
   </div>;

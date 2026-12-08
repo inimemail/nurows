@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Search, Layers, LoaderCircle, Check, Copy, ArrowRight, SlidersHorizontal } from 'lucide-react';
 import { DNS_GUARD_BATCH_ACTIONS, DNS_GUARD_BATCH_SETTINGS, dnsGuardBatchLabel } from '../shared/dns-guard-batch.js';
-import { dnsGuardOrder } from '../shared/dns-guard-order.js';
+import { orderedRecords } from '../shared/orchestration-order.js';
 import { startPolling } from '../shared/polling.js';
 import { copyNoteText } from './note-clipboard.js';
 
@@ -39,10 +39,7 @@ export default function DnsGuardBatchDialog({state,api,toast,Dialog,onClose,onFi
   const [rulePage,setRulePage]=useState(1),[resultPage,setResultPage]=useState(1);
   const pending=useRef(false),mounted=useRef(true),completed=useRef('');
   useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;};},[]);
-  const guards=useMemo(()=>{
-    const records=state.dnsGuards||[],byId=new Map(records.map(guard=>[guard.id,guard]));
-    return dnsGuardOrder(records,state.dnsGuardOrder||[]).map(id=>byId.get(id));
-  },[state.dnsGuards,state.dnsGuardOrder]);
+  const guards=useMemo(()=>orderedRecords(state,'guards'),[state.dnsGuards,state.dnsGuardOrder]);
   const selectedSet=useMemo(()=>new Set(selected),[selected]);
   const ids=useMemo(()=>guards.filter(guard=>selectedSet.has(guard.id)).map(guard=>guard.id),[guards,selectedSet]);
   const searchIndex=useMemo(()=>open?guards.map(guard=>({guard,text:[guard.name,guard.domain,guard.recordType,...(guard.sources||[]).flatMap(source=>[source.name,source.domain,source.backupDomain])].join(' ').toLowerCase()})):[],[guards,open]);
@@ -113,7 +110,7 @@ export default function DnsGuardBatchDialog({state,api,toast,Dialog,onClose,onFi
     const rows=guards.filter(guard=>selectedSet.has(guard.id)).flatMap(guard=>(guard.sources||[]).map(source=>`${guard.domain}#${guard.id} | ${source.domain} | ${source.backupDomain||'-'} | ${(source.name||'').replace(/[\r\n]+/g,' ')}`));
     try{await copyNoteText(rows.join('\n'));if(mounted.current)setPerRule(true);toast('已复制，已切换为逐条填写；保留域名后的规则标识即可准确匹配');}catch(err){toast(err.message);}
   };
-  const refs={probeIds:state.probes,poolIds:state.ipPools,alertBotIds:state.telegramBots}[refField]||[];
+  const refs=action==='references'?orderedRecords(state,{probeIds:'nodes',poolIds:'pools',alertBotIds:'bots'}[refField]):[];
   const summary=job?`${job.rows.length} 条 · 待确认 ${job.counts.ready||0} · 完成 ${job.counts.succeeded||0} · 跳过 ${job.counts.skipped||0} · 失败 ${job.counts.failed||0}${job.counts.pending?` · 待核对 ${job.counts.pending}`:''}`:'';
   const progress=busy?'提交中…':job?.status==='preparing'?'准备中…':job?.status==='recovering'?'核对执行结果…':job?.status==='applying'?`执行中 ${job.counts.succeeded||0} / ${job.rows.length}`:'';
 

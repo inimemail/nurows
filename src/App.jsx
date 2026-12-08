@@ -12,6 +12,9 @@ import Dialog from './Dialog.jsx';
 import ServerGroupExportDialog from './ServerGroupExportDialog.jsx';
 import { copyNoteText } from './note-clipboard.js';
 import { copyName } from './copy-name.js';
+import { ORCHESTRATION_ORDERS, mergeDisplayOrders, orderedRecords } from '../shared/orchestration-order.js';
+import { startPolling } from '../shared/polling.js';
+import GuardSortableList from './GuardSortableList.jsx';
 import { trackMobileViewport } from './mobile-viewport.js';
 import { canAutoFocusTerminal, isTerminalSubmitKey, terminalCopyText } from './terminal-interaction.js';
 import SettingsDialog, { HistoryBrowser } from './SettingsDialog.jsx';
@@ -26,6 +29,7 @@ const EpayWorkspace = lazy(() => import('./EpayWorkspace.jsx'));
 const TgHostingWorkspace = lazy(() => import('./TgHostingWorkspace.jsx'));
 
 const copyPasswordMissing = draft => Boolean(draft.passwordCopyError && !draft.password?.trim());
+const EMPTY_AUTOMATION_TASKS = [];
 
 const EMPTY_SERVER = {
   id: '',
@@ -435,7 +439,9 @@ export default function App() {
   });
   const [accountError, setAccountError] = useState('');
 
-  const [state, setState] = useState({ groups: [], servers: [], commands: [], proxies: [], automationTasks: [], telegram: {}, probes: [], probeTargets: [], failoverPolicies: [], incidents: [], ipAssets: [], ipPools: [], ipLeases: [], ipUsageRecords: [], dnsAccounts: [], dnsZones: [], dnsBindings: [], dnsChanges: [], auditLogs: [], telegramBots: [] });
+  const [configState, setState] = useState({ groups: [], servers: [], commands: [], proxies: [], automationTasks: [], telegram: {}, probes: [], probeTargets: [], failoverPolicies: [], incidents: [], ipAssets: [], ipPools: [], ipLeases: [], ipUsageRecords: [], dnsAccounts: [], dnsZones: [], dnsBindings: [], dnsChanges: [], auditLogs: [], telegramBots: [] });
+  const [displayOrders, setDisplayOrders] = useState(null);
+  const state = useMemo(() => displayOrders ? { ...configState, ...displayOrders } : configState, [configState, displayOrders]);
   const [tab, setTab] = useState('servers');
   const notesBeforeLeave = useRef(null);
   const [search, setSearch] = useState('');
@@ -443,6 +449,12 @@ export default function App() {
   const [workspaceSearchScope, setWorkspaceSearchScope] = useState(null);
   const [busy, setBusy] = useState({});
   const editorSaves = useRef({ server: false, automation: false });
+  const orderChange = useRef({ version: 0, saving: false });
+  const onOrderSaving = saving => {
+    if (saving && orderChange.current.saving) return false;
+    orderChange.current = { version: orderChange.current.version + 1, saving };
+    return true;
+  };
   const [selectedServerId, setSelectedServerId] = useState('');
   const [selectedCommandId, setSelectedCommandId] = useState('');
   const [selectedProxyId, setSelectedProxyId] = useState('');
@@ -450,6 +462,7 @@ export default function App() {
   const [commandText, setCommandText] = useState('');
   const [temporaryCommandText, setTemporaryCommandText] = useState('');
   const [automationTaskId, setAutomationTaskId] = useState('');
+  const [automationSorting, setAutomationSorting] = useState(false);
   const [automationDraft, setAutomationDraft] = useState(EMPTY_AUTOMATION_TASK);
   const [automationHosts, setAutomationHosts] = useState('');
   const [automationJobId, setAutomationJobId] = useState('');
@@ -515,6 +528,19 @@ export default function App() {
   });
   const [toasts, setToasts] = useState([]);
   const [stateLoaded, setStateLoaded] = useState(false);
+  useEffect(() => { setDisplayOrders(null); }, [auth.authenticated, auth.username]);
+  useEffect(() => {
+    if (!auth.authenticated || !stateLoaded || !['automation', 'probes', 'pools', 'dns', 'telegram', 'cloud', 'webhooks', 'renewals'].includes(tab)) return;
+    return startPolling(async signal => {
+      if (orderChange.current.saving) return;
+      const version = orderChange.current.version;
+      const next = await api('/api/orchestration/orders', { signal });
+      if (!signal.aborted && !orderChange.current.saving && version === orderChange.current.version) {
+        setDisplayOrders(current => mergeDisplayOrders(current, next));
+      }
+    }, 10000);
+  }, [auth.authenticated, auth.username, stateLoaded, tab]);
+  const publishOrder = useMemo(() => next => setDisplayOrders(current => mergeDisplayOrders(current, next)), []);
   const topTabsRef = useRef(null);
   const initialSection = useMemo(() => readWorkspaceLocation(auth.username, tab)?.section, [auth.username, tab]);
 
@@ -865,7 +891,14 @@ export default function App() {
     });
   }, [search, state.proxies]);
 
-  const automationTasks = state.automationTasks || [];
+  const automationTasks = state.automationTasks || EMPTY_AUTOMATION_TASKS;
+  const visibleAutomationTasks = useMemo(() => {
+    const keyword = search.trim().toLowerCase();
+    return keyword ? automationTasks.filter(item => item.name.toLowerCase().includes(keyword)) : automationTasks;
+  }, [search, automationTasks]);
+  useEffect(() => {
+    if (tab !== 'automation' || !assetDrawerOpen) setAutomationSorting(false);
+  }, [tab, assetDrawerOpen]);
   const selectedAutomationTask = automationTasks.find((item) => item.id === automationTaskId) || null;
   const automationCounts = {
     total: automationResults.length,
@@ -1045,7 +1078,7 @@ export default function App() {
         onUnauthorized: () => setAuth((current) => ({ ...current, authenticated: false }))
       });
       setState(data);
-      const tasks = Array.isArray(data.automationTasks) ? data.automationTasks : [];
+      const tasks = orderedRecords(data, 'automation');
       setAutomationTaskId((current) => tasks.some((item) => item.id === current) ? current : (tasks[0]?.id || ''));
       if (tasks[0]) setAutomationDraft((current) => current.id ? current : { ...EMPTY_AUTOMATION_TASK, ...tasks[0], password: '' });
       const serverWorkspace = normalizeWorkspacePayload(data.workspace);
@@ -2565,16 +2598,23 @@ export default function App() {
         ) : null}
         <aside className={'surface side-panel ' + (assetDrawerOpen ? 'open' : '') + ' ' + (workspaceFullscreenActive ? 'side-panel-hidden' : '') + (tab === 'automation' ? ' automation-aside' : '') + (['webhooks', 'probes', 'pools', 'cloud', 'dns', 'renewals', 'telegram', 'notes', 'authenticator', 'epay', 'tgHosting'].includes(tab) ? ' orchestration-aside' : '')}>
             <div className="side-head">
-            <div>
-              <strong>{tab === 'servers' ? '资产树' : tab === 'commands' ? '命令模板' : tab === 'automation' ? '自动化任务' : tab === 'webhooks' ? 'Webhook 任务' : tab === 'probes' ? '探针管理' : tab === 'pools' ? '备用 IP 池' : tab === 'dns' ? '解析管理' : tab === 'epay' ? '易支付' : '代理列表'}</strong>
+            {tab === 'automation' ? <div className="automation-list-heading">
+              <div>
+                <strong>自动化任务</strong>
+                <span>{automationSorting ? '拖动任务图标排序' : `${automationTasks.length} 个任务`}</span>
+              </div>
+              {automationTasks.length > 1 || automationSorting ? (
+                <button className="ghost automation-sort-toggle" type="button" aria-pressed={automationSorting}
+                  onClick={() => setAutomationSorting(current => !current)}>{automationSorting ? '完成' : '排序'}</button>
+              ) : null}
+            </div> : <div>
+              <strong>{tab === 'servers' ? '资产树' : tab === 'commands' ? '命令模板' : tab === 'webhooks' ? 'Webhook 任务' : tab === 'probes' ? '探针管理' : tab === 'pools' ? '备用 IP 池' : tab === 'dns' ? '解析管理' : tab === 'epay' ? '易支付' : '代理列表'}</strong>
               <span>
                 {tab === 'servers'
                   ? `${state.servers.length} 台服务器`
                     : tab === 'commands'
                       ? `${state.commands.length} 条命令`
-                      : tab === 'automation'
-                        ? `${automationTasks.length} 个任务`
-                        : tab === 'webhooks'
+                      : tab === 'webhooks'
                           ? '独立工作区'
                           : tab === 'probes'
                             ? `${state.probes?.length || 0} 个探针`
@@ -2586,7 +2626,7 @@ export default function App() {
                                   ? '商户收款监控'
                                 : `${state.proxies.length} 个代理`}
               </span>
-            </div>
+            </div>}
             <div className="toolbar">
               {tab === 'servers' ? (
                 <>
@@ -2746,11 +2786,23 @@ export default function App() {
           ) : null}
 
           {tab === 'automation' ? (
-            <div className="panel-scroll stack-list">
-              {automationTasks.map((item) => (
-                <button key={item.id} className={'stack-card automation-task-card ' + (automationTaskId === item.id ? 'selected' : '')} onClick={(event) => { if (event.detail === 3) { duplicateAutomationTask(item); return; } selectAutomationTask(item); closeAssetDrawerOnMobile(); }}><div><span className="automation-task-mark"><AutomationIcon /></span><strong>{item.name}</strong></div><span>{item.steps?.length || 0} 个步骤</span><em>{item.concurrency} 并发</em></button>
-              ))}
-              {!automationTasks.length ? <div className="empty-line">还没有自动化任务</div> : null}
+            <div className={`panel-scroll stack-list automation-task-list${automationSorting ? ' is-sorting' : ''}`}>
+              {visibleAutomationTasks.length ? <GuardSortableList items={visibleAutomationTasks} records={automationTasks}
+                order={state.automationTaskOrder} scope={search} resource={ORCHESTRATION_ORDERS.automation.resource}
+                orderKey={ORCHESTRATION_ORDERS.automation.orderKey} api={api} onOrder={publishOrder} toast={toast}
+                onSaving={onOrderSaving} showHandle={automationSorting} disabled={busy.automationSave || busy.configBulkDelete}>
+                {(item) => (
+                  <button type="button" className={'stack-card automation-task-card ' + (automationTaskId === item.id ? 'selected' : '')}
+                    onClick={event => {
+                      if (event.detail === 3) { duplicateAutomationTask(item); return; }
+                      selectAutomationTask(item);
+                      closeAssetDrawerOnMobile();
+                    }}>
+                    <div><span className="automation-task-mark"><AutomationIcon /></span><strong>{item.name}</strong></div>
+                    <span>{item.steps?.length || 0} 个步骤</span><em>{item.concurrency} 并发</em>
+                  </button>
+                )}
+              </GuardSortableList> : <div className="empty-line">{automationTasks.length ? '没有匹配的自动化任务' : '还没有自动化任务'}</div>}
             </div>
           ) : null}
 
@@ -2773,14 +2825,14 @@ export default function App() {
         </aside>
 
           <main className={'main-column ' + (workspaceFullscreenActive ? 'main-column-terminal-fullscreen' : '') + (['webhooks', 'probes', 'pools', 'cloud', 'dns', 'renewals', 'telegram', 'notes', 'authenticator', 'epay', 'tgHosting'].includes(tab) ? ' orchestration-main' : '')}>
-          {tab === 'webhooks' ? <Suspense fallback={<div className="ops-empty">正在加载 Webhook 任务…</div>}><WebhookWorkspace api={api} toast={toast} Dialog={Dialog} cache={webhookCache} search={search} onSearchScopeChange={setWorkspaceSearchScope} /></Suspense> : null}
+          {tab === 'webhooks' ? <Suspense fallback={<div className="ops-empty">正在加载 Webhook 任务…</div>}><WebhookWorkspace botOrder={state.telegramBotOrder} api={api} toast={toast} Dialog={Dialog} cache={webhookCache} search={search} onSearchScopeChange={setWorkspaceSearchScope} /></Suspense> : null}
           {['probes', 'pools', 'dns', 'telegram'].includes(tab) ? (
             <Suspense fallback={<div className="ops-empty">正在加载工作区…</div>}>
-              <OrchestrationWorkspace tab={tab} state={state} stateReady={stateLoaded} dynamicGuardCache={dynamicGuardCache} search={search} onSearchChange={value => changeNavigation(tab, value)} initialSection={initialSection} onSectionChange={changeOrchestrationSection} onSearchScopeChange={setWorkspaceSearchScope} api={api} onState={setState} toast={toast} Dialog={Dialog} onHistoryCleanup={requestHistoryCleanup} onOpenHistory={setHistoryScope} historyRevision={historyRevision} historyClearing={busy.clearHistory} />
+              <OrchestrationWorkspace tab={tab} state={state} stateReady={stateLoaded} orderChangeRef={orderChange} displayOrders={displayOrders} onOrder={publishOrder} onOrderSaving={onOrderSaving} dynamicGuardCache={dynamicGuardCache} search={search} onSearchChange={value => changeNavigation(tab, value)} initialSection={initialSection} onSectionChange={changeOrchestrationSection} onSearchScopeChange={setWorkspaceSearchScope} api={api} onState={setState} toast={toast} Dialog={Dialog} onHistoryCleanup={requestHistoryCleanup} onOpenHistory={setHistoryScope} historyRevision={historyRevision} historyClearing={busy.clearHistory} />
             </Suspense>
           ) : null}
           {tab === 'cloud' ? <Suspense fallback={<div className="ops-empty">正在加载自动补机…</div>}>
-            <CloudWorkspace api={api} toast={toast} Dialog={Dialog} cache={cloudCache} username={auth.username} search={search} initialSection={initialSection}
+            <CloudWorkspace api={api} toast={toast} Dialog={Dialog} cache={cloudCache} username={auth.username} search={search} initialSection={initialSection} displayOrders={state}
               onSearchScopeChange={setWorkspaceSearchScope} onSectionChange={section => saveWorkspaceLocation(auth.username, 'cloud', { section })}
               onConnect={server => {
                 setState(current => current.servers.some(item => item.id === server.id) ? current : { ...current, servers: [...current.servers, server] });

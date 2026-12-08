@@ -68,9 +68,32 @@ export default function AuthenticatorWorkspace({ api, toast, Dialog, search = ''
   }
   useEffect(() => {
     mounted.current = true;
-    const controller = new AbortController();
-    authenticatorRequest(api, '/api/authenticator', { signal: controller.signal }).then(result => { if (!controller.signal.aborted && !snapshot.current) accept(result); }).catch(err => { if (!controller.signal.aborted && !snapshot.current) setError(err.message); });
-    return () => { mounted.current = false; controller.abort(); lock(); };
+    let controller;
+    const refreshMetadata = () => {
+      if (document.hidden || pending.current) return;
+      controller?.abort();
+      controller = new AbortController();
+      const { signal } = controller;
+      const prior = snapshot.current;
+      const version = epoch.current;
+      const token = session.current?.token;
+      const headers = token ? { 'X-Authenticator-Unlock': token } : undefined;
+      authenticatorRequest(api, '/api/authenticator', { signal, headers }).then(result => {
+        if (!signal.aborted && !pending.current && epoch.current === version && snapshot.current === prior) accept(result);
+      }).catch(err => {
+        if (signal.aborted || epoch.current !== version) return;
+        if (token && (err.status === 423 || err.status === 401)) lock();
+        else if (!snapshot.current) setError(err.message);
+      });
+    };
+    refreshMetadata();
+    if (typeof window !== 'undefined') window.addEventListener('focus', refreshMetadata);
+    return () => {
+      mounted.current = false;
+      controller?.abort();
+      if (typeof window !== 'undefined') window.removeEventListener('focus', refreshMetadata);
+      lock();
+    };
   }, [api]);
   useEffect(() => { onSearchScopeChange?.({ tab: 'authenticator', section: 'authenticator' }); }, [onSearchScopeChange]);
   useEffect(() => { setPage(1); }, [search]);

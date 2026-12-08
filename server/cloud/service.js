@@ -5,6 +5,7 @@ import { CLOUD_INSTANCE_ACTIONS, CLOUD_NETWORK, CLOUD_PROVIDERS, DEFAULT_CLOUD_C
   MAX_CLOUD_RULE_TARGET, MAX_CLOUD_RULE_PARALLEL, cloudPrimaryRegionCount, cloudProfileWithDefaults,
   cloudInstanceActionReason, cloudRepairAction } from '../../shared/cloud-providers.js';
 import { availableIpAddresses, lookupIpUsage, IP_USAGE_KEYS } from '../ip-usage-lookup.js';
+import { orderedRecords } from '../../shared/orchestration-order.js';
 import { HISTORY_RETENTION_DAYS } from '../history.js';
 import { CloudError, createCloudProvider } from './providers.js';
 import { createCloudStore } from './store.js';
@@ -2370,14 +2371,14 @@ export function createCloudService(deps) {
   }
 
   function choices() {
-    const state = deps.readState(['ipPools', 'probes', 'telegramBots', 'automationTasks', 'proxies']);
+    const state = deps.readState(['ipPools', 'ipPoolOrder', 'probes', 'probeOrder', 'telegramBots', 'telegramBotOrder', 'automationTasks', 'automationTaskOrder', 'proxies']);
     return {
       accounts: store.accountChoices().map(item => ({ ...item, enabled: Boolean(item.enabled) })),
-      pools: state.ipPools.map(({ id, name, enabled, probeIds }) => ({ id, name, enabled, probeIds })),
-      probes: state.probes.map(({ id, name, status, enabled, region, agentVersion }) => ({ id, name, status, enabled, region, agentVersion })),
-      bots: state.telegramBots.map(({ id, name, enabled }) => ({ id, name, enabled })),
+      pools: orderedRecords(state, 'pools').map(({ id, name, enabled, probeIds }) => ({ id, name, enabled, probeIds })),
+      probes: orderedRecords(state, 'nodes').map(({ id, name, status, enabled, region, agentVersion }) => ({ id, name, status, enabled, region, agentVersion })),
+      bots: orderedRecords(state, 'bots').map(({ id, name, enabled }) => ({ id, name, enabled })),
       proxies: (state.proxies || []).map(({ id, name, type }) => ({ id, name, type })),
-      tasks: state.automationTasks.map(({ id, name }) => ({ id, name })),
+      tasks: orderedRecords(state, 'automation').map(({ id, name }) => ({ id, name })),
       rules: store.ruleChoices(),
       regions: store.regions()
     };

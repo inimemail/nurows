@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import { transformSync } from 'esbuild';
+import * as listOrder from '../shared/orchestration-order.js';
 import * as workspaceSearch from '../shared/workspace-search.js';
 
 // Exercise the actual component handlers with deterministic hooks and deferred
@@ -32,6 +33,7 @@ function harness(api, data = fixture(), initialSearch = '', initialState = undef
   const module = { exports: {} };
   vm.runInNewContext(compiled, { module, exports: module.exports, Date, AbortSignal, structuredClone, setInterval, clearInterval,
     require(name) {
+      if (name.endsWith('orchestration-order.js')) return listOrder;
       if (name === 'react') return hooks;
       if (name === 'react/jsx-runtime') return { jsx, jsxs: jsx, Fragment: 'fragment' };
       if (name.endsWith('polling.js')) return { startPolling(callback) { poll = callback; return () => {}; } };

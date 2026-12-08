@@ -132,7 +132,7 @@ function NoteTreeItem(props) {
               event.dataTransfer.getData("application/x-nurossh-note"),
           );
           if (source && source.id !== item.id)
-            onPlace(source, item.position - 0.25);
+            onPlace(source, { targetId: item.id, placement: "before" });
         }}
       >
         {item.hasChildren ? (

@@ -6,6 +6,7 @@ import { CLOUD_INSTANCE_ACTIONS as ACTIONS, CLOUD_NETWORK, CLOUD_PROVIDERS, CLOU
   cloudInstanceActionReason, cloudPrimaryRegionCount, cloudProfileWithDefaults, cloudProfileWithRegions, cloudRepairAction } from '../shared/cloud-providers.js';
 import { copyNoteText } from './note-clipboard.js';
 import { copyName } from './copy-name.js';
+import { recordsInDisplayOrder } from '../shared/orchestration-order.js';
 import { readWorkspaceLocation, saveWorkspaceLocation } from './workspace-location.js';
 import Select from './CloudSelect.jsx';
 import { supportsPoolHealthCheck } from '../shared/probe-capabilities.js';
@@ -54,12 +55,20 @@ const editRule = item => ({ ...item, targetMode: item.targetMode ?? 'inventory',
     ...p, role: p.role || (index ? 'backup' : 'primary'), spec: { ...p.spec, password: '' }
   })) });
 
-export default function CloudWorkspace({ api, toast, Dialog, cache, username, search = '', initialSection, onSectionChange, onSearchScopeChange, onConnect }) {
+export default function CloudWorkspace({ api, toast, Dialog, cache, username, search = '', initialSection, onSectionChange, onSearchScopeChange, onConnect, displayOrders }) {
   const [saved] = useState(() => readWorkspaceLocation(username, 'cloud-filters') || {});
   const [section, setSection] = useState(() => sections.some(([id]) => id === initialSection) ? initialSection : 'rules');
   const [list, setList] = useState(null);
   const [canPrefetch, setCanPrefetch] = useState(false);
-  const [choices, setChoices] = useState(() => cache.choices?.data || EMPTY);
+  const [choiceData, setChoices] = useState(() => cache.choices?.data || EMPTY);
+  const { ipPoolOrder, probeOrder, telegramBotOrder, automationTaskOrder } = displayOrders || {};
+  const choices = useMemo(() => ({
+    ...choiceData,
+    pools: recordsInDisplayOrder(choiceData.pools, ipPoolOrder),
+    probes: recordsInDisplayOrder(choiceData.probes, probeOrder),
+    bots: recordsInDisplayOrder(choiceData.bots, telegramBotOrder),
+    tasks: recordsInDisplayOrder(choiceData.tasks, automationTaskOrder)
+  }), [choiceData, ipPoolOrder, probeOrder, telegramBotOrder, automationTaskOrder]);
   const [provider, setProvider] = useState(saved.provider || '');
   const [accountFilter, setAccountFilter] = useState(saved.accountFilter || '');
   const [regionFilter, setRegionFilter] = useState(saved.regionFilter || '');
@@ -82,6 +91,7 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
   const dialogRequest = useRef(null);
   const mounted = useRef(false);
   const catalogCache = cache.catalogs;
+  const editing = Boolean(editor);
   const dialogOpen = Boolean(editor || confirm || details || result || credential || preview);
   const detailId = details?.id;
   const refreshDetails = Boolean(detailId && !details.loading && !confirm && !credential && !busy
@@ -147,7 +157,7 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
     }, 10000);
   }, [api, detailId, refreshDetails]);
   useEffect(() => {
-    if (cache.choices?.expires > Date.now()) return;
+    if (!editing && cache.choices?.expires > Date.now()) return;
     const controller = new AbortController();
     api(ROOT + '/choices', { signal: controller.signal }).then(value => {
       if (controller.signal.aborted) return;
@@ -156,7 +166,7 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
       setChoicesError('');
     }).catch(err => { if (!controller.signal.aborted) setChoicesError(err.message); });
     return () => controller.abort();
-  }, [api, cache, revision, section]);
+  }, [api, cache, revision, section, editing]);
 
   function resetPage() { setPage(1); setSelected([]); }
   function openEditor(value) { setFormError(''); setEditor(value); }

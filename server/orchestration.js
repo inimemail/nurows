@@ -4,7 +4,7 @@ import { registerDnsGuardBatchRoutes } from './dns-guard-batch.js';
 import { bulkDeleteIds, partitionDeletion } from './bulk-delete.js';
 import { poolExternalAccess, sanitizePoolExternalAccess, registerPoolExternalManagementRoutes, registerPoolExternalPublicRoutes } from './pool-external-api.js';
 import { dnsGuardOrder, moveDnsGuard } from '../shared/dns-guard-order.js';
-import { ORCHESTRATION_ORDERS } from '../shared/orchestration-order.js';
+import { DISPLAY_ORDER_KEYS, ORCHESTRATION_ORDERS } from '../shared/orchestration-order.js';
 import { telegramBotSelections } from '../shared/telegram-permissions.js';
 import { supportsPoolHealthCheck } from '../shared/probe-capabilities.js';
 import { execFile as execFileCallback } from 'node:child_process';
@@ -111,7 +111,8 @@ export function normalizeOrchestrationState(parsed = {}) {
   const defaults = orchestrationDefaults();
   const normalized = Object.fromEntries(Object.keys(defaults).map((key) => [key, Array.isArray(parsed?.[key]) ? parsed[key] : defaults[key]]));
   for (const { recordsKey, orderKey } of orderResources) {
-    normalized[orderKey] = dnsGuardOrder(normalized[recordsKey], normalized[orderKey]);
+    const records = normalized[recordsKey] ?? (Array.isArray(parsed?.[recordsKey]) ? parsed[recordsKey] : []);
+    normalized[orderKey] = dnsGuardOrder(records, normalized[orderKey]);
   }
   normalized.telegramBots = normalized.telegramBots.map((bot) => ({ ...bot, ...telegramBotSelections(bot, parsed?.automationTasks) }));
   normalized.ipPools = normalized.ipPools.map(({ sharingMode, shareLimit, leaseMinutes, cooldownMinutes, alertChatIds, ...pool }) => pool);
@@ -573,6 +574,10 @@ export function registerOrchestrationRoutes(app, deps) {
     deps.onDnsGuardChanged?.(req.params.id);
     res.json({ ok: true, guard: dnsGuardStatusSummary(updated) });
   });
+  app.get('/api/orchestration/orders', (_req, res) => {
+    res.set?.('Cache-Control', 'no-store');
+    res.json(deps.readState(DISPLAY_ORDER_KEYS));
+  });
   for (const { resource, recordsKey, orderKey, label } of orderResources) {
     app.put(`/api/${resource}/order`, (req, res) => {
       const { id, targetId, placement } = req.body || {};
@@ -615,8 +620,9 @@ export function registerOrchestrationRoutes(app, deps) {
     const section = req.params.section;
     if (!Object.hasOwn(views, section)) return res.status(400).json({ error: '未知状态视图' });
     const keys = views[section];
-    const orderKey = ORCHESTRATION_ORDERS[section]?.orderKey;
-    if (orderKey) keys.push(orderKey);
+    for (const { recordsKey, orderKey } of orderResources) {
+      if (keys.includes(recordsKey)) keys.push(orderKey);
+    }
     const state = deps.readOrchestrationStatusState?.(keys) || deps.readState(keys);
     if (keys.includes('dnsGuards')) state.dnsGuards = (state.dnsGuards || []).map(dnsGuardStatusSummary);
     const safe = sanitizeOrchestrationState(state);

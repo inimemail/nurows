@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { startPolling } from '../shared/polling.js';
 import { filterWorkspaceRecords } from '../shared/workspace-search.js';
+import { recordsInDisplayOrder } from '../shared/orchestration-order.js';
 import GuardSortableList from './GuardSortableList.jsx';
 import HistoryRecords from './HistoryRecords.jsx';
 import './dynamic-guard.css';
@@ -31,7 +32,7 @@ export function dynamicSnapshotKey(value) {
     id: probe.id, name: probe.name, enabled: probe.enabled, status: probe.status, lastSeenAt: probe.lastSeenAt
   }));
   const bots = (value?.bots || []).map((bot) => ({ id: bot.id, name: bot.name, enabled: bot.enabled, configured: bot.configured }));
-  return JSON.stringify([guards, probes, bots, value?.dynamicGuardOrder || []]);
+  return JSON.stringify([guards, probes, bots, value?.dynamicGuardOrder || [], value?.probeOrder || [], value?.telegramBotOrder || []]);
 }
 
 function GuardCountdown({ guard, offset }) {
@@ -52,8 +53,14 @@ function GuardCountdown({ guard, offset }) {
   return remaining ? ` · ${remaining} 秒后仍无新 IP 则重试` : ' · 即将确认解析并重试';
 }
 
-export default function DynamicGuardWorkspace({ api, toast, Dialog, onOpenHistory, onState, initialState, cache, search = '' }) {
-  const [snapshot, setData] = useState(() => cache?.current?.data || null);
+export default function DynamicGuardWorkspace({ api, toast, Dialog, onOpenHistory, onState, initialState, cache, displayOrders, onOrder, onOrderSaving, search = '' }) {
+  const [snapshot, setData] = useState(() => {
+    const cached = cache?.current?.data;
+    return cached ? { ...cached,
+      probeOrder: initialState?.probeOrder ?? cached.probeOrder,
+      telegramBotOrder: initialState?.telegramBotOrder ?? cached.telegramBotOrder
+    } : null;
+  });
   // Use the already-sanitized bootstrap list immediately, including when it
   // arrives after mount. Subsequent visits use the latest small live snapshot.
   const data = snapshot || { guards: initialState?.dynamicGuards || [], probes: initialState?.probes || [], bots: initialState?.telegramBots || [],
@@ -82,6 +89,10 @@ export default function DynamicGuardWorkspace({ api, toast, Dialog, onOpenHistor
   const saveLock = useRef(false);
   const time = Date.now() + offset.current;
   const visibleGuards = useMemo(() => filterWorkspaceRecords('dynamic', data.guards, search), [data.guards, search]);
+  const probeOrder = displayOrders?.probeOrder ?? data.probeOrder ?? initialState?.probeOrder;
+  const botOrder = displayOrders?.telegramBotOrder ?? data.telegramBotOrder ?? initialState?.telegramBotOrder;
+  const probes = useMemo(() => recordsInDisplayOrder(data.probes, probeOrder), [data.probes, probeOrder]);
+  const bots = useMemo(() => recordsInDisplayOrder(data.bots, botOrder), [data.bots, botOrder]);
   const publish = (result) => {
     latestData.current = result;
     if (cache) cache.current = { data: result, offset: offset.current };
@@ -136,8 +147,9 @@ export default function DynamicGuardWorkspace({ api, toast, Dialog, onOpenHistor
     finally { generation.current++; if (mounted.current) setRefresh((value) => value + 1); }
   };
   const reorder = async (move) => {
-    const { dynamicGuardOrder } = await mutate('/api/dynamic-guards/order', 'PUT', move);
-    publish({ ...latestData.current, dynamicGuardOrder });
+    const result = await mutate('/api/dynamic-guards/order', 'PUT', move);
+    onOrder?.(result);
+    publish({ ...latestData.current, dynamicGuardOrder: result.dynamicGuardOrder });
   };
   const patch = (value) => setEditor((current) => ({ ...current, ...value }));
   const openEditor = (guard) => { setFormError(''); setSettingsOpen(false); setEditor(guard ? { ...guard, command: '' } : structuredClone(DEFAULTS)); };
@@ -209,8 +221,8 @@ export default function DynamicGuardWorkspace({ api, toast, Dialog, onOpenHistor
     {error ? <div className="auth-error dynamic-load-error" role="alert"><span>读取失败：{error}，稍后自动重试</span><button className="ghost" onClick={() => setRefresh((value) => value + 1)}>重试</button></div> : null}
     <div className="ops-list dynamic-list">
       {!loaded ? <div className="ops-empty" role="status"><strong>{error ? '暂时无法读取任务' : '正在加载动态 IP 守护任务…'}</strong><span>{error ? '可点击重试，或等待自动重新读取。' : '正在读取任务列表，不需要等待守护检查完成。'}</span></div> : !visibleGuards.length ? <div className="ops-empty"><strong>{search.trim() ? '没有匹配的动态 IP 守护任务' : '还没有动态 IP 守护任务'}</strong><span>{search.trim() ? '请更换关键词或清空顶部搜索。' : '填写 DDNS 域名和换 IP API 命令即可开始。'}</span></div> :
-      <GuardSortableList items={visibleGuards} records={data.guards} order={data.dynamicGuardOrder} scope={search}
-        toast={toast} onReorder={reorder} disabled={Boolean(bulkDeletion?.busy)}>{(guard) => {
+      <GuardSortableList items={visibleGuards} records={data.guards} order={displayOrders?.dynamicGuardOrder ?? data.dynamicGuardOrder} scope={search}
+        toast={toast} onSaving={onOrderSaving} onReorder={reorder} disabled={Boolean(bulkDeletion?.busy)}>{(guard) => {
         const bad = ['query_error', 'command_error', 'limit', 'waiting_probe'].includes(guard.status);
         const tone = guard.status === 'healthy' ? 'ok' : bad ? 'bad' : 'warn';
         const locked = busyIds.includes(guard.id) || guard.status === 'executing' || guard.flow?.commandState === 'executing';
@@ -245,7 +257,7 @@ export default function DynamicGuardWorkspace({ api, toast, Dialog, onOpenHistor
           <label>检查方式<select value={editor.checkType} onChange={(event) => patch({ checkType: event.target.value })}><option value="ping">Ping</option><option value="tcp">TCP</option></select></label>
           {editor.checkType === 'tcp' ? <label>TCP 端口<input type="number" inputMode="numeric" required min={1} max={65535} value={editor.port} onChange={(event) => patch({ port: event.target.value })} /></label> : null}
         </div>
-        <fieldset className="dynamic-choice"><legend>检查探针 <span>{editor.probeIds.length ? `已选 ${editor.probeIds.length} 个` : '无探针，请选择'}</span></legend><div>{data.probes.filter((probe) => probe.enabled !== false).map((probe) => <label key={probe.id}><input type="checkbox" checked={editor.probeIds.includes(probe.id)} onChange={(event) => patch({ probeIds: event.target.checked ? [...editor.probeIds, probe.id] : editor.probeIds.filter((id) => id !== probe.id) })} /><span>{probe.name}</span><small>{probe.status !== 'online' || time - Date.parse(probe.lastSeenAt) >= 90000 ? '离线' : '在线'}</small></label>)}</div>{!data.probes.some((probe) => probe.enabled !== false) ? <p>暂无可用探针，请先在探针节点中添加或启用。</p> : null}</fieldset>
+        <fieldset className="dynamic-choice"><legend>检查探针 <span>{editor.probeIds.length ? `已选 ${editor.probeIds.length} 个` : '无探针，请选择'}</span></legend><div>{probes.filter((probe) => probe.enabled !== false).map((probe) => <label key={probe.id}><input type="checkbox" checked={editor.probeIds.includes(probe.id)} onChange={(event) => patch({ probeIds: event.target.checked ? [...editor.probeIds, probe.id] : editor.probeIds.filter((id) => id !== probe.id) })} /><span>{probe.name}</span><small>{probe.status !== 'online' || time - Date.parse(probe.lastSeenAt) >= 90000 ? '离线' : '在线'}</small></label>)}</div>{!data.probes.some((probe) => probe.enabled !== false) ? <p>暂无可用探针，请先在探针节点中添加或启用。</p> : null}</fieldset>
         </section>
         <section className="dynamic-form-section" aria-labelledby="dynamic-api-title">
         <div className="dynamic-section-title"><h3 id="dynamic-api-title">换 IP 命令</h3><span>在面板执行 API 请求，无需 SSH 登录目标</span></div>
@@ -264,7 +276,7 @@ export default function DynamicGuardWorkspace({ api, toast, Dialog, onOpenHistor
           <div className="dynamic-settings-body">{[['探针检查', numbers.slice(0, 4)], ['换 IP 与重试', numbers.slice(4)]].map(([title, fields]) => <section key={title}><h4>{title}</h4><div className="dynamic-form-grid">{fields.filter(([key]) => key !== 'commandTimeout' || !editor.webhookTaskId).map(([key, label, min, max]) => <label key={key}>{label}<input type="number" inputMode="numeric" required min={min} max={max} value={editor[key]} onChange={(event) => patch({ [key]: event.target.value })} /></label>)}</div></section>)}<p className="dynamic-help">失败轮次连续执行；等待新 IP 超时后会再次提交，受冷却时间与每日额度限制。</p></div>
         </details>
         <section className="dynamic-form-section dynamic-notifications">
-        <fieldset className="dynamic-choice"><legend>结果通知 <span>可选</span></legend><div>{data.bots.filter((bot) => bot.enabled !== false && bot.configured).map((bot) => <label key={bot.id}><input type="checkbox" checked={editor.botIds.includes(bot.id)} onChange={(event) => patch({ botIds: event.target.checked ? [...editor.botIds, bot.id] : editor.botIds.filter((id) => id !== bot.id) })} /><span>{bot.name}</span></label>)}</div><p>{data.bots.some((bot) => bot.enabled !== false && bot.configured) ? '正常检查不通知；完成、超时重试、异常或达到上限时通知，同类异常去重。' : '暂无可用通知机器人，可稍后在 Telegram 中配置。'}</p></fieldset>
+        <fieldset className="dynamic-choice"><legend>结果通知 <span>可选</span></legend><div>{bots.filter((bot) => bot.enabled !== false && bot.configured).map((bot) => <label key={bot.id}><input type="checkbox" checked={editor.botIds.includes(bot.id)} onChange={(event) => patch({ botIds: event.target.checked ? [...editor.botIds, bot.id] : editor.botIds.filter((id) => id !== bot.id) })} /><span>{bot.name}</span></label>)}</div><p>{data.bots.some((bot) => bot.enabled !== false && bot.configured) ? '正常检查不通知；完成、超时重试、异常或达到上限时通知，同类异常去重。' : '暂无可用通知机器人，可稍后在 Telegram 中配置。'}</p></fieldset>
         <label className="dynamic-enable"><input type="checkbox" checked={editor.enabled} onChange={(event) => patch({ enabled: event.target.checked })} /><span>启用任务<small>保存后开始检查，停用后不再自动重试</small></span></label>
         </section>
         {formError ? <p className="auth-error" role="alert">{formError}</p> : null}

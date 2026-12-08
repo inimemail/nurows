@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from 'node:fs';
 import path from 'node:path';
 import { noteError, noteText, noteBody, bodyText } from "./notes-content.js";
+import { moveDnsGuard } from "../shared/dns-guard-order.js";
 
 const META =
   "id, notebook_id AS notebookId, parent_id AS parentId, title, summary, revision, favorite, position, tags, deleted_at AS deletedAt, created_at AS createdAt, updated_at AS updatedAt";
@@ -270,11 +271,40 @@ export function createNotesStore(db, {attachmentDir} = {}) {
       );
       return { document: get(id) };
     }),
-    move: db.transaction(({ id, notebookId, parentId, revision, position }) => {
+    move: db.transaction(({ id, notebookId, parentId, revision, position, targetId, placement }) => {
       const doc = get(id);
       checkRevision(doc, { revision });
       notebook(notebookId);
       const pid = parent(parentId, notebookId, id);
+      if (targetId !== undefined) {
+        if (typeof targetId !== "string" || !["before", "after"].includes(placement)) {
+          throw noteError("排序参数无效");
+        }
+        if (doc.notebookId !== notebookId || doc.parentId !== pid) {
+          throw noteError("文档目录已变化，请刷新后重试", 409);
+        }
+        const siblings = statement(
+          "SELECT id,position FROM documents WHERE notebook_id=? AND parent_id IS ? AND deleted_at IS NULL ORDER BY position,title,id",
+        ).all(notebookId, pid);
+        const ids = siblings.map(item => item.id);
+        if (!ids.includes(targetId)) throw noteError("目标文档已移动或删除，请刷新后重试", 409);
+        const next = moveDnsGuard(ids, id, targetId, placement);
+        if (next.every((value, index) => value === ids[index])) return { document: doc };
+        const positions = new Map(siblings.map(item => [item.id, item.position]));
+        const index = next.indexOf(id);
+        const before = positions.get(next[index - 1]), after = positions.get(next[index + 1]);
+        position = before === undefined ? after - 1 : after === undefined ? before + 1 : before + (after - before) / 2;
+        if (!Number.isFinite(position) || (before !== undefined && position <= before) || (after !== undefined && position >= after)) {
+          // Renumber only when old positions collide or no floating-point gap remains.
+          const pinned = next.filter(value => positions.get(value === id ? targetId : value) < 0).length;
+          const updatePosition = statement("UPDATE documents SET position=? WHERE id=?");
+          next.forEach((value, offset) => {
+            const nextPosition = offset - pinned;
+            if (value === id) position = nextPosition;
+            else if (positions.get(value) !== nextPosition) updatePosition.run(nextPosition, value);
+          });
+        }
+      }
       if (
         notebookId !== doc.notebookId &&
         statement("SELECT 1 FROM documents WHERE parent_id=? LIMIT 1").get(id)

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import { transformSync } from 'esbuild';
+import * as listOrder from '../shared/orchestration-order.js';
 import { copyName } from '../src/copy-name.js';
 
 const compiled = transformSync(fs.readFileSync(new URL('../src/WebhookWorkspace.jsx', import.meta.url), 'utf8'), {
@@ -20,6 +21,7 @@ function harness(api, data = fixture()) {
   vm.runInNewContext(compiled, { module, exports: module.exports, Date, AbortController, structuredClone, setTimeout, clearTimeout,
     document: { hidden: false, addEventListener() {}, removeEventListener() {} },
     require(name) {
+      if (name.endsWith('orchestration-order.js')) return listOrder;
       if (name === 'react') return {
         useState(initial) { const index = cursor++; if (!(index in slots)) slots[index] = typeof initial === 'function' ? initial() : initial;
           return [slots[index], (next) => { slots[index] = typeof next === 'function' ? next(slots[index]) : next; }]; },

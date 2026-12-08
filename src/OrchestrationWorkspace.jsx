@@ -3,7 +3,7 @@ import { LoaderCircle, Plus, ScanSearch, Trash2 } from 'lucide-react';
 import { startPolling } from '../shared/polling.js';
 import { TELEGRAM_FEATURES, telegramScopes, telegramBotSelections } from '../shared/telegram-permissions.js';
 import { WORKSPACE_SEARCH, filterWorkspaceRecords } from '../shared/workspace-search.js';
-import { ORCHESTRATION_ORDERS } from '../shared/orchestration-order.js';
+import { ORCHESTRATION_ORDERS, orderedRecords } from '../shared/orchestration-order.js';
 import { supportsPoolHealthCheck, POOL_HEALTH_PROBE_VERSION } from '../shared/probe-capabilities.js';
 import DynamicGuardWorkspace from './DynamicGuardWorkspace.jsx';
 import GuardSortableList from './GuardSortableList.jsx';
@@ -38,7 +38,7 @@ const EMPTY = {
   ,bot: { name: '', token: '', enabled: true, userIds: '', rolesText: '', automationTaskIds: [], automationTaskCatalog: [], menuScopeVersion: 2, menuScopes: [], menuScopeCatalog: [] }
 };
 
-export default function OrchestrationWorkspace({ tab, state, stateReady = true, dynamicGuardCache, search = '', onSearchChange, onSearchScopeChange, initialSection, onSectionChange, api: requestApi, onState: publishState, toast, Dialog, onHistoryCleanup, onOpenHistory, historyRevision, historyClearing }) {
+export default function OrchestrationWorkspace({ tab, state, stateReady = true, orderChangeRef, displayOrders, onOrder, onOrderSaving: publishOrderSaving, dynamicGuardCache, search = '', onSearchChange, onSearchScopeChange, initialSection, onSectionChange, api: requestApi, onState: publishState, toast, Dialog, onHistoryCleanup, onOpenHistory, historyRevision, historyClearing }) {
   const [sectionsByTab, setSectionsByTab] = useState(() => {
     const link = typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('tgSection') : '';
     const linked = ({ probes: 'nodes', targets: 'targets', policies: 'policies', guards: 'guards', dynamic: 'dynamic', incidents: 'incidents', assets: 'assets', pools: 'pools', usage: 'usage', dns: 'bindings' })[link];
@@ -68,7 +68,8 @@ export default function OrchestrationWorkspace({ tab, state, stateReady = true, 
   const [poolExternalId, setPoolExternalId] = useState('');
   const poolCleaningRef = useRef(false);
   const [poolHealth, setPoolHealth] = useState(null);
-  const poolHealthProbes = (state.probes || []).filter(probe => state.ipPools?.find(pool => pool.id === poolHealth?.id)?.probeIds?.includes(probe.id));
+  const poolHealthProbeIds = state.ipPools?.find(pool => pool.id === poolHealth?.id)?.probeIds || [];
+  const poolHealthProbes = poolHealth ? orderedRecords(state, 'nodes').filter(probe => poolHealthProbeIds.includes(probe.id)) : [];
   const poolHealthBusy = useRef(false);
   const [poolStopping, setPoolStopping] = useState([]);
   const poolStoppingRef = useRef(new Set());
@@ -81,7 +82,8 @@ export default function OrchestrationWorkspace({ tab, state, stateReady = true, 
   const [guardSyncingIds, setGuardSyncingIds] = useState([]);
   const guardSourcesTogglingRef = useRef(new Set());
   const [guardSourcesTogglingIds, setGuardSourcesTogglingIds] = useState([]);
-  const orderChange = useRef({ version: 0, saving: false });
+  const localOrderChange = useRef({ version: 0, saving: false });
+  const orderChange = orderChangeRef || localOrderChange;
   const staleOrderStates = useRef(new WeakSet());
   const api = useMemo(() => async (...args) => {
     const version = orderChange.current.version;
@@ -90,18 +92,18 @@ export default function OrchestrationWorkspace({ tab, state, stateReady = true, 
       staleOrderStates.current.add(data.state);
     }
     return data;
-  }, [requestApi]);
+  }, [requestApi, orderChange]);
   const onState = useMemo(() => next => {
     // A remote read or edit can return a snapshot taken before the latest move.
     if (next && typeof next === 'object' && staleOrderStates.current.has(next)) {
       publishState(current => ({ ...next, ...Object.fromEntries(listOrderKeys.map(key => [key, current[key]])) }));
     } else publishState(next);
   }, [publishState]);
-  const onOrderSaving = (saving) => {
+  const onOrderSaving = publishOrderSaving || ((saving) => {
     if (saving && orderChange.current.saving) return false;
     orderChange.current = { version: orderChange.current.version + 1, saving };
     return true;
-  };
+  });
   const sections = tab === 'probes'
     ? [['nodes', '探针节点'], ['targets', '检查目标'], ['guards', 'DNS 守护'], ['dynamic', '动态 IP 守护'], ['policies', '切换策略'], ['incidents', '故障事件']]
     : tab === 'pools'
@@ -110,7 +112,6 @@ export default function OrchestrationWorkspace({ tab, state, stateReady = true, 
         ? [['bots', '机器人配置']]
         : [['accounts', '服务商账号'], ['bindings', '解析绑定'], ['changes', '变更记录']];
   const active = sections.some(([key]) => key === section) ? section : sections[0][0];
-  const activeOrderKey = ORCHESTRATION_ORDERS[active]?.orderKey;
   useEffect(() => { onSearchScopeChange?.({ tab, section: active }); }, [tab, active, onSearchScopeChange]);
   const newestAssets = useMemo(() => active === 'assets' ? sortAssetsNewestFirst(state.ipAssets || []) : [], [active, state.ipAssets]);
   const visibleRecords = useMemo(() => ['dynamic', 'usage'].includes(active) ? [] : filterWorkspaceRecords(active, active === 'assets' ? newestAssets : state[WORKSPACE_SEARCH[active]?.key] || [], search, state, PROVIDERS), [active, state, search, newestAssets]);
@@ -127,13 +128,13 @@ export default function OrchestrationWorkspace({ tab, state, stateReady = true, 
       const orderVersion = orderChange.current.version;
       const data = await api(`/api/orchestration/status/${active}`, { signal });
       if (bulkDeletingRef.current || mutationVersion !== bulkMutationVersion.current) return;
-      if (activeOrderKey && (orderChange.current.saving || orderVersion !== orderChange.current.version)) {
-        delete data[activeOrderKey];
+      if (orderChange.current.saving || orderVersion !== orderChange.current.version) {
+        for (const key of listOrderKeys) delete data[key];
       }
       if (!cancelled && !signal?.aborted) onState((current) => ({ ...current, ...data }));
     }, guardCheckActive || poolCheckActive ? 5000 : 10000);
     return () => { cancelled = true; stop(); };
-  }, [api, onState, stateReady, active, activeOrderKey, guardCheckActive, poolCheckActive, historyRevision, historyClearing]);
+  }, [api, onState, stateReady, active, guardCheckActive, poolCheckActive, historyRevision, historyClearing]);
 
   useEffect(() => {
     if (!stateReady || !Array.isArray(state.probes)) return;
@@ -530,10 +531,17 @@ export default function OrchestrationWorkspace({ tab, state, stateReady = true, 
       </header>
       <div className="ops-tabs" role="tablist">{sections.map(([key, label]) => <button key={key} className={active === key ? 'active' : ''} onClick={() => setSection(key)}>{label}<em>{countFor(key, state)}</em></button>)}</div>
       <div className="surface ops-content">
-        {active === 'dynamic' ? <DynamicGuardWorkspace initialState={stateReady ? state : null} cache={dynamicGuardCache} search={search} onState={onState} api={api} toast={toast} Dialog={Dialog} onOpenHistory={onOpenHistory} /> : renderSection(active, { state, stateReady, requestBulkDelete, bulkDeleting: Boolean(bulkDeletion?.busy), search, onOrderSaving, onSearchChange, visibleRecords, onHistoryCleanup, onOpenHistory, historyClearing, guardSyncingIds, guardSourcesTogglingIds, toggleGuardSources, editorBusy, deleteProbe, openCreate, openEdit, duplicateRecord, checkTargetNow, checkGuardNow, syncGuardRemote, openGuardRemote, openGuardView: setGuardView, openGuardBatch: () => setGuardBatchOpen(true), openIpLookup: () => setIpLookupOpen(true), openProbeInstall, rotateProbe, executeIncident, rollbackIncident, requestPoolCleanup, openPoolExternal: setPoolExternalId, requestPoolHealth, stopPoolHealth, poolStopping, requestAssetDelete: (item) => setAssetDeletion({ id: item.id, address: item.address, busy: false }), requestIncidentDelete: (id) => setIncidentCleanup({ open: true, id, all: false, busy: false }), requestIncidentClear: () => onHistoryCleanup('incidents'), openAssetImport: () => setAssetImport((current) => ({ ...current, open: true })), api, onState, toast })}
+        {active === 'dynamic' ? <DynamicGuardWorkspace initialState={stateReady ? state : null} cache={dynamicGuardCache} displayOrders={displayOrders} onOrder={onOrder} onOrderSaving={onOrderSaving} search={search} onState={onState} api={api} toast={toast} Dialog={Dialog} onOpenHistory={onOpenHistory} /> : renderSection(active, { state, stateReady, requestBulkDelete, bulkDeleting: Boolean(bulkDeletion?.busy), search, onOrder, onOrderSaving, onSearchChange, visibleRecords, onHistoryCleanup, onOpenHistory, historyClearing, guardSyncingIds, guardSourcesTogglingIds, toggleGuardSources, editorBusy, deleteProbe, openCreate, openEdit, duplicateRecord, checkTargetNow, checkGuardNow, syncGuardRemote, openGuardRemote, openGuardView: setGuardView, openGuardBatch: () => setGuardBatchOpen(true), openIpLookup: () => setIpLookupOpen(true), openProbeInstall, rotateProbe, executeIncident, rollbackIncident, requestPoolCleanup, openPoolExternal: setPoolExternalId, requestPoolHealth, stopPoolHealth, poolStopping, requestAssetDelete: (item) => setAssetDeletion({ id: item.id, address: item.address, busy: false }), requestIncidentDelete: (id) => setIncidentCleanup({ open: true, id, all: false, busy: false }), requestIncidentClear: () => onHistoryCleanup('incidents'), openAssetImport: () => setAssetImport((current) => ({ ...current, open: true })), api, onState, toast })}
       </div>
 
-      {guardBatchOpen !== null ? <DnsGuardBatchDialog open={guardBatchOpen} state={state} api={api} toast={toast} Dialog={Dialog} initialQuery={search} onClose={() => setGuardBatchOpen(false)} onFinished={async () => { bulkMutationVersion.current++; try { const data = await api('/api/orchestration/status/guards'); delete data.dnsGuardOrder; onState(current => ({ ...current, ...data })); } catch (error) { toast(error.message); } }} /> : null}
+      {guardBatchOpen !== null ? <DnsGuardBatchDialog open={guardBatchOpen} state={state} api={api} toast={toast} Dialog={Dialog} initialQuery={search} onClose={() => setGuardBatchOpen(false)} onFinished={async () => {
+        bulkMutationVersion.current++;
+        try {
+          const data = await api('/api/orchestration/status/guards');
+          for (const key of listOrderKeys) delete data[key];
+          onState(current => ({ ...current, ...data }));
+        } catch (error) { toast(error.message); }
+      }} /> : null}
       {editor.open ? <Dialog title={`${editor.value.id ? '编辑' : '新增'}${typeLabel(editor.type)}`} className="ops-editor-dialog" wide={editor.type !== 'target' && editor.type !== 'policy' && editor.type !== 'guard'} xwide={editor.type === 'target' || editor.type === 'policy' || editor.type === 'guard'} onClose={() => !editorBusy && closeEditor()} footer={<><div>{editor.value.id ? <button className="danger-text" disabled={editorBusy} onClick={remove}>删除</button> : null}</div><div className="dialog-actions"><button className="ghost" disabled={editorBusy} onClick={closeEditor}>取消</button><button className="primary" disabled={editorBusy || Boolean(editor.credentialRequest || editor.credentialError) || (editor.type === 'pool' && !validPoolProbes(editor.value, state.probes))} onClick={() => save()}>{editor.credentialRequest ? '读取凭证中...' : editorBusy ? (editor.type === 'binding' ? '写入远端中...' : '保存中...') : editor.type === 'guard' ? '保存规则' : '保存'}</button></div></>}>{editor.credentialError ? <p className="auth-error" role="alert">原账号凭证读取失败。{editor.credentialError} <button className="ghost" onClick={() => loadCopyCredentials(editor.credentialSource)}>重新读取</button></p> : null}
         {renderEditor(editor.type, editor.value, patchEditor, state, api, toast, requestPoolCleanup)}
       </Dialog> : null}
@@ -590,7 +598,7 @@ function renderSection(section, ctx) {
   const list = ORCHESTRATION_ORDERS[section];
   const renderList = renderRow => visibleRecords.length ? <GuardSortableList key={section}
     items={visibleRecords} records={state[list.recordsKey] || []} order={state[list.orderKey]}
-    scope={search} api={ctx.api} onState={ctx.onState} toast={ctx.toast} onSaving={ctx.onOrderSaving}
+    scope={search} api={ctx.api} onState={ctx.onState} onOrder={ctx.onOrder} toast={ctx.toast} onSaving={ctx.onOrderSaving}
     resource={list.resource} orderKey={list.orderKey} disabled={ctx.bulkDeleting}>
     {renderRow}
   </GuardSortableList> : null;
@@ -817,6 +825,16 @@ function CommandBlock({ label, value, toast }) {
 }
 
 function renderEditor(type, value, patch, state, api, toast, onPoolCleanup) {
+  // Sort the choices independently of the saved IDs and their execution order.
+  state = { ...state,
+    probes: orderedRecords(state, 'nodes'),
+    ipPools: orderedRecords(state, 'pools'),
+    dnsAccounts: orderedRecords(state, 'accounts'),
+    dnsBindings: orderedRecords(state, 'bindings'),
+    failoverPolicies: orderedRecords(state, 'policies'),
+    telegramBots: orderedRecords(state, 'bots'),
+    automationTasks: orderedRecords(state, 'automation')
+  };
   if (type === 'probe') return <EditorGrid>
     <Field label="探针名称"><input value={value.name} onChange={(e) => patch({ name: e.target.value })} /></Field>
     <Field label="地区"><input value={value.region} onChange={(e) => patch({ region: e.target.value })} placeholder="例如：上海" /></Field>

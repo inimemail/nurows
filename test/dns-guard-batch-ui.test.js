@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import {transformSync} from 'esbuild';
 import * as batch from '../shared/dns-guard-batch.js';
-import * as guardOrder from '../shared/dns-guard-order.js';
+import * as listOrder from '../shared/orchestration-order.js';
 const compiled=transformSync(fs.readFileSync(new URL('../src/DnsGuardBatchDialog.jsx',import.meta.url),'utf8'),{loader:'jsx',format:'cjs',jsx:'automatic'}).code;
 function harness(api){
   const slots=[],effects=[],copies=[],messages=[],polls=[];let cursor=0,tree,finished=0,closed=0;
@@ -19,7 +19,7 @@ function harness(api){
     if(path==='react/jsx-runtime')return{jsx,jsxs:jsx};
     if(path==='lucide-react')return Object.fromEntries(['Search','Layers','LoaderCircle','Check','Copy','ArrowRight','SlidersHorizontal'].map(name=>[name,'svg']));
     if(path.endsWith('dns-guard-batch.js'))return batch;
-    if(path.endsWith('dns-guard-order.js'))return guardOrder;
+    if(path.endsWith('orchestration-order.js'))return listOrder;
     if(path.endsWith('note-clipboard.js'))return{copyNoteText:async text=>copies.push(text)};
     if(path.endsWith('polling.js'))return{startPolling(fn,interval,options){const poll={fn,interval,options,stopped:false};polls.push(poll);return()=>{poll.stopped=true;};}};
     throw Error(path);

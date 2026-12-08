@@ -8,6 +8,7 @@ import { HISTORY_RETENTION_DAYS, HISTORY_KEYS, HISTORY_STATE_KEYS, pruneHistory 
 import { createTelegramWorkspace } from './telegram-workspace.js';
 import { createTelegramActions } from './telegram-actions.js';
 import { telegramScopeAllowed } from '../shared/telegram-permissions.js';
+import { orderedRecords } from '../shared/orchestration-order.js';
 import { createDynamicGuardService, registerDynamicGuardRoutes, sanitizeDynamicGuard } from './dynamic-guard.js';
 import { createSharedIpHealth } from './shared-ip-health.js';
 import { createRenewalService, registerRenewalRoutes, normalizeRenewalState, renewalSnapshot } from './renewals.js';
@@ -2319,6 +2320,7 @@ function readDynamicGuardStatus() {
   // frequently polled snapshots. Histories are loaded separately by page.
   return structuredClone({ guards: (cachedState.dynamicGuards || []).map((guard) => sanitizeDynamicGuard(guard)),
     dynamicGuardOrder: cachedState.dynamicGuardOrder || [],
+    probeOrder: cachedState.probeOrder || [], telegramBotOrder: cachedState.telegramBotOrder || [],
     probes: (cachedState.probes || []).map(({ id, name, enabled, status, lastSeenAt }) => ({ id, name, enabled, status, lastSeenAt })),
     bots: (cachedState.telegramBots || []).map(({ id, name, enabled, tokenEnc }) => ({ id, name, enabled, configured: Boolean(tokenEnc) })),
     serverTime: Date.now() });
@@ -3286,7 +3288,7 @@ function telegramButtons(tasks, prefix) {
 
 function telegramAutomationTasks(state, settings) {
   const allowed = Array.isArray(settings?.automationTaskIds) ? settings.automationTaskIds : [];
-  return state.automationTasks.filter((item) => allowed.includes(item.id));
+  return orderedRecords(state, 'automation').filter((item) => allowed.includes(item.id));
 }
 
 function telegramSessionKey(chat, from, settings) {

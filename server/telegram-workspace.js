@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { telegramScopeAllowed } from '../shared/telegram-permissions.js';
 import { WORKSPACE_SEARCH, filterWorkspaceRecords } from '../shared/workspace-search.js';
+import { ORCHESTRATION_ORDERS, orderedRecords } from '../shared/orchestration-order.js';
 import { parseIpBatch } from './orchestration.js';
 import net from 'node:net';
 import { renewalStatus, renewalAmount, renewalExtension, sortRenewals, RENEWAL_PERIODS } from '../shared/renewals.js';
@@ -69,7 +70,10 @@ export function createTelegramWorkspace(deps) {
   }
   function records(ctx, section) {
     const key = sections[section][1];
-    let items = section === 'epay' ? deps.epayAccounts?.() || [] : section === 'webhooks' ? deps.webhookTasks?.() || [] : deps.readState([key])[key] || [];
+    const orderSection = ({ probes: 'nodes', dns: 'bindings' })[section] || section;
+    const order = ORCHESTRATION_ORDERS[orderSection];
+    let items = section === 'epay' ? deps.epayAccounts?.() || [] : section === 'webhooks' ? deps.webhookTasks?.() || []
+      : order ? orderedRecords(deps.readState([key, order.orderKey]), orderSection) : deps.readState([key])[key] || [];
     if (section === 'automation') items = items.filter((item) => ctx.settings.automationTaskIds?.includes(item.id));
     if (section === 'runs') items = items.filter((item) => ctx.settings.automationTaskIds?.includes(item.taskId));
     return items;
@@ -461,7 +465,8 @@ export function createTelegramWorkspace(deps) {
         await show(ctx, `${name(item)}\n${action.op === 'add' ? '添加' : action.op === 'remove' ? '删除指定' : '替换全部'} IP：请每行输入一个 ${item.recordType} 地址，下一步会显示确认内容。`, [[button(ctx, '取消', { kind: 'ips', section, id }), rootButton(ctx)]]);
       } else if (kind === 'createDns') {
         assertAccess(ctx, section, true);
-        const accounts = deps.readState(['dnsAccounts']).dnsAccounts.filter((account) => account.enabled !== false && account.credentialsEnc);
+        const accounts = orderedRecords(deps.readState(['dnsAccounts', 'dnsAccountOrder']), 'accounts')
+          .filter((account) => account.enabled !== false && account.credentialsEnc);
         const pages = Math.max(1, Math.ceil(accounts.length / 8)), page = Math.min(pages - 1, action.page || 0);
         await show(ctx, `选择 DNS 账号 · 第 ${page + 1}/${pages} 页`, [...accounts.slice(page * 8, page * 8 + 8).map((account) => [button(ctx, name(account), { kind: 'dnsAccount', section: 'dns', accountId: account.id })]),
           [...(page ? [button(ctx, '上一页', { kind: 'createDns', section, page: page - 1 })] : []), ...(page + 1 < pages ? [button(ctx, '下一页', { kind: 'createDns', section, page: page + 1 })] : [])], [listButton(ctx, 'dns'), rootButton(ctx)]]);

@@ -3,6 +3,7 @@ import { Webhook, Plus, Settings, History, Play, Copy, Pencil, MoreHorizontal, T
 import { startPolling } from '../shared/polling.js';
 import { copyNoteText } from './note-clipboard.js';
 import { copyName } from './copy-name.js';
+import { recordsInDisplayOrder } from '../shared/orchestration-order.js';
 import { RenewalBotPicker } from './RenewalWorkspace.jsx';
 import './webhooks.css';
 
@@ -12,7 +13,7 @@ const ACTIVE = new Set(['queued', 'running', 'waiting_guard']);
 const date = (value) => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—';
 const quote = (value) => "'" + String(value).replaceAll("'", "'\\''") + "'";
 
-export default function WebhookWorkspace({ api, toast, Dialog, cache, search = '', onSearchScopeChange }) {
+export default function WebhookWorkspace({ api, toast, Dialog, cache, search = '', onSearchScopeChange, botOrder }) {
   const [data, setData] = useState(() => cache.current?.data || null), [error, setError] = useState('');
   const [query, setQuery] = useState(search), [page, setPage] = useState(1), [refresh, setRefresh] = useState(0);
   const [editor, setEditor] = useState(null), [calls, setCalls] = useState(null), [history, setHistory] = useState(null), [settings, setSettings] = useState(null), [confirm, setConfirm] = useState(null);
@@ -124,7 +125,7 @@ export default function WebhookWorkspace({ api, toast, Dialog, cache, search = '
         <label className="ops-field full"><span>执行命令 *</span><textarea className="webhook-code-input" required rows={5} maxLength={32768} spellCheck={false} autoCapitalize="none" value={editor.command} onChange={(e) => patch({ command: e.target.value })} placeholder={'curl --fail --max-time 25 …\n支持多行 Bash 命令'} /><small>curl 默认使用 IPv4；显式网络参数会保留。运行中的命令使用原配置，编辑后下次生效。</small></label>
         <label className="ops-field full"><span>备注</span><textarea rows={2} maxLength={1000} value={editor.note} onChange={(e) => patch({ note: e.target.value })} /></label>
         <div className="webhook-options"><label><input type="checkbox" checked={editor.enabled} onChange={(e) => patch({ enabled: e.target.checked })} /><span>启用任务<small>允许手动和外部触发</small></span></label><label><input type="checkbox" checked={editor.externalEnabled} onChange={(e) => patch({ externalEnabled: e.target.checked })} /><span>外部调用<small>独立 Token 验证</small></span></label></div>
-        <details className="webhook-advanced"><summary>兼容与通知设置</summary><div><label className="ops-toggle"><input type="checkbox" checked={editor.allowGet} onChange={(e) => patch({ allowGet: e.target.checked })} /><span>允许 GET 兼容调用</span></label><p>默认使用 POST 和请求头凭证。GET 链接含 Token，请勿公开分享。</p><RenewalBotPicker label="TG 通知机器人（默认不选）" bots={data.bots} value={editor.botIds} onChange={(botIds) => patch({ botIds })} /><p>每次执行结束通知一次。关联动态守护时由守护通知最终结果。</p></div></details>
+        <details className="webhook-advanced"><summary>兼容与通知设置</summary><div><label className="ops-toggle"><input type="checkbox" checked={editor.allowGet} onChange={(e) => patch({ allowGet: e.target.checked })} /><span>允许 GET 兼容调用</span></label><p>默认使用 POST 和请求头凭证。GET 链接含 Token，请勿公开分享。</p><RenewalBotPicker label="TG 通知机器人（默认不选）" bots={recordsInDisplayOrder(data.bots, botOrder)} value={editor.botIds} onChange={(botIds) => patch({ botIds })} /><p>每次执行结束通知一次。关联动态守护时由守护通知最终结果。</p></div></details>
         {formError ? <p className="auth-error full" role="alert">{formError}</p> : null}
       </form>
     </Dialog> : null}

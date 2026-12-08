@@ -711,41 +711,32 @@ export default function NotesWorkspace({
       refresh();
     });
   }
-  async function reorder(item, direction) {
-    await act(async () => {
-      await manager.flush();
-      const index = listing.documents.findIndex((d) => d.id === item.id),
-        other = listing.documents[index + direction];
-      if (!other) return;
-      const current = (await api(`/api/notes/documents/${item.id}`)).document;
-      const result = await api(`/api/notes/documents/${item.id}/move`, {
-        method: "POST",
-        body: JSON.stringify({
-          notebookId: book,
-          parentId: item.parentId,
-          revision: current.revision,
-          position: other.position + direction * 0.5,
-        }),
-      });
-      if (doc?.id === item.id) accept(result.document);
-      refresh();
-    });
+  function reorder(item, direction) {
+    const index = listing.documents.findIndex(d => d.id === item.id);
+    if (index < 0) return;
+    const target = listing.documents[index + direction];
+    if (target) return place(item, { targetId: target.id, placement: direction < 0 ? "before" : "after" });
   }
-  async function place(item, position) {
+  async function place(item, move) {
     await act(async () => {
       await manager.flush();
-      const current = (await api(`/api/notes/documents/${item.id}`)).document;
-      const result = await api(`/api/notes/documents/${item.id}/move`, {
-        method: "POST",
-        body: JSON.stringify({
-          notebookId: current.notebookId,
-          parentId: current.parentId,
-          revision: current.revision,
-          position,
-        }),
-      });
-      if (manager.get()?.id === item.id) accept(result.document);
-      refresh();
+      try {
+        const current = (await api(`/api/notes/documents/${item.id}`)).document;
+        const result = await api(`/api/notes/documents/${item.id}/move`, {
+          method: "POST",
+          body: JSON.stringify({
+            notebookId: item.notebookId,
+            parentId: item.parentId,
+            revision: current.revision,
+            ...move,
+          }),
+        });
+        if (manager.get()?.id === item.id) accept(result.document);
+        refresh();
+      } catch (error) {
+        if (error.status === 409 || error.status === 404) refresh();
+        throw error;
+      }
     });
   }
   const currentBook = books.find((b) => b.id === book);
@@ -946,7 +937,7 @@ export default function NotesWorkspace({
                         ),
                     );
                     if (source && source.id !== item.id)
-                      place(source, item.position - 0.25);
+                      place(source, { targetId: item.id, placement: "before" });
                   }}
                 >
                   <button
@@ -1184,7 +1175,7 @@ export default function NotesWorkspace({
                     <button
                       disabled={busy}
                       onClick={() =>
-                        place(doc, doc.position < 0 ? Date.now() : -Date.now())
+                        place(doc, { position: doc.position < 0 ? Date.now() : -Date.now() })
                       }
                     >
                       <ArrowUp />

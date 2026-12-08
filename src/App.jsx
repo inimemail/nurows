@@ -11,6 +11,7 @@ import { HISTORY_LABELS } from './HistoryRecords.jsx';
 import Dialog from './Dialog.jsx';
 import ServerGroupExportDialog from './ServerGroupExportDialog.jsx';
 import { copyNoteText } from './note-clipboard.js';
+import { copyName } from './copy-name.js';
 import { trackMobileViewport } from './mobile-viewport.js';
 import { canAutoFocusTerminal, isTerminalSubmitKey, terminalCopyText } from './terminal-interaction.js';
 import SettingsDialog, { HistoryBrowser } from './SettingsDialog.jsx';
@@ -23,6 +24,8 @@ const WebhookWorkspace = lazy(() => import('./WebhookWorkspace.jsx'));
 const AuthenticatorWorkspace = lazy(() => import('./AuthenticatorWorkspace.jsx'));
 const EpayWorkspace = lazy(() => import('./EpayWorkspace.jsx'));
 const TgHostingWorkspace = lazy(() => import('./TgHostingWorkspace.jsx'));
+
+const copyPasswordMissing = draft => Boolean(draft.passwordCopyError && !draft.password?.trim());
 
 const EMPTY_SERVER = {
   id: '',
@@ -439,6 +442,7 @@ export default function App() {
   const navigationVersion = useRef(0);
   const [workspaceSearchScope, setWorkspaceSearchScope] = useState(null);
   const [busy, setBusy] = useState({});
+  const editorSaves = useRef({ server: false, automation: false });
   const [selectedServerId, setSelectedServerId] = useState('');
   const [selectedCommandId, setSelectedCommandId] = useState('');
   const [selectedProxyId, setSelectedProxyId] = useState('');
@@ -806,7 +810,9 @@ export default function App() {
         revision = data.revision;
         setAutomationResults((current) => mergeCommandDelta(current, data));
         if (data.status === 'done') {
-          api('/api/state').then((nextState) => setState(nextState)).catch(() => undefined);
+          api('/api/state', { signal: controller.signal }).then(next => {
+            if (!cancelled) setState(current => ({ ...current, automationRuns: next.automationRuns }));
+          }).catch(() => undefined);
           if (automationCompletionNotifiedJobIdRef.current !== automationJobId) {
             automationCompletionNotifiedJobIdRef.current = automationJobId;
             toast('自动化任务执行完成');
@@ -1276,14 +1282,12 @@ export default function App() {
 
   async function duplicateAutomationTask(item) {
     if (!item) return;
+    const passwordRequest = Symbol();
     const steps = (item.steps?.length ? item.steps : EMPTY_AUTOMATION_TASK.steps).map((step) => ({ ...step, id: crypto.randomUUID() }));
     setAutomationTaskId('');
-    setAutomationDraft({ ...EMPTY_AUTOMATION_TASK, ...item, id: '', name: '', password: '', steps });
+    setAutomationDraft({ ...EMPTY_AUTOMATION_TASK, ...item, id: '', name: copyName(item.name), createdAt: '', updatedAt: '', password: '', passwordRequest, steps });
     setAutomationEditorOpen(true);
-    try {
-      const data = await api(`/api/automation-tasks/${item.id}/password`, { onUnauthorized: () => setAuth((current) => ({ ...current, authenticated: false })) });
-      setAutomationDraft((current) => (current.id === '' && current.name === '' ? { ...current, password: data.password || '' } : current));
-    } catch (error) { toast(error.message); }
+    await loadCopyPassword('automation-tasks', item.id, passwordRequest, setAutomationDraft);
   }
 
 
@@ -1335,19 +1339,22 @@ export default function App() {
   }
 
   async function saveAutomationTask() {
+    if (editorSaves.current.automation || automationDraft.passwordRequest || copyPasswordMissing(automationDraft)) return;
     if (!automationDraft.name.trim()) { toast('请填写自动化任务名称'); return; }
+    editorSaves.current.automation = true;
     try {
       setActionBusy('automationSave', true);
       const data = await api(automationDraft.id ? `/api/automation-tasks/${automationDraft.id}` : '/api/automation-tasks', {
         method: automationDraft.id ? 'PUT' : 'POST',
-        body: JSON.stringify(automationDraft)
+        body: JSON.stringify({ ...automationDraft, passwordCopyError: undefined })
       });
       setState(data.state);
       setAutomationTaskId(data.item?.id || automationDraft.id);
-      if (data.item) setAutomationDraft((current) => ({ ...current, ...data.item, password: '' }));
+      if (data.item) setAutomationDraft((current) => ({ ...current, ...data.item, password: '', passwordCopyError: undefined }));
       setAutomationEditorOpen(false);
       toast('自动化任务已保存');
-    } catch (error) { toast(error.message); } finally { setActionBusy('automationSave', false); }
+    } catch (error) { toast(error.message); }
+    finally { editorSaves.current.automation = false; setActionBusy('automationSave', false); }
   }
 
   function requestConfigDeleteAll(type) {
@@ -1513,19 +1520,39 @@ export default function App() {
 
   async function duplicateServer(item) {
     if (!item) return;
-    setServerDraft({ ...EMPTY_SERVER, ...item, id: '', name: '', host: '', password: '' });
+    const passwordRequest = Symbol();
+    setServerDraft({ ...EMPTY_SERVER, ...item, id: '', name: copyName(item.name), createdAt: '', updatedAt: '', password: '', passwordRequest });
     setSelectedServerId('');
     setShowServerPassword(false);
     setEditorDialog({ open: true, type: 'server', mode: 'create' });
+    await loadCopyPassword('servers', item.id, passwordRequest, setServerDraft);
+  }
+
+  async function loadCopyPassword(resource, id, request, setDraft) {
     try {
-      const data = await api(`/api/servers/${item.id}/password`, { onUnauthorized: () => setAuth((current) => ({ ...current, authenticated: false })) });
-      setServerDraft((current) => (current.id === '' && current.name === '' && current.host === '' ? { ...current, password: data.password || '' } : current));
-    } catch (error) { toast(error.message); }
+      const data = await api(`/api/${resource}/${encodeURIComponent(id)}/password`, {
+        timeoutMs: 15000,
+        onUnauthorized: () => setAuth((current) => ({ ...current, authenticated: false }))
+      });
+      setDraft(current => current.passwordRequest === request ? { ...current, password: data.password || '', passwordRequest: undefined } : current);
+    } catch (error) {
+      setDraft(current => current.passwordRequest === request
+        ? { ...current, passwordRequest: undefined, passwordCopyError: error.message }
+        : current);
+    }
   }
 
   function closeEditor() {
+    if (editorSaves.current.server) return;
     setEditorDialog((current) => ({ ...current, open: false, mode: 'edit' }));
     setShowServerPassword(false);
+    setServerDraft(current => ({ ...current, password: '', passwordRequest: undefined, passwordCopyError: undefined }));
+  }
+
+  function closeAutomationEditor() {
+    if (editorSaves.current.automation) return;
+    setAutomationEditorOpen(false);
+    setAutomationDraft(current => ({ ...current, password: '', passwordRequest: undefined, passwordCopyError: undefined }));
   }
 
   function requireSelectedItem(type) {
@@ -1573,9 +1600,11 @@ export default function App() {
   }, [editorDialog.open, editorDialog.type, serverDraft.id]);
 
   async function saveServer() {
+    if (editorSaves.current.server || serverDraft.passwordRequest || copyPasswordMissing(serverDraft)) return;
+    editorSaves.current.server = true;
     try {
       setActionBusy('saveServer', true);
-      const payload = { ...serverDraft, port: Number(serverDraft.port) || 22 };
+      const payload = { ...serverDraft, passwordCopyError: undefined, port: Number(serverDraft.port) || 22 };
       const data = await api(serverDraft.id ? `/api/servers/${serverDraft.id}` : '/api/servers', {
         method: serverDraft.id ? 'PUT' : 'POST',
         body: JSON.stringify(payload),
@@ -1583,13 +1612,15 @@ export default function App() {
       });
       setState(data.state);
       setSelectedServerId(serverDraft.id || data.item?.id || '');
-      closeEditor();
       toast(serverDraft.id ? '服务器已保存' : '服务器已新增');
     } catch (error) {
       toast(error.message);
+      return;
     } finally {
+      editorSaves.current.server = false;
       setActionBusy('saveServer', false);
     }
+    closeEditor();
   }
 
   async function removeServer(ids = []) {
@@ -3065,9 +3096,9 @@ export default function App() {
                   closeEditor();
                   openTerminal(selectedServer || serverDraft);
                 }}>终端</button> : null}
-                <button className="ghost" onClick={closeEditor}>取消</button>
-                <button className={'primary ' + (busy.saveServer ? 'is-loading' : '')} onClick={saveServer} disabled={busy.saveServer}>
-                  {busy.saveServer ? '保存中...' : '保存'}
+                <button className="ghost" onClick={closeEditor} disabled={busy.saveServer}>取消</button>
+                <button className={'primary ' + (busy.saveServer ? 'is-loading' : '')} onClick={saveServer} disabled={busy.saveServer || Boolean(serverDraft.passwordRequest) || copyPasswordMissing(serverDraft)}>
+                  {serverDraft.passwordRequest ? '读取密码中...' : busy.saveServer ? '保存中...' : '保存'}
                 </button>
               </div>
             </>
@@ -3091,6 +3122,7 @@ export default function App() {
                 <input
                   type={showServerPassword ? 'text' : 'password'}
                   value={serverDraft.password}
+                  disabled={Boolean(serverDraft.passwordRequest)}
                   placeholder={serverDraft.id ? '留空则保持不变' : ''}
                   onChange={(event) => setServerDraft((current) => ({ ...current, password: event.target.value }))}
                 />
@@ -3103,6 +3135,7 @@ export default function App() {
                   {showServerPassword ? <EyeOffIcon /> : <EyeIcon />}
                 </button>
               </div>
+              {copyPasswordMissing(serverDraft) ? <small className="auth-error" role="alert">原密码读取失败。{serverDraft.passwordCopyError}。请填写密码后保存。</small> : null}
             </Field>
             <Field label="分组">
               <select value={serverDraft.groupId} onChange={(event) => setServerDraft((current) => ({ ...current, groupId: event.target.value }))}>
@@ -3131,11 +3164,11 @@ export default function App() {
           title={automationDraft.id ? '编辑自动化任务' : '新增自动化任务'}
           xwide
           className="automation-editor-dialog"
-          onClose={() => setAutomationEditorOpen(false)}
+          onClose={closeAutomationEditor}
           footer={
             <>
               {automationDraft.id ? <button className="danger-text dialog-danger" onClick={() => openConfirm({ title: '删除自动化任务', message: '确认删除当前任务吗？', onConfirm: async () => { await deleteAutomationTask(); setAutomationEditorOpen(false); } })}>删除任务</button> : <span />}
-              <div className="dialog-actions"><button className="ghost" onClick={() => setAutomationEditorOpen(false)}>取消</button><button className={'primary ' + (busy.automationSave ? 'is-loading' : '')} onClick={saveAutomationTask} disabled={busy.automationSave}>{busy.automationSave ? '保存中...' : '保存任务'}</button></div>
+              <div className="dialog-actions"><button className="ghost" onClick={closeAutomationEditor} disabled={busy.automationSave}>取消</button><button className={'primary ' + (busy.automationSave ? 'is-loading' : '')} onClick={saveAutomationTask} disabled={busy.automationSave || Boolean(automationDraft.passwordRequest) || copyPasswordMissing(automationDraft)}>{automationDraft.passwordRequest ? '读取密码中...' : busy.automationSave ? '保存中...' : '保存任务'}</button></div>
             </>
           }
         >
@@ -3146,7 +3179,7 @@ export default function App() {
                 <Field label="任务名称"><input value={automationDraft.name} onChange={(e) => setAutomationDraft((c) => ({ ...c, name: e.target.value }))} placeholder="例如：批量初始化" /></Field>
                 <Field label="SSH 用户"><input value={automationDraft.username} onChange={(e) => setAutomationDraft((c) => ({ ...c, username: e.target.value }))} /></Field>
                 <Field label="端口"><input type="number" min="1" max="65535" value={automationDraft.port} onChange={(e) => setAutomationDraft((c) => ({ ...c, port: e.target.value }))} /></Field>
-                <Field label="密码"><input type="password" value={automationDraft.password} onChange={(e) => setAutomationDraft((c) => ({ ...c, password: e.target.value }))} placeholder={automationDraft.id ? '留空保持原密码' : '任务专用密码'} /></Field>
+                <Field label="密码"><input type="password" value={automationDraft.password} disabled={Boolean(automationDraft.passwordRequest)} onChange={(e) => setAutomationDraft((c) => ({ ...c, password: e.target.value }))} placeholder={automationDraft.id ? '留空保持原密码' : '任务专用密码'} />{copyPasswordMissing(automationDraft) ? <small className="auth-error" role="alert">原密码读取失败。{automationDraft.passwordCopyError}。请填写密码后保存。</small> : null}</Field>
                 <Field label="并发数"><input type="number" min="1" max="300" value={automationDraft.concurrency} onChange={(e) => setAutomationDraft((c) => ({ ...c, concurrency: Math.min(300, Math.max(1, Number(e.target.value) || 1)) }))} /></Field>
                 <Field label="失败重试"><input type="number" min="0" max="5" value={automationDraft.retryCount} onChange={(e) => setAutomationDraft((c) => ({ ...c, retryCount: e.target.value }))} /></Field>
                 <Field label="连接超时（秒）"><input type="number" min="3" max="120" value={automationDraft.connectTimeout} onChange={(e) => setAutomationDraft((c) => ({ ...c, connectTimeout: e.target.value }))} /></Field>
@@ -4849,6 +4882,7 @@ async function api(url, options = {}) {
       if (response.status === 401 && !authFree && onUnauthorized) onUnauthorized();
       const error = new Error(data.error || '请求失败');
       error.status = response.status;
+      if (typeof data.code === 'string') error.code = data.code;
       throw error;
     }
     return data;

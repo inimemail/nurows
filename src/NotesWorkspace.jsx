@@ -35,6 +35,7 @@ import NoteTree from "./NoteTree.jsx";
 import NoteOutline from "./NoteOutline.jsx";
 import { collectNoteHeadings, setHeadingSectionCollapsed } from "./note-headings.js";
 import { copyNoteText } from "./note-clipboard.js";
+import { copyName } from "./copy-name.js";
 import Dialog from "./Dialog.jsx";
 import { readWorkspaceLocation, saveWorkspaceLocation } from "./workspace-location.js";
 import "./notes.css";
@@ -533,28 +534,10 @@ export default function NotesWorkspace({
   function patch(value) {
     manager.update(value);
   }
-  async function duplicate() {
+  function duplicate() {
     const value = manager.get();
-    if (!value) return;
-    await act(async () => {
-      const result = await api("/api/notes/documents", {
-        method: "POST",
-        body: JSON.stringify({
-          ...value,
-          id: undefined,
-          title: `${value.title.slice(0, 190)}（副本）`,
-          parentId: null,
-        }),
-      });
-      clearDraft(value.id);
-      managerRef.current = manager;
-      await manager.flush().catch(() => {});
-      // A conflict must not prevent saving the local text as a separate document.
-      manager.discard();
-      accept(result.document);
-      refresh();
-      setError("");
-    });
+    if (!value || busyRef.current) return;
+    setDialog({ type: "copy", source: value, title: copyName(value.title, 200) });
   }
   async function submitDialog(e) {
     e.preventDefault();
@@ -585,6 +568,23 @@ export default function NotesWorkspace({
           .extendMarkRange("link")
           .setLink({ href })
           .run();
+      }
+      if (dialog.type === "copy") {
+        const { id, notebookId, parentId, body, tags, favorite } = dialog.source;
+        const result = await api("/api/notes/documents", {
+          method: "POST",
+          body: JSON.stringify({ title: data.get("title"), notebookId, parentId, body, tags, favorite }),
+        });
+        try {
+          await manager.flush();
+          clearDraft(id);
+        } catch {
+          rememberDraft(manager.get());
+        }
+        manager.discard();
+        accept(result.document);
+        refresh();
+        setError("");
       }
       if (dialog.type === "move") {
         await manager.flush();
@@ -1173,12 +1173,7 @@ export default function NotesWorkspace({
                         event.currentTarget.closest("details").open = false;
                     }}
                   >
-                    <button
-                      onClick={() => {
-                        duplicate();
-                      }}
-                      disabled={busy}
-                    >
+                    <button onClick={duplicate} disabled={busy}>
                       <Copy />
                       复制 / 另存副本
                     </button>
@@ -1430,6 +1425,7 @@ export default function NotesWorkspace({
           title={
             {
               book: dialog.id ? "编辑知识库" : "新建知识库",
+              copy: "复制文档",
               new: "新建文档",
               link: "插入链接",
               move: "移动文档",
@@ -1444,7 +1440,7 @@ export default function NotesWorkspace({
           wide={dialog.type === "versions"}
           onClose={() => !busy && setDialog(null)}
         >
-          {["book", "link", "move"].includes(dialog.type) ? (
+          {["book", "copy", "link", "move"].includes(dialog.type) ? (
             <form className="note-form" onSubmit={submitDialog}>
               {dialog.type === "book" ? (
                 <label>
@@ -1455,6 +1451,11 @@ export default function NotesWorkspace({
                     maxLength={200}
                     defaultValue={dialog.title || ""}
                   />
+                </label>
+              ) : dialog.type === "copy" ? (
+                <label>
+                  文档标题
+                  <input name="title" required maxLength={200} defaultValue={dialog.title} />
                 </label>
               ) : dialog.type === "link" ? (
                 <label>
@@ -1503,6 +1504,7 @@ export default function NotesWorkspace({
                     删除空知识库
                   </button>
                 ) : null}
+                {dialog.type === "copy" ? <button type="button" className="ghost" disabled={busy} onClick={() => setDialog(null)}>取消</button> : null}
                 <button className="primary" disabled={busy}>
                   保存
                 </button>

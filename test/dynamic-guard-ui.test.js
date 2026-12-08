@@ -36,6 +36,7 @@ function harness(api, data = fixture(), initialSearch = '', initialState = undef
       if (name === 'react/jsx-runtime') return { jsx, jsxs: jsx, Fragment: 'fragment' };
       if (name.endsWith('polling.js')) return { startPolling(callback) { poll = callback; return () => {}; } };
       if (name.endsWith('workspace-search.js')) return workspaceSearch;
+      if (name.endsWith('GuardSortableList.jsx')) return { default: 'guard-sort', __esModule: true };
       if (name.endsWith('.css')) return {};
       if (name.endsWith('HistoryRecords.jsx')) return () => null;
       throw Error(`Unexpected import ${name}`);
@@ -45,7 +46,8 @@ function harness(api, data = fixture(), initialSearch = '', initialState = undef
   function nodes(value = tree) {
     if (Array.isArray(value)) return value.flatMap((item) => nodes(item));
     if (!value || typeof value !== 'object') return [];
-    return [value, ...nodes(value.props?.children ?? null), ...nodes(value.props?.footer ?? null)];
+    const children = value.type === 'guard-sort' ? value.props.items.map(value.props.children) : value.props?.children;
+    return [value, ...nodes(children ?? null), ...nodes(value.props?.footer ?? null)];
   }
   const text = (value) => Array.isArray(value) ? value.map(text).join('') : value && typeof value === 'object' ? text(value.props?.children) : String(value ?? '');
   const button = (label) => nodes().find((node) => node.type === 'button' && text(node) === label);
@@ -74,6 +76,29 @@ test('dynamic guard search filters displayed tasks and leaves editor and polling
   assert.ok(view.nodes().some((node) => node.type === 'strong' && node.props.children === '没有匹配的动态 IP 守护任务'));
   view.setSearch('');
   assert.equal(view.nodes().filter((node) => node.props?.className === 'dynamic-card').length, 2);
+});
+
+test('dynamic guard sorting updates the cached order while discarding an older poll', async () => {
+  const data = fixture();
+  data.guards.push({ ...data.guards[0], id: 'two' });
+  const cache = { current: { data, offset: 0 } };
+  let finishPoll;
+  const view = harness(async (url, options) => {
+    if (url === '/api/dynamic-guards') return new Promise(resolve => { finishPoll = resolve; });
+    assert.equal(url, '/api/dynamic-guards/order');
+    assert.equal(options.method, 'PUT');
+    assert.deepEqual(JSON.parse(options.body), { id: 'two', targetId: 'one', placement: 'before' });
+    return { dynamicGuardOrder: ['two', 'one'] };
+  }, data, '', undefined, cache);
+  view.startPoll();
+  const stalePoll = view.poll();
+  const list = view.nodes().find(node => node.type === 'guard-sort');
+  await list.props.onReorder({ id: 'two', targetId: 'one', placement: 'before' });
+  finishPoll({ ...data, dynamicGuardOrder: ['one', 'two'] });
+  await stalePoll;
+  view.render();
+  assert.deepEqual(cache.current.data.dynamicGuardOrder, ['two', 'one']);
+  assert.deepEqual(view.nodes().find(node => node.type === 'guard-sort').props.order, ['two', 'one']);
 });
 
 test('waiting task remains editable and manually retryable, and saving keeps the encrypted command', async () => {

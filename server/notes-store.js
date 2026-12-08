@@ -219,7 +219,7 @@ export function createNotesStore(db, {attachmentDir} = {}) {
         )
         .get(book, pid).n;
       statement(
-        "INSERT INTO documents(id,notebook_id,parent_id,title,body,plain,summary,tags,position,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO documents(id,notebook_id,parent_id,title,body,plain,summary,tags,position,favorite,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
       ).run(
         id,
         book,
@@ -230,6 +230,7 @@ export function createNotesStore(db, {attachmentDir} = {}) {
         c.summary,
         c.tags,
         position,
+        input.favorite === true ? 1 : 0,
         time,
         time,
       );

@@ -1028,6 +1028,7 @@ svg {
 .ops-list { min-height: 0; flex: 1 1 0; overflow: auto; overscroll-behavior: contain; padding-top: 8px; }
 .ops-row { display: flex; align-items: center; justify-content: space-between; gap: 18px; min-height: 68px; padding: 12px 4px; border-bottom: 1px solid var(--border-card); }
 .ops-row:last-child { border-bottom: 0; }
+.ops-row-copyable { touch-action: manipulation; }
 .ops-guard-row .ops-row-main { flex: 1 1 240px; }
 .ops-guard-row .ops-row-side { flex-wrap: wrap; justify-content: flex-end; }
 .ops-guard-row .ops-row-actions { flex-wrap: wrap; justify-content: flex-end; overflow: visible; }

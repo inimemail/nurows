@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { addIpsToPool, createDnsBinding, createPoolWithIps, dnsBindingDesiredValues, dnsRecordLayout, normalizeRecordName, setDnsBindingIps, withRecordName, orchestrationDefaults, saveDnsBindingConfiguration } from '../server/orchestration.js';
+import { addIpsToPool, createDnsBinding, createPoolWithIps, dnsBindingDesiredValues, dnsRecordLayout, normalizeRecordName, setDnsBindingIps, withRecordName, orchestrationDefaults, registerOrchestrationRoutes, saveDnsBindingConfiguration } from '../server/orchestration.js';
 
 test('derives the root record from a complete domain', () => {
   assert.equal(withRecordName({ domain: 'example.com' }, 'example.com').recordName, '@');
@@ -93,4 +93,60 @@ test('confirmed DNS writes reject stale remote values and edited configuration b
       assert.deepEqual(remote, ['192.0.2.1']);
     }
   }
+});
+
+test('a copied binding sharing a guard record needs confirmation before the first provider read or write', async () => {
+  const state = { ...orchestrationDefaults(), dnsAccounts: [{ id: 'a', enabled: true, provider: 'cloudflare', credentialsEnc: 'synthetic' }],
+    dnsGuards: [{ id: 'original', accountId: 'other-credentials', domain: 'test.example.com', recordType: 'A' }] };
+  let remote = ['192.0.2.1'], reads = 0, writes = 0;
+  const routes = {};
+  const app = Object.fromEntries(['get', 'post', 'put', 'delete'].map(method => [method, (path, handler) => { routes[`${method} ${path}`] = handler; }]));
+  registerOrchestrationRoutes(app, {
+    readState: () => structuredClone(state), updateState: fn => fn(state), sanitizeState: value => value,
+    decryptSecret: () => '{}',
+    resolveDnsBinding: async (_state, _account, _credentials, binding) => ({ zone: { name: 'example.com' }, normalizedBinding: binding }),
+    readDnsRecord: async () => { reads++; return { values: remote }; },
+    writeDnsRecord: async (_account, _credentials, _zone, _binding, values) => { writes++; remote = values; return ['record']; }
+  });
+  const call = async body => {
+    const response = { code: 200, status(code) { this.code = code; return this; }, json(value) { this.body = value; } };
+    await routes['post /api/orchestration/:resource']({ params: { resource: 'dns-bindings' }, body, auth: { username: 'test' } }, response, error => { throw error; });
+    return response;
+  };
+  const body = { copy: true, name: '解析 Copy', domain: 'TEST.example.com.', accountId: 'a', recordType: 'A', updateMode: 'replace', backupIps: ['192.0.2.2'] };
+  const review = await call(body);
+  assert.equal(review.code, 409);
+  assert.equal(review.body.code, 'dns_copy_conflict');
+  assert.equal(reads, 0);
+  assert.equal(writes, 0);
+  assert.equal(state.dnsBindings.length, 0);
+  state.dnsGuards = [];
+  const remoteReview = await call(body);
+  assert.equal(remoteReview.code, 409);
+  assert.equal(remoteReview.body.code, 'dns_copy_conflict');
+  assert.equal(reads, 1);
+  assert.equal(writes, 0);
+  assert.equal(state.dnsBindings.length, 0);
+  const saved = await call({ ...body, confirmSharedDns: true });
+  assert.equal(saved.code, 200);
+  assert.equal(writes, 1);
+  assert.equal(state.dnsBindings.length, 1);
+  assert.equal(state.dnsBindings[0].domain, 'test.example.com');
+  assert.deepEqual(remote, ['192.0.2.2']);
+});
+
+test('concurrent DNS saves for the same domain and record type cannot start a second provider write', async () => {
+  let release;
+  const state = { ...orchestrationDefaults(), dnsAccounts: [{ id: 'a', provider: 'cloudflare', credentialsEnc: 'synthetic' }] };
+  const deps = {
+    readState: () => structuredClone(state), decryptSecret: () => '{}',
+    resolveDnsBinding: () => new Promise((_resolve, reject) => { release = reject; })
+  };
+  const body = { name: '解析', domain: 'test.example.com', accountId: 'a', recordType: 'A' };
+  const first = saveDnsBindingConfiguration(body, '', deps);
+  await assert.rejects(saveDnsBindingConfiguration(body, '', deps), /正在保存/);
+  release(new Error('synthetic provider failure'));
+  await assert.rejects(first, /synthetic provider failure/);
+  deps.resolveDnsBinding = () => { throw new Error('retry reached provider'); };
+  await assert.rejects(saveDnsBindingConfiguration(body, '', deps), /retry reached provider/);
 });

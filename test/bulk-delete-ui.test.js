@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import { transformSync } from 'esbuild';
 import * as searchHelpers from '../shared/workspace-search.js';
+import * as listOrder from '../shared/orchestration-order.js';
 import * as permissions from '../shared/telegram-permissions.js';
 import * as capabilities from '../shared/probe-capabilities.js';
 
@@ -23,6 +24,7 @@ function harness(file, props) {
       if (name === 'react/jsx-runtime') return { jsx, jsxs: jsx };
       if (name === 'lucide-react') return new Proxy({}, { get: (_, key) => String(key) });
       if (name.endsWith('workspace-search.js')) return searchHelpers;
+      if (name.endsWith('orchestration-order.js')) return listOrder;
       if (name.endsWith('telegram-permissions.js')) return permissions;
       if (name.endsWith('probe-capabilities.js')) return capabilities;
       if (name.endsWith('polling.js')) return { startPolling(fn) { poll = fn; return () => {}; } };

@@ -5,6 +5,7 @@ import vm from 'node:vm';
 import { transformSync } from 'esbuild';
 import * as renewals from '../shared/renewals.js';
 import * as searchHelpers from '../shared/workspace-search.js';
+import { copyName } from '../src/copy-name.js';
 
 const compiled = transformSync(fs.readFileSync(new URL('../src/RenewalWorkspace.jsx', import.meta.url), 'utf8'), { loader: 'jsx', format: 'cjs', jsx: 'automatic' }).code;
 const item = { id: 'one', version: 'v1', name: '香港入口', address: 'hk.example.com', price: '0.00', currency: 'USD', dueDate: '2026-09-24', botIds: ['bot'], note: '备注', notificationError: 'error' };
@@ -26,6 +27,7 @@ function harness(api = async () => fixture()) {
       if (name === 'lucide-react') return Object.fromEntries(['CalendarClock', 'Plus', 'Settings', 'Trash2', 'Copy', 'Pencil', 'MoreHorizontal', 'X', 'RefreshCw'].map((key) => [key, key]));
       if (name.endsWith('renewals.js')) return renewals;
       if (name.endsWith('workspace-search.js')) return searchHelpers;
+      if (name.endsWith('copy-name.js')) return { copyName };
       if (name.endsWith('polling.js')) return { startPolling(fn) { poll = fn; return () => {}; } };
       if (name.endsWith('.css')) return {};
       throw Error(name);
@@ -46,7 +48,7 @@ function harness(api = async () => fixture()) {
 test('renewal copy preserves selected bots and values but strips identity and reminder state', () => {
   const view = harness();
   const copy = view.exports.duplicateRenewal(item);
-  assert.equal(copy.name, ''); assert.equal(copy.address, '');
+  assert.equal(copy.name, `${item.name} Copy`); assert.equal(copy.address, item.address);
   for (const key of ['price', 'currency', 'dueDate', 'note']) assert.equal(copy[key], item[key]);
   assert.deepEqual([...copy.botIds], ['bot']);
   for (const key of ['id', 'version', 'notificationError', 'deliveries']) assert.equal(copy[key], undefined);
@@ -61,7 +63,9 @@ test('renewal search limits rendered rows, new entries default to no bots, and t
   const row = view.nodes().find((node) => node.type === 'article');
   row.props.onClick({ detail: 3, target: { closest: () => null } }); view.render();
   let editor = view.nodes().find((node) => node.type === view.exports.RenewalEditor);
-  assert.equal(editor.props.value.name, ''); assert.deepEqual([...editor.props.value.botIds], ['bot']);
+  assert.equal(editor.props.value.name, `${item.name} Copy`); assert.deepEqual([...editor.props.value.botIds], ['bot']);
+  assert.equal(editor.props.value.address, item.address);
+  assert.equal(editor.props.duplicate, 'address');
   view.button('取消').props.onClick(); view.render();
   view.button('添加').props.onClick(); view.render();
   editor = view.nodes().find((node) => node.type === view.exports.RenewalEditor);

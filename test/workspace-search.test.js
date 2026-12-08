@@ -5,6 +5,8 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import { transformSync } from 'esbuild';
 import * as search from '../shared/workspace-search.js';
+import * as listOrder from '../shared/orchestration-order.js';
+import { copyName } from '../src/copy-name.js';
 import * as permissions from '../shared/telegram-permissions.js';
 
 const cases = [
@@ -108,6 +110,8 @@ function harness() {
     if (path === 'react/jsx-runtime') return { jsx, jsxs: jsx };
     if (path === 'lucide-react') return {};
     if (path.endsWith('probe-capabilities.js')) return probeCapabilities;
+    if (path.endsWith('orchestration-order.js')) return listOrder;
+    if (path.endsWith('copy-name.js')) return { copyName };
     if (path.endsWith('workspace-search.js')) return search;
     if (path.endsWith('note-clipboard.js')) return { copyNoteText() {} };
     if (path.endsWith('telegram-permissions.js')) return permissions;
@@ -130,7 +134,8 @@ test('actual list renderers filter rows and preserve unfiltered editing context'
     const state = { ...related, [key]: [item, { id: 'other', name: 'other', address: '203.0.113.1' }] };
     let edited;
     const view = ui.renderSection(section, { state, search: keyword, guardSyncingIds: [], openEdit: (_type, target) => { edited = target; } });
-    const rows = section === 'guards' ? view.props.children.props.items.map(view.props.children.props.children) : view.props.children;
+    const sortable = view.props.children?.type === 'guard-sort' ? view.props.children.props : null;
+    const rows = sortable ? sortable.items.map(sortable.children) : view.props.children;
     assert.equal(rows.length, 1, section);
     const edit = nodes(rows[0].props.actions).find((node) => node.type === 'button' && ['编辑', '编辑规则'].includes(text(node)));
     if (edit) { edit.props.onClick(); assert.equal(edited, item); }
@@ -147,7 +152,7 @@ test('search propagates through workspace, follows sub-menu changes, and reaches
   let tree = h.render(props); h.runEffects();
   assert.equal(scopes.at(-1).section, 'nodes');
   let view = nodes(tree).find((node) => node.type === h.ui.DataView);
-  assert.equal(view.props.children.length, 1);
+  assert.equal(view.props.children.props.items.length, 1);
   nodes(tree).find((node) => node.type === 'button' && text(node).startsWith('DNS 守护')).props.onClick();
   tree = h.render(props); h.runEffects();
   assert.equal(scopes.at(-1).section, 'guards');

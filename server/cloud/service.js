@@ -334,11 +334,11 @@ export function createCloudService(deps) {
     return result;
   }
 
-  function normalizeRule(input, old) {
+  function normalizeRule(input, old, copySource) {
     if (!Array.isArray(input.profiles) || !input.profiles.length || input.profiles.length > MAX_CLOUD_RULE_ACCOUNTS) {
       fail('请为规则配置 1 至 ' + MAX_CLOUD_RULE_ACCOUNTS + ' 个云账号');
     }
-    const priorProfiles = new Map((old?.profiles || []).map(p => [p.accountId, p]));
+    const priorProfiles = new Map(((old || copySource)?.profiles || []).map(p => [p.accountId, p]));
     const grouped = input.profiles.some(profile => profile?.role !== undefined) || Boolean(old?.profiles.some(profile => profile.role));
     const listed = input.profiles.map(profile => {
       const account = get('accounts', text(profile?.accountId, 100));
@@ -2443,7 +2443,8 @@ export function createCloudService(deps) {
     },
     saveRule(input, id) {
       const previous = id ? get('rules', id) : null;
-      const rule = normalizeRule(input, previous);
+      const copySource = !id && input.copyFrom ? get('rules', text(input.copyFrom, 100)) : null;
+      const rule = normalizeRule(input, previous, copySource);
       if (rule.enabled) ensureRulePoolAvailable(rule);
       store.transaction(() => {
         store.save('rules', rule);

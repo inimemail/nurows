@@ -128,6 +128,23 @@ function fixture(t) {
   return { cloud, db, deps, account, rule, state, instances, actions, notices, outcomes, delays, initializations, advance, moveClock, reports, enable, vms, beginVerification };
 }
 
+test('copying a cloud rule preserves encrypted profile passwords and creates a fresh paused rule', t => {
+  const f = fixture(t);
+  const profile = f.rule.profiles[0];
+  const original = f.cloud.saveRule({ ...f.rule, profiles: [{ ...profile, spec: { ...profile.spec, password: 'test-password-123' } }] }, f.rule.id);
+  f.enable();
+  const source = f.cloud.rule(original.id);
+  assert.equal(source.enabled, true);
+  assert.equal(source.profiles[0].spec.passwordEnc, undefined);
+  const copy = f.cloud.saveRule({ ...source, id: undefined, copyFrom: source.id, name: source.name + ' Copy' });
+  assert.notEqual(copy.id, source.id);
+  assert.deepEqual(copy.profiles, source.profiles);
+  assert.equal(copy.enabled, false);
+  assert.equal(f.cloud.rule(source.id).enabled, true);
+  const savedSpec = f.cloud.store.get('rules', copy.id).profiles[0].spec;
+  assert.equal(f.deps.decrypt(savedSpec.passwordEnc), 'test-password-123');
+});
+
 test('removing the last account pauses its rule and clears local instances and contributed pool addresses', async t => {
   const f = fixture(t);
   f.enable();

@@ -4,6 +4,7 @@ import { registerDnsGuardBatchRoutes } from './dns-guard-batch.js';
 import { bulkDeleteIds, partitionDeletion } from './bulk-delete.js';
 import { poolExternalAccess, sanitizePoolExternalAccess, registerPoolExternalManagementRoutes, registerPoolExternalPublicRoutes } from './pool-external-api.js';
 import { dnsGuardOrder, moveDnsGuard } from '../shared/dns-guard-order.js';
+import { ORCHESTRATION_ORDERS } from '../shared/orchestration-order.js';
 import { telegramBotSelections } from '../shared/telegram-permissions.js';
 import { supportsPoolHealthCheck } from '../shared/probe-capabilities.js';
 import { execFile as execFileCallback } from 'node:child_process';
@@ -80,13 +81,13 @@ const dnsGuardSourceEpochs = new Map();
 const dnsGuardResolverIds = new WeakMap();
 let nextDnsGuardResolverId = 1;
 const DNS_GUARD_RUNTIME_KEYS = ['dnsGuards', 'probes', 'dnsAccounts', 'dnsZones', 'ipPools', 'ipAssets', 'ipLeases', 'incidents'];
+const orderResources = Object.values(ORCHESTRATION_ORDERS);
 
 export function orchestrationDefaults() {
   return {
     probes: [],
     probeTargets: [],
     dnsGuards: [],
-    dnsGuardOrder: [],
     dynamicGuards: [],
     dynamicGuardRuns: [],
     ipAssets: [],
@@ -101,14 +102,17 @@ export function orchestrationDefaults() {
     dnsChanges: [],
     dnsGuardRuns: [],
     auditLogs: [],
-    telegramBots: []
+    telegramBots: [],
+    ...Object.fromEntries(orderResources.map(({ orderKey }) => [orderKey, []]))
   };
 }
 
 export function normalizeOrchestrationState(parsed = {}) {
   const defaults = orchestrationDefaults();
   const normalized = Object.fromEntries(Object.keys(defaults).map((key) => [key, Array.isArray(parsed?.[key]) ? parsed[key] : defaults[key]]));
-  normalized.dnsGuardOrder = dnsGuardOrder(normalized.dnsGuards, normalized.dnsGuardOrder);
+  for (const { recordsKey, orderKey } of orderResources) {
+    normalized[orderKey] = dnsGuardOrder(normalized[recordsKey], normalized[orderKey]);
+  }
   normalized.telegramBots = normalized.telegramBots.map((bot) => ({ ...bot, ...telegramBotSelections(bot, parsed?.automationTasks) }));
   normalized.ipPools = normalized.ipPools.map(({ sharingMode, shareLimit, leaseMinutes, cooldownMinutes, alertChatIds, ...pool }) => pool);
   normalized.ipPools = normalized.ipPools.map((pool) => {
@@ -569,25 +573,25 @@ export function registerOrchestrationRoutes(app, deps) {
     deps.onDnsGuardChanged?.(req.params.id);
     res.json({ ok: true, guard: dnsGuardStatusSummary(updated) });
   });
-  app.put('/api/dns-guards/order', (req, res) => {
-    const { id, targetId, placement } = req.body || {};
-    if (typeof id !== 'string' || typeof targetId !== 'string' || id.length > 200 || targetId.length > 200 || !['before', 'after'].includes(placement)) {
-      return res.status(400).json({ error: '无效的排序请求' });
-    }
-    const current = deps.readDnsGuardOrderState?.() || deps.readState(['dnsGuards', 'dnsGuardOrder']);
-    if (![id, targetId].every(value => current.dnsGuards.some(guard => guard.id === value))) {
-      return res.status(404).json({ error: '守护任务已删除，请刷新列表后重试' });
-    }
-    const order = dnsGuardOrder(current.dnsGuards, current.dnsGuardOrder);
-    const next = moveDnsGuard(order, id, targetId, placement);
-    if (next.some((value, index) => value !== order[index])) {
-      (deps.updateDnsGuardOrderState || deps.updateState)(draft => {
-        draft.dnsGuardOrder = moveDnsGuard(dnsGuardOrder(draft.dnsGuards, draft.dnsGuardOrder), id, targetId, placement);
-        return draft;
-      });
-    }
-    res.json({ dnsGuardOrder: next });
-  });
+  for (const { resource, recordsKey, orderKey, label } of orderResources) {
+    app.put(`/api/${resource}/order`, (req, res) => {
+      const { id, targetId, placement } = req.body || {};
+      if (typeof id !== 'string' || typeof targetId !== 'string' || id.length > 200 || targetId.length > 200 || !['before', 'after'].includes(placement)) {
+        return res.status(400).json({ error: '无效的排序请求' });
+      }
+      const current = deps.readListOrderState?.(recordsKey, orderKey) || deps.readState([recordsKey, orderKey]);
+      const order = dnsGuardOrder(current[recordsKey], current[orderKey]);
+      if (!order.includes(id) || !order.includes(targetId)) {
+        return res.status(404).json({ error: `${label}已删除，请刷新列表后重试` });
+      }
+      const next = moveDnsGuard(order, id, targetId, placement);
+      if (next.some((value, index) => value !== order[index])) {
+        if (deps.writeListOrderState) deps.writeListOrderState(orderKey, next);
+        else deps.updateState(draft => ({ ...draft, [orderKey]: next }));
+      }
+      res.json({ [orderKey]: next });
+    });
+  }
   app.post('/api/dns-guards/ip-usage', (req, res) => {
     res.set?.('Cache-Control', 'no-store');
     let query;
@@ -602,14 +606,17 @@ export function registerOrchestrationRoutes(app, deps) {
   app.get('/api/orchestration/status/:section', (req, res) => {
     const views = {
       nodes: ['probes', 'telegramBots'], targets: ['probes', 'probeTargets', 'failoverPolicies'],
-      guards: ['probes', 'dnsGuards', 'dnsGuardOrder', 'dnsGuardRuns', 'dnsAccounts', 'ipPools', 'telegramBots'],
+      guards: ['probes', 'dnsGuards', 'dnsGuardRuns', 'dnsAccounts', 'ipPools', 'telegramBots'],
       policies: ['failoverPolicies', 'ipPools', 'dnsBindings', 'telegramBots', 'automationTasks'], incidents: ['incidents', 'probeTargets'],
       assets: ['ipAssets', 'ipPools', 'telegramBots'], pools: ['ipPools', 'ipAssets', 'telegramBots', 'probes'],
       usage: ['ipUsageRecords'], accounts: ['dnsAccounts'], bindings: ['dnsBindings', 'dnsAccounts'],
       changes: ['dnsChanges'], bots: ['telegramBots', 'automationTasks']
     };
-    const keys = Object.hasOwn(views, req.params.section) ? views[req.params.section] : null;
-    if (!keys) return res.status(400).json({ error: '未知状态视图' });
+    const section = req.params.section;
+    if (!Object.hasOwn(views, section)) return res.status(400).json({ error: '未知状态视图' });
+    const keys = views[section];
+    const orderKey = ORCHESTRATION_ORDERS[section]?.orderKey;
+    if (orderKey) keys.push(orderKey);
     const state = deps.readOrchestrationStatusState?.(keys) || deps.readState(keys);
     if (keys.includes('dnsGuards')) state.dnsGuards = (state.dnsGuards || []).map(dnsGuardStatusSummary);
     const safe = sanitizeOrchestrationState(state);
@@ -725,7 +732,8 @@ export function registerOrchestrationRoutes(app, deps) {
       if (key === 'ipAssets') removeIpAssets(draft, deleted, true);
       else if (key === 'probes') removeProbes(draft, deleted, deps);
       else draft[key] = (draft[key] || []).filter(item => !deleted.has(item.id));
-      if (key === 'dnsGuards') draft.dnsGuardOrder = (draft.dnsGuardOrder || []).filter(id => !deleted.has(id));
+      const order = orderResources.find(({ recordsKey }) => recordsKey === key);
+      if (order) draft[order.orderKey] = (draft[order.orderKey] || []).filter(id => !deleted.has(id));
       if (key === 'telegramBots') {
         for (const list of [draft.ipPools, draft.probes, draft.dnsGuards]) for (const item of list || []) item.alertBotIds = (item.alertBotIds || []).filter(id => !deleted.has(id));
         for (const item of [...(draft.dynamicGuards || []), ...(draft.renewals || [])]) item.botIds = (item.botIds || []).filter(id => !deleted.has(id));
@@ -741,9 +749,33 @@ export function registerOrchestrationRoutes(app, deps) {
   app.post('/api/orchestration/:resource', asyncRoute(async (req, res) => {
     const key = RESOURCE_MAP[req.params.resource];
     if (!key) return res.status(404).json({ error: '未知资源类型' });
+    if ((key === 'dnsGuards' || key === 'dnsBindings') && req.body?.copy === true) {
+      const domain = normalizeDomain(req.body.domain);
+      const recordType = key === 'dnsGuards' ? (req.body.recordType === 'AAAA' ? 'AAAA' : 'A')
+        : DNS_RECORD_TYPES.has(req.body.recordType) ? req.body.recordType : 'A';
+      if (dnsBindingRecordSaves.has(`${domain} ${recordType}`)) {
+        return res.status(409).json({ error: '同域名和类型的解析绑定正在保存，请稍后重试' });
+      }
+      if (req.body.confirmSharedDns !== true) {
+        const { dnsGuards, dnsBindings } = deps.readState(['dnsGuards', 'dnsBindings']);
+        // Different credentials can manage the same public zone.
+        const matches = item => item.domain === domain && (item.recordType || 'A') === recordType;
+        if (dnsGuards?.some(matches) || dnsBindings?.some(matches)) {
+          return res.status(409).json({
+            code: 'dns_copy_conflict',
+            error: `${domain} 的 ${recordType} 记录已有解析绑定或守护规则。继续保存可能更新原记录，或让多个规则管理同一条记录。`
+          });
+        }
+      }
+    }
     if (key === 'dnsBindings') {
-      const result = await saveDnsBindingConfiguration(req.body, '', deps, req.auth.username);
-      return res.json({ ok: true, item: sanitizeResource(key, result.item), state: deps.sanitizeState(result.state, req.auth) });
+      try {
+        const result = await saveDnsBindingConfiguration(req.body, '', deps, req.auth.username);
+        return res.json({ ok: true, item: sanitizeResource(key, result.item), state: deps.sanitizeState(result.state, req.auth) });
+      } catch (error) {
+        if (error.code !== 'dns_copy_conflict') throw error;
+        return res.status(409).json({ code: error.code, error: error.message });
+      }
     }
     let created;
     let ignoredAssetCount = 0;
@@ -1300,6 +1332,9 @@ export async function saveDnsBindingConfiguration(input, bindingId, deps, actor 
   const account = state.dnsAccounts.find((item) => item.id === candidate.accountId && item.enabled !== false);
   if (!account) throw new Error('DNS 账号不可用');
   const credentials = decryptCredentials(account, deps);
+  const recordKey = `${candidate.domain} ${candidate.recordType}`;
+  if (dnsBindingRecordSaves.has(recordKey)) throw new Error('同域名和类型的解析绑定正在保存，请稍后重试');
+  dnsBindingRecordSaves.add(recordKey);
   // Acquire before the first await, including account-only protection for a
   // new binding. Counts keep overlapping saves protected until both finish.
   const locks = [[dnsBindingSaveRuntime, candidate.id], [dnsAccountSaveRuntime, account.id]];
@@ -1308,6 +1343,7 @@ export async function saveDnsBindingConfiguration(input, bindingId, deps, actor 
   try {
     return await persistDnsBindingConfiguration(input, bindingId, deps, actor, { state, existing, candidate, account, credentials, resolveDnsBinding, readDnsRecord, writeDnsRecord });
   } finally {
+    dnsBindingRecordSaves.delete(recordKey);
     for (const [runtime, id] of locks) {
       const remaining = runtime.get(id) - 1;
       if (remaining) runtime.set(id, remaining);
@@ -1325,6 +1361,11 @@ async function persistDnsBindingConfiguration(input, bindingId, deps, actor, { s
     providerRecordIds: cleanTexts(remote.recordIds || (remote.recordId ? [remote.recordId] : []), 500)
   };
   const beforeValues = normalizeDnsRecordValues(remote.values, candidate.recordType);
+  if (!bindingId && input.copy === true && input.confirmSharedDns !== true
+    && (remote.values?.length || providerBinding.providerRecordId || providerBinding.providerRecordIds.length)) {
+    throw Object.assign(new Error(`${candidate.domain} 的 ${candidate.recordType} 记录已存在于 DNS 服务商。继续保存可能改变现有解析。`),
+      { code: 'dns_copy_conflict' });
+  }
   if (Array.isArray(input.expectedValues)) {
     if (!sameStringSet(beforeValues, input.expectedValues)) throw new Error('远程记录已变化，请重新读取并确认');
     const current = deps.readState(['dnsBindings']).dnsBindings.find((item) => item.id === bindingId);
@@ -1576,6 +1617,7 @@ export function requestWaitingIncidentRechecks(deps) {
 const dnsGuardRuntime = new Set();
 const dnsGuardProviderRuntime = new Set();
 const dnsBindingSaveRuntime = new Map();
+const dnsBindingRecordSaves = new Set();
 const dnsAccountSaveRuntime = new Map();
 const dnsGuardAssetWrites = new Map();
 const dnsGuardPreparationVersions = new Map();

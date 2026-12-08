@@ -5,6 +5,7 @@ import test from 'node:test';
 import { transformSync } from 'esbuild';
 import * as ordering from '../shared/dns-guard-order.js';
 import * as search from '../shared/workspace-search.js';
+import * as listOrder from '../shared/orchestration-order.js';
 import { orchestrationDefaults } from '../server/orchestration.js';
 
 const compiled = transformSync(fs.readFileSync(new URL('../src/GuardSortableList.jsx', import.meta.url), 'utf8'), { loader: 'jsx', format: 'cjs', jsx: 'automatic' }).code;
@@ -172,7 +173,7 @@ test('workspace polling keeps fresh status without overwriting a saved or pendin
   const jsx = (type, props) => ({ type, props });
   const module = { exports: {} };
   vm.runInNewContext(code, { module, exports: module.exports, structuredClone, URLSearchParams, window: { location: { search: '?tgSection=guards' } },
-    require: name => name === 'react' ? hooks : name === 'react/jsx-runtime' ? { jsx, jsxs: jsx } : name.endsWith('workspace-search.js') ? search : name.endsWith('polling.js') ? { startPolling: callback => { poll = callback; return () => {}; } } : {} });
+    require: name => name === 'react' ? hooks : name === 'react/jsx-runtime' ? { jsx, jsxs: jsx } : name.endsWith('orchestration-order.js') ? listOrder : name.endsWith('workspace-search.js') ? search : name.endsWith('polling.js') ? { startPolling: callback => { poll = callback; return () => {}; } } : {} });
   const tree = module.exports.default({ tab: 'probes', state, api: () => new Promise(done => { resolve = done; }), onState: fn => { state = fn(state); }, toast() {} });
   const nodes = value => Array.isArray(value) ? value.flatMap(nodes) : value && typeof value === 'object' ? [value, ...nodes(value.props?.children)] : [];
   const sortable = nodes(tree).find(node => node.props?.onSaving);

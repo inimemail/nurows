@@ -6,6 +6,8 @@ import test from 'node:test';
 import { transformSync } from 'esbuild';
 import * as telegramPermissions from '../shared/telegram-permissions.js';
 import * as workspaceSearch from '../shared/workspace-search.js';
+import * as listOrder from '../shared/orchestration-order.js';
+import { copyName } from '../src/copy-name.js';
 
 const compiled = transformSync(fs.readFileSync(new URL('../src/OrchestrationWorkspace.jsx', import.meta.url), 'utf8'), { loader: 'jsx', format: 'cjs', jsx: 'automatic' }).code;
 function harness(api, assets, search = '', extra = {}, tab = 'pools') {
@@ -26,6 +28,8 @@ function harness(api, assets, search = '', extra = {}, tab = 'pools') {
     if (path.endsWith('polling.js')) return { startPolling() {} };
     if (path.endsWith('telegram-permissions.js')) return telegramPermissions;
     if (path.endsWith('probe-capabilities.js')) return probeCapabilities;
+    if (path.endsWith('orchestration-order.js')) return listOrder;
+    if (path.endsWith('copy-name.js')) return { copyName };
     if (path.endsWith('workspace-search.js')) return workspaceSearch;
     if (path.endsWith('DynamicGuardWorkspace.jsx')) return { default: 'dynamic', __esModule: true };
     if (path.endsWith('GuardSortableList.jsx')) return { default: 'guard-sort', __esModule: true };

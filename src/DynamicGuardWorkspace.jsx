@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { startPolling } from '../shared/polling.js';
 import { filterWorkspaceRecords } from '../shared/workspace-search.js';
+import GuardSortableList from './GuardSortableList.jsx';
 import HistoryRecords from './HistoryRecords.jsx';
 import './dynamic-guard.css';
 
@@ -30,7 +31,7 @@ export function dynamicSnapshotKey(value) {
     id: probe.id, name: probe.name, enabled: probe.enabled, status: probe.status, lastSeenAt: probe.lastSeenAt
   }));
   const bots = (value?.bots || []).map((bot) => ({ id: bot.id, name: bot.name, enabled: bot.enabled, configured: bot.configured }));
-  return JSON.stringify([guards, probes, bots]);
+  return JSON.stringify([guards, probes, bots, value?.dynamicGuardOrder || []]);
 }
 
 function GuardCountdown({ guard, offset }) {
@@ -55,7 +56,8 @@ export default function DynamicGuardWorkspace({ api, toast, Dialog, onOpenHistor
   const [snapshot, setData] = useState(() => cache?.current?.data || null);
   // Use the already-sanitized bootstrap list immediately, including when it
   // arrives after mount. Subsequent visits use the latest small live snapshot.
-  const data = snapshot || { guards: initialState?.dynamicGuards || [], probes: initialState?.probes || [], bots: initialState?.telegramBots || [] };
+  const data = snapshot || { guards: initialState?.dynamicGuards || [], probes: initialState?.probes || [], bots: initialState?.telegramBots || [],
+    dynamicGuardOrder: initialState?.dynamicGuardOrder || [] };
   const loaded = Boolean(snapshot) || Array.isArray(initialState?.dynamicGuards);
   const [editor, setEditor] = useState(null);
   const [webhookTasks, setWebhookTasks] = useState([]);
@@ -133,6 +135,10 @@ export default function DynamicGuardWorkspace({ api, toast, Dialog, onOpenHistor
     try { return await api(url, { method, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(15000) }); }
     finally { generation.current++; if (mounted.current) setRefresh((value) => value + 1); }
   };
+  const reorder = async (move) => {
+    const { dynamicGuardOrder } = await mutate('/api/dynamic-guards/order', 'PUT', move);
+    publish({ ...latestData.current, dynamicGuardOrder });
+  };
   const patch = (value) => setEditor((current) => ({ ...current, ...value }));
   const openEditor = (guard) => { setFormError(''); setSettingsOpen(false); setEditor(guard ? { ...guard, command: '' } : structuredClone(DEFAULTS)); };
   const telegramLinkOpened = useRef(false);
@@ -202,7 +208,9 @@ export default function DynamicGuardWorkspace({ api, toast, Dialog, onOpenHistor
     </div>
     {error ? <div className="auth-error dynamic-load-error" role="alert"><span>读取失败：{error}，稍后自动重试</span><button className="ghost" onClick={() => setRefresh((value) => value + 1)}>重试</button></div> : null}
     <div className="ops-list dynamic-list">
-      {!loaded ? <div className="ops-empty" role="status"><strong>{error ? '暂时无法读取任务' : '正在加载动态 IP 守护任务…'}</strong><span>{error ? '可点击重试，或等待自动重新读取。' : '正在读取任务列表，不需要等待守护检查完成。'}</span></div> : !visibleGuards.length ? <div className="ops-empty"><strong>{search.trim() ? '没有匹配的动态 IP 守护任务' : '还没有动态 IP 守护任务'}</strong><span>{search.trim() ? '请更换关键词或清空顶部搜索。' : '填写 DDNS 域名和换 IP API 命令即可开始。'}</span></div> : visibleGuards.map((guard) => {
+      {!loaded ? <div className="ops-empty" role="status"><strong>{error ? '暂时无法读取任务' : '正在加载动态 IP 守护任务…'}</strong><span>{error ? '可点击重试，或等待自动重新读取。' : '正在读取任务列表，不需要等待守护检查完成。'}</span></div> : !visibleGuards.length ? <div className="ops-empty"><strong>{search.trim() ? '没有匹配的动态 IP 守护任务' : '还没有动态 IP 守护任务'}</strong><span>{search.trim() ? '请更换关键词或清空顶部搜索。' : '填写 DDNS 域名和换 IP API 命令即可开始。'}</span></div> :
+      <GuardSortableList items={visibleGuards} records={data.guards} order={data.dynamicGuardOrder} scope={search}
+        toast={toast} onReorder={reorder} disabled={Boolean(bulkDeletion?.busy)}>{(guard) => {
         const bad = ['query_error', 'command_error', 'limit', 'waiting_probe'].includes(guard.status);
         const tone = guard.status === 'healthy' ? 'ok' : bad ? 'bad' : 'warn';
         const locked = busyIds.includes(guard.id) || guard.status === 'executing' || guard.flow?.commandState === 'executing';
@@ -222,7 +230,7 @@ export default function DynamicGuardWorkspace({ api, toast, Dialog, onOpenHistor
             </div>
           </div>
         </article>;
-      })}
+      }}</GuardSortableList>}
     </div>
     {editor ? <Dialog title={editor.id ? '编辑动态 IP 守护' : '新增动态 IP 守护'} wide className="dynamic-editor" onClose={() => !saving && setEditor(null)}
       footer={<div className="dynamic-editor-footer"><button className="ghost" disabled={saving} onClick={() => setEditor(null)}>取消</button><button className="primary" form="dynamic-guard-form" type="submit" disabled={saving}>{saving ? '保存中...' : '保存任务'}</button></div>}>

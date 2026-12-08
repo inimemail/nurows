@@ -74,7 +74,9 @@ test("notes worker routes authenticate uploads/downloads and safely serve active
   const attachment = await upload.json();
   assert.equal(attachment.mime, "application/octet-stream");
   const withAttachment=(await (await call(`/api/notes/documents/${doc.id}`,{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify({...doc,body:`<p><a href="${attachment.url}">附件</a></p>`})})).json()).document;
-  const copied=(await (await call('/api/notes/documents',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...withAttachment,title:'副本'})})).json()).document;
+  const copied=(await (await call('/api/notes/documents',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...withAttachment,title:'文档 Copy',favorite:true})})).json()).document;
+  assert.equal(copied.title, '文档 Copy');
+  assert.equal(copied.favorite, true);
   assert.ok(!copied.body.includes(attachment.id));
   const copyId=copied.body.match(/attachments\/([a-f0-9-]{36})/)[1];
   await call(`/api/notes/documents/${doc.id}`,{method:'DELETE',headers:{'content-type':'application/json'},body:JSON.stringify({revision:withAttachment.revision})});

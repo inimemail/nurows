@@ -6,6 +6,8 @@ import test from 'node:test';
 import { transformSync } from 'esbuild';
 import * as permissions from '../shared/telegram-permissions.js';
 import * as workspaceSearch from '../shared/workspace-search.js';
+import * as listOrder from '../shared/orchestration-order.js';
+import { copyName } from '../src/copy-name.js';
 
 const source = fs.readFileSync(new URL('../src/OrchestrationWorkspace.jsx', import.meta.url), 'utf8');
 const compiled = transformSync(`${source}\nexport { BotEditor, normalizeDraft, serializeDraft, EMPTY };`, { loader: 'jsx', format: 'cjs', jsx: 'automatic' }).code;
@@ -18,6 +20,8 @@ function harness() {
     if (path === 'lucide-react') return {};
     if (path.endsWith('telegram-permissions.js')) return permissions;
     if (path.endsWith('probe-capabilities.js')) return probeCapabilities;
+    if (path.endsWith('orchestration-order.js')) return listOrder;
+    if (path.endsWith('copy-name.js')) return { copyName };
     if (path.endsWith('workspace-search.js')) return workspaceSearch;
     if (path.endsWith('note-clipboard.js')) return { copyNoteText() {} };
     if (path.endsWith('polling.js')) return {};

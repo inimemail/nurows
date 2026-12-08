@@ -5,6 +5,7 @@ import { CLOUD_INSTANCE_ACTIONS as ACTIONS, CLOUD_NETWORK, CLOUD_PROVIDERS, CLOU
   MAX_CLOUD_RULE_ACCOUNTS, MAX_CLOUD_RULE_REGIONS, MAX_CLOUD_RULE_TARGET, MAX_CLOUD_RULE_PARALLEL,
   cloudInstanceActionReason, cloudPrimaryRegionCount, cloudProfileWithDefaults, cloudProfileWithRegions, cloudRepairAction } from '../shared/cloud-providers.js';
 import { copyNoteText } from './note-clipboard.js';
+import { copyName } from './copy-name.js';
 import { readWorkspaceLocation, saveWorkspaceLocation } from './workspace-location.js';
 import Select from './CloudSelect.jsx';
 import { supportsPoolHealthCheck } from '../shared/probe-capabilities.js';
@@ -243,7 +244,10 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
   function openRule(item, duplicate = false) {
     const pending = { kind: 'rules', value: item, loading: true, duplicate };
     openEditor(pending);
-    readDialog('/rules/' + item.id, rule => openEditor({ kind: 'rules', duplicate, value: editRule(duplicate ? { ...rule, id: undefined, enabled: false, name: rule.name + ' 副本' } : rule) }),
+    readDialog('/rules/' + item.id, rule => openEditor({
+      kind: 'rules', duplicate,
+      value: editRule(duplicate ? { ...rule, id: undefined, copyFrom: rule.id, name: copyName(rule.name, 120) } : rule)
+    }),
       error => setEditor({ ...pending, error }));
   }
   function saveEditor() {

@@ -3,11 +3,12 @@ import test from 'node:test';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import { dnsGuardOrder, moveDnsGuard } from '../shared/dns-guard-order.js';
+import { ORCHESTRATION_ORDERS } from '../shared/orchestration-order.js';
 import { normalizeOrchestrationState, orchestrationDefaults, registerOrchestrationRoutes } from '../server/orchestration.js';
 
 const guards = ['a', 'hidden', 'b', 'c'].map(id => ({ id, name: id, cycle: { id: `cycle-${id}` }, currentValues: ['192.0.2.1'] }));
-function fixture() {
-  let state = { ...orchestrationDefaults(), dnsGuards: structuredClone(guards) };
+function fixture(collections = {}) {
+  let state = { ...orchestrationDefaults(), dnsGuards: structuredClone(guards), dnsBindings: structuredClone(guards), ...collections };
   const routes = {};
   let writes = 0;
   registerOrchestrationRoutes(Object.fromEntries(['get', 'post', 'put', 'delete'].map(method => [method, (path, handler) => { routes[`${method} ${path}`] = handler; }])), {
@@ -54,9 +55,42 @@ test('bad inputs/deleted targets never modify state', () => {
   assert.deepEqual(moveDnsGuard(['a', 'b'], 'a', 'gone', 'after'), ['a', 'b']);
 });
 
+test('binding moves retain filtered records and persist independently of guards and DNS configuration', () => {
+  const f = fixture();
+  const route = 'put /api/dns-bindings/order';
+  const res = f.call({ id: 'a', targetId: 'b', placement: 'after' }, route);
+  assert.deepEqual(res.data, { dnsBindingOrder: ['hidden', 'b', 'a', 'c'] });
+  assert.deepEqual(f.state().dnsGuardOrder, []);
+  assert.deepEqual(f.state().dnsBindings, guards);
+  assert.deepEqual(f.call({}, 'get /api/orchestration/status/:section', { section: 'bindings' }).data.dnsBindingOrder, res.data.dnsBindingOrder);
+  assert.deepEqual(normalizeOrchestrationState(f.state()).dnsBindingOrder, res.data.dnsBindingOrder);
+  assert.equal(f.call({ id: 'a', targetId: 'missing', placement: 'after' }, route).code, 404);
+  assert.equal(f.writes(), 1);
+});
+
+test('every configuration list saves its own display order without moving runtime records', () => {
+  const sections = ['nodes', 'targets', 'dynamic', 'policies', 'pools', 'accounts', 'bots'];
+  const collections = Object.fromEntries(sections.map(section => [ORCHESTRATION_ORDERS[section].recordsKey, structuredClone(guards)]));
+  const f = fixture(collections);
+  for (const section of sections) {
+    const { resource, orderKey, recordsKey } = ORCHESTRATION_ORDERS[section];
+    const res = f.call({ id: 'b', targetId: 'a', placement: 'before' }, `put /api/${resource}/order`);
+    const expected = ['b', 'a', 'hidden', 'c'];
+    assert.deepEqual(res.data, { [orderKey]: expected });
+    assert.deepEqual(f.state()[recordsKey], collections[recordsKey]);
+    assert.deepEqual(normalizeOrchestrationState(f.state())[orderKey], expected);
+    if (section !== 'dynamic') {
+      assert.deepEqual(f.call({}, 'get /api/orchestration/status/:section', { section }).data[orderKey], expected);
+    }
+  }
+  assert.equal(f.writes(), sections.length);
+  assert.deepEqual(f.state().dnsGuardOrder, []);
+  assert.deepEqual(f.state().dnsBindingOrder, []);
+});
+
 test('production order storage projects only IDs, keeps all runtime objects, and publishes only after a successful write', () => {
   const source = fs.readFileSync(new URL('../server/index.js', import.meta.url), 'utf8');
-  const start = source.indexOf('function readDnsGuardOrderState()');
+  const start = source.indexOf('function readListOrderState(');
   const end = source.indexOf('function updateRenewalState', start);
   assert.ok(start > 0 && end > start);
   let cachedState = { ...orchestrationDefaults(), dnsGuards: structuredClone(guards), ipAssets: [{ id: 'asset' }] };
@@ -69,15 +103,16 @@ test('production order storage projects only IDs, keeps all runtime objects, and
   };
   vm.createContext(context);
   vm.runInContext(source.slice(start, end), context);
-  const snapshot = context.readDnsGuardOrderState();
+  const snapshot = context.readListOrderState('dnsGuards', 'dnsGuardOrder');
   assert.deepEqual(Array.from(snapshot.dnsGuards, guard => Object.keys(guard)), guards.map(() => ['id']));
   snapshot.dnsGuards[0].id = 'changed';
   assert.equal(cachedState.dnsGuards[0].id, 'a');
+  const order = ['c', 'a', 'hidden', 'b'];
   fail = true;
-  assert.throws(() => context.updateDnsGuardOrderState(draft => { draft.dnsGuardOrder = ['c', 'a', 'hidden', 'b']; }), /disk full/);
+  assert.throws(() => context.writeListOrderState('dnsGuardOrder', order), /disk full/);
   assert.equal(cachedState, initial);
   fail = false;
-  context.updateDnsGuardOrderState(draft => { draft.dnsGuardOrder = ['c', 'a', 'hidden', 'b']; });
+  context.writeListOrderState('dnsGuardOrder', order);
   assert.notEqual(cachedState, initial);
   assert.equal(cachedState.dnsGuards, initial.dnsGuards);
   assert.equal(cachedState.ipAssets, initial.ipAssets);
@@ -89,8 +124,8 @@ test('sorting uses lightweight projection and writer without reading full state 
   const routes = {};
   registerOrchestrationRoutes(Object.fromEntries(['get', 'post', 'put', 'delete'].map(method => [method, (path, handler) => { routes[`${method} ${path}`] = handler; }])), {
     readState() { assert.fail('must not clone runtime state'); }, updateState() { assert.fail('must not scan pools'); },
-    readDnsGuardOrderState: () => ({ dnsGuards: guards.map(({ id }) => ({ id })), dnsGuardOrder: order }),
-    updateDnsGuardOrderState: fn => { const draft = { dnsGuards: guards.map(({ id }) => ({ id })), dnsGuardOrder: order }; fn(draft); order = draft.dnsGuardOrder; writes++; }
+    readListOrderState: (recordsKey, orderKey) => ({ [recordsKey]: guards.map(({ id }) => ({ id })), [orderKey]: order }),
+    writeListOrderState: (orderKey, next) => { assert.equal(orderKey, 'dnsGuardOrder'); order = next; writes++; }
   });
   let result;
   const res = { json: value => { result = value; } };

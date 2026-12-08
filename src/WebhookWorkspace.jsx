@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Webhook, Plus, Settings, History, Play, Copy, Pencil, MoreHorizontal, Trash2, RefreshCw, Square, Eye, EyeOff, Link } from 'lucide-react';
 import { startPolling } from '../shared/polling.js';
 import { copyNoteText } from './note-clipboard.js';
+import { copyName } from './copy-name.js';
 import { RenewalBotPicker } from './RenewalWorkspace.jsx';
 import './webhooks.css';
 
@@ -59,8 +60,8 @@ export default function WebhookWorkspace({ api, toast, Dialog, cache, search = '
     if (opening || busy) return;
     const version = ++editorRequest.current; setOpening(item.id); setFormError('');
     try {
-      const result = await api(`/api/webhooks/${item.id}`);
-      if (mounted.current && version === editorRequest.current) setEditor(duplicate ? { ...result, id: undefined, version: undefined, name: `${result.name} 副本`.slice(0, 120), enabled: false } : result);
+      const result = await api(`/api/webhooks/${item.id}`, { timeoutMs: 15000 });
+      if (mounted.current && version === editorRequest.current) setEditor(duplicate ? { ...result, id: undefined, version: undefined, name: copyName(result.name, 120) } : result);
     } catch (err) { if (mounted.current && version === editorRequest.current) toast(err.message); }
     finally { if (mounted.current && version === editorRequest.current) setOpening(''); }
   }

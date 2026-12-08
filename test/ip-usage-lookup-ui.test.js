@@ -4,6 +4,7 @@ import vm from 'node:vm';
 import test from 'node:test';
 import { transformSync } from 'esbuild';
 import * as workspaceSearch from '../shared/workspace-search.js';
+import * as listOrder from '../shared/orchestration-order.js';
 
 const compiled = transformSync(fs.readFileSync(new URL('../src/OrchestrationWorkspace.jsx', import.meta.url), 'utf8') + '\nexport { renderSection, DataView };', { loader: 'jsx', format: 'cjs', jsx: 'automatic' }).code;
 function harness(api = async () => fixture()) {
@@ -20,6 +21,7 @@ function harness(api = async () => fixture()) {
     if (path === 'react') return { useState, useRef: initial => useState({ current: initial })[0], useMemo: fn => fn(), useEffect(fn) { if (!cleanups.length) cleanups.push(fn()); } };
     if (path === 'react/jsx-runtime') return { jsx, jsxs: jsx };
     if (path.endsWith('note-clipboard.js')) return { async copyNoteText(value) { copies.push(value); } };
+    if (path.endsWith('orchestration-order.js')) return listOrder;
     if (path.endsWith('workspace-search.js')) return workspaceSearch;
     return {};
   } });

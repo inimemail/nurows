@@ -508,8 +508,9 @@ export function registerDynamicGuardRoutes(app, deps, service) {
   app.get('/api/dynamic-guards', route((_req, res) => {
     res.set('Cache-Control', 'no-store');
     if (deps.readDynamicGuardStatus) { res.json(deps.readDynamicGuardStatus()); return; }
-    const state = deps.readState(['dynamicGuards', 'probes', 'telegramBots']);
+    const state = deps.readState(['dynamicGuards', 'dynamicGuardOrder', 'probes', 'telegramBots']);
     res.json({ guards: (state.dynamicGuards || []).map((guard) => sanitizeDynamicGuard(guard)),
+      dynamicGuardOrder: state.dynamicGuardOrder || [],
       probes: (state.probes || []).map(({ id, name, enabled, status, lastSeenAt }) => ({ id, name, enabled, status, lastSeenAt })),
       bots: (state.telegramBots || []).map(({ id, name, enabled, tokenEnc }) => ({ id, name, enabled, configured: Boolean(tokenEnc) })), serverTime: Date.now() });
   }));

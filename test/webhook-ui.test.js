@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import { transformSync } from 'esbuild';
+import { copyName } from '../src/copy-name.js';
 
 const compiled = transformSync(fs.readFileSync(new URL('../src/WebhookWorkspace.jsx', import.meta.url), 'utf8'), {
   loader: 'jsx', format: 'cjs', jsx: 'automatic'
@@ -29,6 +30,7 @@ function harness(api, data = fixture()) {
       if (name === 'lucide-react') return new Proxy({}, { get: (_target, key) => String(key) });
       if (name.endsWith('polling.js')) return { startPolling(callback) { poll = callback; return () => {}; } };
       if (name.endsWith('note-clipboard.js')) return {};
+      if (name.endsWith('copy-name.js')) return { copyName };
       if (name.endsWith('RenewalWorkspace.jsx')) return { RenewalBotPicker: 'bot-picker' };
       if (name.endsWith('.css')) return {};
       throw Error(name);
@@ -49,16 +51,17 @@ test('Webhook cached list paints immediately without loading commands or tokens'
   assert.ok(view.button('新建任务'));
 });
 
-test('copy fetches only selected command and keeps bots while initially disabling the new task', async () => {
+test('copy loads the selected Webhook and opens a draft with its name, command, bots and enabled state', async () => {
   const requests = [];
   const view = harness(async (url) => { requests.push(url); return { ...fixture().tasks[0], command: 'curl -4 example.test', serverId: '' }; });
   const duplicate = view.button('复制');
   duplicate.props.onClick({ currentTarget: { closest: () => ({ open: true }) } });
   await flush(); view.render();
   assert.deepEqual(requests, ['/api/webhooks/one']);
+  assert.ok(view.nodes().some((node) => node.type === 'input' && node.props.value === '更换 IP Copy'));
   assert.ok(view.nodes().some((node) => node.type === 'textarea' && node.props.value === 'curl -4 example.test'));
   const checks = view.nodes().filter((node) => node.type === 'input' && node.props.type === 'checkbox');
-  assert.equal(checks[0].props.checked, false);
+  assert.equal(checks[0].props.checked, true);
   const picker = view.nodes().find((node) => node.type === 'bot-picker');
   assert.deepEqual(picker.props.value, ['bot']);
 });

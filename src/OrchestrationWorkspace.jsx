@@ -3,11 +3,13 @@ import { LoaderCircle, Plus, ScanSearch, Trash2 } from 'lucide-react';
 import { startPolling } from '../shared/polling.js';
 import { TELEGRAM_FEATURES, telegramScopes, telegramBotSelections } from '../shared/telegram-permissions.js';
 import { WORKSPACE_SEARCH, filterWorkspaceRecords } from '../shared/workspace-search.js';
+import { ORCHESTRATION_ORDERS } from '../shared/orchestration-order.js';
 import { supportsPoolHealthCheck, POOL_HEALTH_PROBE_VERSION } from '../shared/probe-capabilities.js';
 import DynamicGuardWorkspace from './DynamicGuardWorkspace.jsx';
 import GuardSortableList from './GuardSortableList.jsx';
 import PoolExternalAccessDialog from './PoolExternalAccessDialog.jsx';
 import DnsGuardBatchDialog from './DnsGuardBatchDialog.jsx';
+import { copyName } from './copy-name.js';
 import { copyNoteText as copyText } from './note-clipboard.js';
 
 const PROVIDERS = {
@@ -22,6 +24,7 @@ const STATUS = { online: '在线', offline: '离线', pending: '待接入', revo
 const BULK_SECTIONS = { nodes: ['probes', '探针节点'], targets: ['probe-targets', '检查目标'],
   guards: ['dns-guards', 'DNS 守护'], policies: ['failover-policies', '切换策略'], bots: ['telegram-bots', 'Telegram 机器人'],
   assets: ['ip-assets', 'IP 资产'], pools: ['ip-pools', '备用池'], accounts: ['dns-accounts', '服务商账号'], bindings: ['dns-bindings', '解析绑定'] };
+const listOrderKeys = Object.values(ORCHESTRATION_ORDERS).map(({ orderKey }) => orderKey);
 
 const EMPTY = {
   probe: { name: '', region: '', carrier: '', maxConcurrency: 100, enabled: true, alertBotIds: [] },
@@ -48,6 +51,8 @@ export default function OrchestrationWorkspace({ tab, state, stateReady = true, 
   };
   const [editor, setEditor] = useState({ open: false, type: '', value: null });
   const [editorBusy, setEditorBusy] = useState(false);
+  const editorSaving = useRef(false);
+  const [dnsCopyConfirmation, setDnsCopyConfirmation] = useState(null);
   const probeDeletingRef = useRef(new Set());
   const [dnsDeletion, setDnsDeletion] = useState(null);
   const dnsDeletingRef = useRef(false);
@@ -76,26 +81,25 @@ export default function OrchestrationWorkspace({ tab, state, stateReady = true, 
   const [guardSyncingIds, setGuardSyncingIds] = useState([]);
   const guardSourcesTogglingRef = useRef(new Set());
   const [guardSourcesTogglingIds, setGuardSourcesTogglingIds] = useState([]);
-  const guardOrderChange = useRef({ version: 0, saving: false });
-  const staleGuardOrderStates = useRef(new WeakSet());
+  const orderChange = useRef({ version: 0, saving: false });
+  const staleOrderStates = useRef(new WeakSet());
   const api = useMemo(() => async (...args) => {
-    const version = guardOrderChange.current.version;
+    const version = orderChange.current.version;
     const data = await requestApi(...args);
-    if (data?.state && (guardOrderChange.current.saving || version !== guardOrderChange.current.version)) {
-      staleGuardOrderStates.current.add(data.state);
+    if (data?.state && (orderChange.current.saving || version !== orderChange.current.version)) {
+      staleOrderStates.current.add(data.state);
     }
     return data;
   }, [requestApi]);
   const onState = useMemo(() => next => {
-    // Remote reads/edits also return full snapshots, sometimes after a newer
-    // sort has completed. Preserve only the newer display order, not old status.
-    if (next && typeof next === 'object' && staleGuardOrderStates.current.has(next)) {
-      publishState(current => ({ ...next, dnsGuardOrder: current.dnsGuardOrder }));
+    // A remote read or edit can return a snapshot taken before the latest move.
+    if (next && typeof next === 'object' && staleOrderStates.current.has(next)) {
+      publishState(current => ({ ...next, ...Object.fromEntries(listOrderKeys.map(key => [key, current[key]])) }));
     } else publishState(next);
   }, [publishState]);
-  const onGuardOrderSaving = (saving) => {
-    if (saving && guardOrderChange.current.saving) return false;
-    guardOrderChange.current = { version: guardOrderChange.current.version + 1, saving };
+  const onOrderSaving = (saving) => {
+    if (saving && orderChange.current.saving) return false;
+    orderChange.current = { version: orderChange.current.version + 1, saving };
     return true;
   };
   const sections = tab === 'probes'
@@ -106,6 +110,7 @@ export default function OrchestrationWorkspace({ tab, state, stateReady = true, 
         ? [['bots', '机器人配置']]
         : [['accounts', '服务商账号'], ['bindings', '解析绑定'], ['changes', '变更记录']];
   const active = sections.some(([key]) => key === section) ? section : sections[0][0];
+  const activeOrderKey = ORCHESTRATION_ORDERS[active]?.orderKey;
   useEffect(() => { onSearchScopeChange?.({ tab, section: active }); }, [tab, active, onSearchScopeChange]);
   const newestAssets = useMemo(() => active === 'assets' ? sortAssetsNewestFirst(state.ipAssets || []) : [], [active, state.ipAssets]);
   const visibleRecords = useMemo(() => ['dynamic', 'usage'].includes(active) ? [] : filterWorkspaceRecords(active, active === 'assets' ? newestAssets : state[WORKSPACE_SEARCH[active]?.key] || [], search, state, PROVIDERS), [active, state, search, newestAssets]);
@@ -119,14 +124,16 @@ export default function OrchestrationWorkspace({ tab, state, stateReady = true, 
     const stop = startPolling(async (signal) => {
       if (bulkDeletingRef.current) return;
       const mutationVersion = bulkMutationVersion.current;
-      const orderVersion = guardOrderChange.current.version;
+      const orderVersion = orderChange.current.version;
       const data = await api(`/api/orchestration/status/${active}`, { signal });
       if (bulkDeletingRef.current || mutationVersion !== bulkMutationVersion.current) return;
-      if (guardOrderChange.current.saving || orderVersion !== guardOrderChange.current.version) delete data.dnsGuardOrder;
+      if (activeOrderKey && (orderChange.current.saving || orderVersion !== orderChange.current.version)) {
+        delete data[activeOrderKey];
+      }
       if (!cancelled && !signal?.aborted) onState((current) => ({ ...current, ...data }));
     }, guardCheckActive || poolCheckActive ? 5000 : 10000);
     return () => { cancelled = true; stop(); };
-  }, [api, onState, stateReady, active, guardCheckActive, poolCheckActive, historyRevision, historyClearing]);
+  }, [api, onState, stateReady, active, activeOrderKey, guardCheckActive, poolCheckActive, historyRevision, historyClearing]);
 
   useEffect(() => {
     if (!stateReady || !Array.isArray(state.probes)) return;
@@ -154,21 +161,44 @@ export default function OrchestrationWorkspace({ tab, state, stateReady = true, 
   }, [state]);
   const duplicateRecord = async (type, source) => {
     setEditorBusy(false);
-    const next = { ...normalizeDraft(type, source), id: '', name: '', createdAt: '', updatedAt: '' };
-    if (type === 'target') Object.assign(next, { address: '', health: 'unknown', observations: {}, lastCheckAt: '', checkNowAt: '' });
-    if (type === 'guard') Object.assign(next, { domain: '', status: 'queued', message: '', currentValues: [], ownedValues: [], sourceOwnedValues: [], sourceState: {}, cycle: null, lastCheckAt: '', nextCheckAt: '', lastError: '', providerRecordIds: [] });
-    if (type === 'binding') Object.assign(next, { domain: '', zoneId: '', recordName: '', providerRecordId: '', providerRecordIds: [], managedValues: [], lastSyncAt: '', lastSyncError: '' });
+    const next = { ...normalizeDraft(type, source), id: '', name: copyName(source.name, 200), createdAt: '', updatedAt: '' };
+    if (type === 'target') Object.assign(next, { health: 'unknown', observations: {}, lastCheckAt: '', checkNowAt: '' });
+    if (type === 'guard') Object.assign(next, { status: 'queued', message: '', currentValues: [], ownedValues: [], sourceOwnedValues: [], sourceState: {}, cycle: null, lastCheckAt: '', nextCheckAt: '', lastError: '', providerRecordIds: [] });
+    if (type === 'binding') {
+      const addressRecord = ['A', 'AAAA'].includes(next.recordType);
+      if (addressRecord && !next.backupIps?.length && !next.ddnsSources?.length) {
+        next.backupIps = [...(source.currentValues?.length ? source.currentValues : source.managedValues || [])];
+      } else if (!addressRecord && !next.recordValues?.length) {
+        next.recordValues = [...(source.currentValues || [])];
+      }
+      Object.assign(next, { zoneId: '', recordName: '', providerRecordId: '', providerRecordIds: [], currentValues: [], managedValues: [], lastSyncAt: '', lastSyncError: '' });
+    }
     if (type === 'account') Object.assign(next, { credentials: {}, configured: false, status: 'untested', lastTestAt: '', lastError: '' });
-    setEditor({ open: true, type, value: next });
-    if (type === 'account' && source.id && source.configured) {
-      try {
-        const data = await api(`/api/dns-accounts/${source.id}/credentials`);
-        setEditor((current) => current.open && current.type === 'account' && !current.value.id && current.value.provider === source.provider
-          ? { ...current, value: { ...current.value, credentials: { ...(data.credentials || {}), ...(current.value.credentials || {}) }, configured: true } }
-          : current);
-      } catch (error) { toast(error.message); }
+    const credentialSource = type === 'account' && source.configured ? source.id : '';
+    setEditor({ open: true, type, value: next, copied: true, credentialSource });
+    if (credentialSource) await loadCopyCredentials(credentialSource);
+  };
+  const loadCopyCredentials = async (id) => {
+    const request = Symbol();
+    setEditor(current => ({ ...current, credentialRequest: request, credentialError: '' }));
+    try {
+      const data = await api(`/api/dns-accounts/${encodeURIComponent(id)}/credentials`, { timeoutMs: 15000 });
+      setEditor(current => current.credentialRequest === request
+        ? { ...current, credentialRequest: null, value: { ...current.value, credentials: { ...data.credentials, ...current.value.credentials }, configured: true } }
+        : current);
+    } catch (error) {
+      setEditor(current => current.credentialRequest === request
+        ? { ...current, credentialRequest: null, credentialError: error.message }
+        : current);
     }
   };
+  const patchEditor = (patch) => setEditor(current => {
+    const value = { ...current.value, ...patch };
+    if (patch.provider && patch.provider !== current.value.provider) {
+      return { ...current, value, credentialRequest: null, credentialSource: '', credentialError: '' };
+    }
+    return { ...current, value };
+  });
   const checkTargetNow = async (id) => {
     try {
       const data = await api(`/api/probe-targets/${id}/check-now`, { method: 'POST' });
@@ -265,7 +295,10 @@ export default function OrchestrationWorkspace({ tab, state, stateReady = true, 
       toast(error.message);
     }
   };
-  const closeEditor = () => setEditor({ open: false, type: '', value: null });
+  const closeEditor = () => {
+    setDnsCopyConfirmation(null);
+    setEditor({ open: false, type: '', value: null });
+  };
   const deleteProbe = async (probe) => {
     if (probeDeletingRef.current.has(probe.id)) return;
     probeDeletingRef.current.add(probe.id);
@@ -278,19 +311,24 @@ export default function OrchestrationWorkspace({ tab, state, stateReady = true, 
     } catch (error) { toast(error.message); }
     finally { probeDeletingRef.current.delete(probe.id); setEditorBusy(false); }
   };
-  const save = async () => {
-    if (editorBusy) return;
+  const save = async (confirmedValue = null) => {
+    if (editorBusy || editorSaving.current || editor.credentialRequest || editor.credentialError || (!confirmedValue && dnsCopyConfirmation)) return;
     if (editor.type === 'pool' && !validPoolProbes(editor.value, state.probes)) { toast('请选择 1–20 个有效探针，并确认其支持池内 IP 的 IPv4 / IPv6 网络'); return; }
+    editorSaving.current = true;
     setEditorBusy(true);
+    let value;
     try {
       const resource = resourceFor(editor.type);
-      const value = serializeDraft(editor.type, editor.type === 'bot' ? { ...editor.value, ...telegramBotSelections(editor.value, state.automationTasks) } : editor.value);
+      value = confirmedValue || serializeDraft(editor.type, editor.type === 'bot' ? { ...editor.value, ...telegramBotSelections(editor.value, state.automationTasks) } : editor.value);
+      if (editor.copied && (editor.type === 'binding' || editor.type === 'guard')) value.copy = true;
       const data = await api(`/api/orchestration/${resource}${value.id ? `/${value.id}` : ''}`, { method: value.id ? 'PUT' : 'POST', body: JSON.stringify(value) });
       onState(data.state);
       closeEditor();
       toast(editor.type === 'pool' && data.ignoredAssetCount ? `已保存，已跳过 ${data.ignoredAssetCount} 个已消耗或删除的旧 IP 关联` : editor.type === 'binding' ? '已保存并写入远端' : editor.type === 'guard' ? '守护规则已保存，等待检查并修复' : '已保存');
-    } catch (error) { toast(error.message); }
-    finally { setEditorBusy(false); }
+    } catch (error) {
+      if (value && error.code === 'dns_copy_conflict') setDnsCopyConfirmation({ message: error.message, value });
+      else toast(error.message);
+    } finally { editorSaving.current = false; setEditorBusy(false); }
   };
   const remove = async () => {
     if (editorBusy) return;
@@ -492,11 +530,20 @@ export default function OrchestrationWorkspace({ tab, state, stateReady = true, 
       </header>
       <div className="ops-tabs" role="tablist">{sections.map(([key, label]) => <button key={key} className={active === key ? 'active' : ''} onClick={() => setSection(key)}>{label}<em>{countFor(key, state)}</em></button>)}</div>
       <div className="surface ops-content">
-        {active === 'dynamic' ? <DynamicGuardWorkspace initialState={stateReady ? state : null} cache={dynamicGuardCache} search={search} onState={onState} api={api} toast={toast} Dialog={Dialog} onOpenHistory={onOpenHistory} /> : renderSection(active, { state, stateReady, requestBulkDelete, bulkDeleting: Boolean(bulkDeletion?.busy), search, onGuardOrderSaving, onSearchChange, visibleRecords, onHistoryCleanup, onOpenHistory, historyClearing, guardSyncingIds, guardSourcesTogglingIds, toggleGuardSources, editorBusy, deleteProbe, openCreate, openEdit, duplicateRecord, checkTargetNow, checkGuardNow, syncGuardRemote, openGuardRemote, openGuardView: setGuardView, openGuardBatch: () => setGuardBatchOpen(true), openIpLookup: () => setIpLookupOpen(true), openProbeInstall, rotateProbe, executeIncident, rollbackIncident, requestPoolCleanup, openPoolExternal: setPoolExternalId, requestPoolHealth, stopPoolHealth, poolStopping, requestAssetDelete: (item) => setAssetDeletion({ id: item.id, address: item.address, busy: false }), requestIncidentDelete: (id) => setIncidentCleanup({ open: true, id, all: false, busy: false }), requestIncidentClear: () => onHistoryCleanup('incidents'), openAssetImport: () => setAssetImport((current) => ({ ...current, open: true })), api, onState, toast })}
+        {active === 'dynamic' ? <DynamicGuardWorkspace initialState={stateReady ? state : null} cache={dynamicGuardCache} search={search} onState={onState} api={api} toast={toast} Dialog={Dialog} onOpenHistory={onOpenHistory} /> : renderSection(active, { state, stateReady, requestBulkDelete, bulkDeleting: Boolean(bulkDeletion?.busy), search, onOrderSaving, onSearchChange, visibleRecords, onHistoryCleanup, onOpenHistory, historyClearing, guardSyncingIds, guardSourcesTogglingIds, toggleGuardSources, editorBusy, deleteProbe, openCreate, openEdit, duplicateRecord, checkTargetNow, checkGuardNow, syncGuardRemote, openGuardRemote, openGuardView: setGuardView, openGuardBatch: () => setGuardBatchOpen(true), openIpLookup: () => setIpLookupOpen(true), openProbeInstall, rotateProbe, executeIncident, rollbackIncident, requestPoolCleanup, openPoolExternal: setPoolExternalId, requestPoolHealth, stopPoolHealth, poolStopping, requestAssetDelete: (item) => setAssetDeletion({ id: item.id, address: item.address, busy: false }), requestIncidentDelete: (id) => setIncidentCleanup({ open: true, id, all: false, busy: false }), requestIncidentClear: () => onHistoryCleanup('incidents'), openAssetImport: () => setAssetImport((current) => ({ ...current, open: true })), api, onState, toast })}
       </div>
 
       {guardBatchOpen !== null ? <DnsGuardBatchDialog open={guardBatchOpen} state={state} api={api} toast={toast} Dialog={Dialog} initialQuery={search} onClose={() => setGuardBatchOpen(false)} onFinished={async () => { bulkMutationVersion.current++; try { const data = await api('/api/orchestration/status/guards'); delete data.dnsGuardOrder; onState(current => ({ ...current, ...data })); } catch (error) { toast(error.message); } }} /> : null}
-      {editor.open ? <Dialog title={`${editor.value.id ? '编辑' : '新增'}${typeLabel(editor.type)}`} className="ops-editor-dialog" wide={editor.type !== 'target' && editor.type !== 'policy' && editor.type !== 'guard'} xwide={editor.type === 'target' || editor.type === 'policy' || editor.type === 'guard'} onClose={() => !editorBusy && closeEditor()} footer={<><div>{editor.value.id ? <button className="danger-text" disabled={editorBusy} onClick={remove}>删除</button> : null}</div><div className="dialog-actions"><button className="ghost" disabled={editorBusy} onClick={closeEditor}>取消</button><button className="primary" disabled={editorBusy || (editor.type === 'pool' && !validPoolProbes(editor.value, state.probes))} onClick={save}>{editorBusy ? (editor.type === 'binding' ? '写入远端中...' : '保存中...') : editor.type === 'guard' ? '保存规则' : '保存'}</button></div></>}>{renderEditor(editor.type, editor.value, (patch) => setEditor((current) => ({ ...current, value: { ...current.value, ...patch } })), state, api, toast, requestPoolCleanup)}</Dialog> : null}
+      {editor.open ? <Dialog title={`${editor.value.id ? '编辑' : '新增'}${typeLabel(editor.type)}`} className="ops-editor-dialog" wide={editor.type !== 'target' && editor.type !== 'policy' && editor.type !== 'guard'} xwide={editor.type === 'target' || editor.type === 'policy' || editor.type === 'guard'} onClose={() => !editorBusy && closeEditor()} footer={<><div>{editor.value.id ? <button className="danger-text" disabled={editorBusy} onClick={remove}>删除</button> : null}</div><div className="dialog-actions"><button className="ghost" disabled={editorBusy} onClick={closeEditor}>取消</button><button className="primary" disabled={editorBusy || Boolean(editor.credentialRequest || editor.credentialError) || (editor.type === 'pool' && !validPoolProbes(editor.value, state.probes))} onClick={() => save()}>{editor.credentialRequest ? '读取凭证中...' : editorBusy ? (editor.type === 'binding' ? '写入远端中...' : '保存中...') : editor.type === 'guard' ? '保存规则' : '保存'}</button></div></>}>{editor.credentialError ? <p className="auth-error" role="alert">原账号凭证读取失败。{editor.credentialError} <button className="ghost" onClick={() => loadCopyCredentials(editor.credentialSource)}>重新读取</button></p> : null}
+        {renderEditor(editor.type, editor.value, patchEditor, state, api, toast, requestPoolCleanup)}
+      </Dialog> : null}
+      {dnsCopyConfirmation && editor.open ? <Dialog title="确认保存 DNS 副本" onClose={() => !editorBusy && setDnsCopyConfirmation(null)}
+        footer={<div className="dialog-actions">
+          <button className="ghost" disabled={editorBusy} onClick={() => setDnsCopyConfirmation(null)}>返回编辑</button>
+          <button className="primary" disabled={editorBusy} onClick={() => save({ ...dnsCopyConfirmation.value, confirmSharedDns: true })}>{editorBusy ? '保存中...' : '确认保存副本'}</button>
+        </div>}>
+        <p className="confirm-copy">{dnsCopyConfirmation.message}</p>
+      </Dialog> : null}
       {guardView ? <GuardDetails guard={state.dnsGuards?.find((item) => item.id === guardView.id) || guardView} runs={(state.dnsGuardRuns || []).filter((item) => item.guardId === guardView.id)} Dialog={Dialog} onClose={() => setGuardView(null)} onCheck={() => { checkGuardNow(guardView.id); setGuardView(null); }} onManage={() => { openGuardRemote(guardView); setGuardView(null); }} /> : null}
       {ipLookupOpen ? <IpUsageLookup Dialog={Dialog} api={api} toast={toast} onClose={() => setIpLookupOpen(false)} /> : null}
       {guardRemote.open ? <Dialog title={`管理远程 IP · ${guardRemote.name}`} className="ops-editor-dialog" wide onClose={() => !guardRemote.saving && closeGuardRemote()} footer={<><button className="ghost" disabled={guardRemote.busy} onClick={refreshGuardRemote}>{guardRemote.busy && !guardRemote.saving ? '读取中...' : '重新读取远程'}</button><div className="dialog-actions"><button className="ghost" disabled={guardRemote.saving} onClick={closeGuardRemote}>取消</button><button className="primary" disabled={guardRemote.busy || !guardRemote.ready} onClick={saveGuardRemote}>{guardRemote.saving ? '写入中...' : '写入远程'}</button></div></>}><div className="guard-remote-editor"><div className="confirm-copy">{guardRemote.busy && !guardRemote.saving ? '正在读取服务商记录...' : guardRemote.ready ? (guardRemote.expectedValues.length ? `当前快照包含 ${guardRemote.expectedValues.length} 个 ${guardRemote.recordType} 地址。` : `当前没有活动 ${guardRemote.recordType} 地址，可直接填写。`) : '远程快照已变化，请重新读取。'}</div>{guardRemote.error ? <div className="guard-error">{guardRemote.error}</div> : null}<Field label={`${guardRemote.recordType} 地址（每行一个）`} full><textarea rows="14" readOnly={!guardRemote.ready || guardRemote.busy} value={guardRemote.values} onChange={(event) => setGuardRemote((current) => ({ ...current, values: event.target.value }))} placeholder={guardRemote.recordType === 'AAAA' ? '2001:db8::1' : '1.1.1.1'} /></Field></div></Dialog> : null}
@@ -540,17 +587,43 @@ function renderSection(section, ctx) {
   const bulkProps = BULK_SECTIONS[section] ? { dangerAction: '全部删除',
     dangerDisabled: ctx.stateReady === false || ctx.bulkDeleting || !(state[WORKSPACE_SEARCH[section].key] || []).length,
     onDangerAction: ctx.requestBulkDelete } : {};
-  if (section === 'nodes') return <DataView {...bulkProps} search={search} title="探针节点" copy="一台探针可承载多个检查目标" action="新增探针" onAction={() => ctx.openCreate('probe')} empty="还没有探针节点">{visibleRecords.map((item) => <Row key={item.id} title={item.name} subtitle={`${item.region || '未设置地区'} · ${item.carrier || '未设置线路'} · ${probeVersionLabel(item.agentVersion)} · 最后心跳 ${formatTime(item.lastSeenAt)}`} status={STATUS[item.status] || item.status} tone={item.status === 'online' ? 'ok' : 'muted'} actions={<><button className="ghost" onClick={() => ctx.openProbeInstall(item.id)}>{probeVersionCurrent(item.agentVersion) || !item.agentVersion ? '安装命令' : '升级命令'}</button><button className="ghost" onClick={() => ctx.rotateProbe(item.id)}>轮转令牌</button><button className="ghost" onClick={() => ctx.openEdit('probe', item)}>编辑</button><button className="ghost danger-text-button" disabled={ctx.editorBusy} onClick={() => ctx.deleteProbe(item)}>删除</button></>} />)}</DataView>;
-  if (section === 'targets') return <DataView {...bulkProps} search={search} title="检查目标" copy="轮数和每轮次数按目标配置；任一探针任意一次成功即正常" action="新增目标" onAction={() => ctx.openCreate('target')} empty="还没有检查目标">{visibleRecords.map((item) => <Row key={item.id} title={item.name} subtitle={targetSubtitle(item)} status={STATUS[item.health] || item.health} tone={item.health === 'healthy' ? 'ok' : item.health === 'down' ? 'bad' : 'warn'} onTripleClick={() => ctx.duplicateRecord('target', item)} actions={<><button className="ghost" onClick={() => ctx.checkTargetNow(item.id)}>立即检查</button><button className="ghost" onClick={() => ctx.openEdit('target', item)}>编辑</button></>} />)}</DataView>;
-  if (section === 'guards') return <DataView {...bulkProps} search={search} title="DNS 多 IP 守护" copy="解析 DDNS 主备来源，逐 IP 检查并从备用池自动补位" extraActions={<><button className="ghost guard-advanced-button" onClick={ctx.openGuardBatch}><Plus size={14} aria-hidden="true" />高级操作</button><button className="ghost" onClick={ctx.openIpLookup}>批量查 IP</button></>} action="新增守护任务" secondaryAction="检查记录" onSecondaryAction={() => ctx.onOpenHistory('dnsGuardRuns')} onAction={() => ctx.openCreate('guard')} empty="还没有 DNS 守护任务">{visibleRecords.length ? <GuardSortableList items={visibleRecords} records={state.dnsGuards || []} order={state.dnsGuardOrder} scope={search} api={ctx.api} onState={ctx.onState} toast={ctx.toast} onSaving={ctx.onGuardOrderSaving}>{(item) => { const tone = item.status === 'healthy' || item.status === 'replaced' ? 'ok' : ['error', 'waiting_ip'].includes(item.status) ? 'bad' : 'warn'; const busy = Boolean(item.cycle); const syncing = ctx.guardSyncingIds.includes(item.id); return <Row key={item.id} className="ops-guard-row" title={item.name} subtitle={`${item.recordType} · ${item.domain} · ${item.currentValues?.length || 0}/${item.maxActiveIps || 50} 个活动 IP · ${item.sources?.length || 0} 个来源${item.sourcesEnabled === false ? '（已禁用）' : ''} · ${probeCountLabel(item.probeIds)} · ${formatTime(item.lastCheckAt)}`} status={STATUS[item.status] || item.status} tone={tone} onTripleClick={() => ctx.duplicateRecord('guard', item)} actions={<><button className="ghost" onClick={() => ctx.openGuardView(item)}>查看</button><button className="ghost" disabled={syncing} onClick={() => ctx.syncGuardRemote(item.id).catch((error) => ctx.toast(error.message))}>{syncing ? '读取中...' : '读取远程'}</button><button className="ghost" onClick={() => ctx.openGuardRemote(item)}>管理 IP</button><button className="ghost" disabled={busy} onClick={() => ctx.checkGuardNow(item.id)}>检查并修复</button><button className={`ghost guard-sources-button ${item.sourcesEnabled === false ? 'sources-off' : ''}`} disabled={ctx.guardSourcesTogglingIds?.includes(item.id)} aria-label={`${item.sourcesEnabled === false ? '启用' : '禁用'}域名来源 · ${item.name}`} title="只切换域名来源，保留配置和现有健康解析" onClick={() => ctx.toggleGuardSources(item)}>{ctx.guardSourcesTogglingIds?.includes(item.id) ? '切换中…' : item.sourcesEnabled === false ? '启用域名来源' : '禁用域名来源'}</button><button className="ghost" onClick={() => ctx.openEdit('guard', item)}>编辑规则</button></>} />; }}</GuardSortableList> : null}</DataView>;
-  if (section === 'policies') return <DataView {...bulkProps} search={search} title="切换策略" copy="把检查目标、备用池、自动化和 DNS 串成一条可回滚流程" action="新增策略" onAction={() => ctx.openCreate('policy')} empty="还没有切换策略">{visibleRecords.map((item) => <Row key={item.id} title={item.name} subtitle={`${item.poolIds?.length || 0} 个池 · ${item.dnsBindingIds?.length || 0} 条解析 · ${item.approvalMode === 'telegram' ? '需确认' : '自动执行'}`} status={item.enabled ? '已启用' : '已停用'} tone={item.enabled ? 'ok' : 'muted'} onTripleClick={() => ctx.duplicateRecord('policy', item)} actions={<button className="ghost" onClick={() => ctx.openEdit('policy', item)}>编辑</button>} />)}</DataView>;
+  const list = ORCHESTRATION_ORDERS[section];
+  const renderList = renderRow => visibleRecords.length ? <GuardSortableList key={section}
+    items={visibleRecords} records={state[list.recordsKey] || []} order={state[list.orderKey]}
+    scope={search} api={ctx.api} onState={ctx.onState} toast={ctx.toast} onSaving={ctx.onOrderSaving}
+    resource={list.resource} orderKey={list.orderKey} disabled={ctx.bulkDeleting}>
+    {renderRow}
+  </GuardSortableList> : null;
+  if (section === 'nodes') return <DataView {...bulkProps} search={search} title="探针节点" copy="一台探针可承载多个检查目标" action="新增探针" onAction={() => ctx.openCreate('probe')} empty="还没有探针节点">{renderList((item) => <Row key={item.id} title={item.name} subtitle={`${item.region || '未设置地区'} · ${item.carrier || '未设置线路'} · ${probeVersionLabel(item.agentVersion)} · 最后心跳 ${formatTime(item.lastSeenAt)}`} status={STATUS[item.status] || item.status} tone={item.status === 'online' ? 'ok' : 'muted'} actions={<><button className="ghost" onClick={() => ctx.openProbeInstall(item.id)}>{probeVersionCurrent(item.agentVersion) || !item.agentVersion ? '安装命令' : '升级命令'}</button><button className="ghost" onClick={() => ctx.rotateProbe(item.id)}>轮转令牌</button><button className="ghost" onClick={() => ctx.openEdit('probe', item)}>编辑</button><button className="ghost danger-text-button" disabled={ctx.editorBusy} onClick={() => ctx.deleteProbe(item)}>删除</button></>} />)}</DataView>;
+  if (section === 'targets') return <DataView {...bulkProps} search={search} title="检查目标" copy="轮数和每轮次数按目标配置；任一探针任意一次成功即正常" action="新增目标" onAction={() => ctx.openCreate('target')} empty="还没有检查目标">{renderList((item) => <Row key={item.id} title={item.name} subtitle={targetSubtitle(item)} status={STATUS[item.health] || item.health} tone={item.health === 'healthy' ? 'ok' : item.health === 'down' ? 'bad' : 'warn'} onTripleClick={() => ctx.duplicateRecord('target', item)} actions={<><button className="ghost" onClick={() => ctx.checkTargetNow(item.id)}>立即检查</button><button className="ghost" onClick={() => ctx.openEdit('target', item)}>编辑</button></>} />)}</DataView>;
+  if (section === 'guards') return <DataView {...bulkProps} search={search} title="DNS 多 IP 守护" copy="解析 DDNS 主备来源，逐 IP 检查并从备用池自动补位" extraActions={<><button className="ghost guard-advanced-button" onClick={ctx.openGuardBatch}><Plus size={14} aria-hidden="true" />高级操作</button><button className="ghost" onClick={ctx.openIpLookup}>批量查 IP</button></>} action="新增守护任务" secondaryAction="检查记录" onSecondaryAction={() => ctx.onOpenHistory('dnsGuardRuns')} onAction={() => ctx.openCreate('guard')} empty="还没有 DNS 守护任务">{renderList((item) => { const tone = item.status === 'healthy' || item.status === 'replaced' ? 'ok' : ['error', 'waiting_ip'].includes(item.status) ? 'bad' : 'warn'; const busy = Boolean(item.cycle); const syncing = ctx.guardSyncingIds.includes(item.id); return <Row key={item.id} className="ops-guard-row" title={item.name} subtitle={`${item.recordType} · ${item.domain} · ${item.currentValues?.length || 0}/${item.maxActiveIps || 50} 个活动 IP · ${item.sources?.length || 0} 个来源${item.sourcesEnabled === false ? '（已禁用）' : ''} · ${probeCountLabel(item.probeIds)} · ${formatTime(item.lastCheckAt)}`} status={STATUS[item.status] || item.status} tone={tone} onTripleClick={() => ctx.duplicateRecord('guard', item)} actions={<><button className="ghost" onClick={() => ctx.openGuardView(item)}>查看</button><button className="ghost" disabled={syncing} onClick={() => ctx.syncGuardRemote(item.id).catch((error) => ctx.toast(error.message))}>{syncing ? '读取中...' : '读取远程'}</button><button className="ghost" onClick={() => ctx.openGuardRemote(item)}>管理 IP</button><button className="ghost" disabled={busy} onClick={() => ctx.checkGuardNow(item.id)}>检查并修复</button><button className={`ghost guard-sources-button ${item.sourcesEnabled === false ? 'sources-off' : ''}`} disabled={ctx.guardSourcesTogglingIds?.includes(item.id)} aria-label={`${item.sourcesEnabled === false ? '启用' : '禁用'}域名来源 · ${item.name}`} title="只切换域名来源，保留配置和现有健康解析" onClick={() => ctx.toggleGuardSources(item)}>{ctx.guardSourcesTogglingIds?.includes(item.id) ? '切换中…' : item.sourcesEnabled === false ? '启用域名来源' : '禁用域名来源'}</button><button className="ghost" onClick={() => ctx.openEdit('guard', item)}>编辑规则</button></>} />; })}</DataView>;
+  if (section === 'policies') return <DataView {...bulkProps} search={search} title="切换策略" copy="把检查目标、备用池、自动化和 DNS 串成一条可回滚流程" action="新增策略" onAction={() => ctx.openCreate('policy')} empty="还没有切换策略">{renderList((item) => <Row key={item.id} title={item.name} subtitle={`${item.poolIds?.length || 0} 个池 · ${item.dnsBindingIds?.length || 0} 条解析 · ${item.approvalMode === 'telegram' ? '需确认' : '自动执行'}`} status={item.enabled ? '已启用' : '已停用'} tone={item.enabled ? 'ok' : 'muted'} onTripleClick={() => ctx.duplicateRecord('policy', item)} actions={<button className="ghost" onClick={() => ctx.openEdit('policy', item)}>编辑</button>} />)}</DataView>;
   if (section === 'incidents') return <DataView {...bulkProps} search={search} title="故障事件" copy="无备用 IP 时保持等待，补入后重新确认故障并预检候选 IP" dangerAction="清理全部" dangerDisabled={ctx.historyClearing} onDangerAction={ctx.requestIncidentClear} empty="还没有故障事件">{visibleRecords.map((item) => { const deletable = !item.executionId && !['allocating', 'automating', 'dns_updating', 'verifying', 'stabilizing', 'rolling_back'].includes(item.status); const detail = item.status === 'failed' ? item.error : item.message; return <Row key={item.id} title={item.targetName} subtitle={`${formatTime(item.startedAt)} · ${detail || item.policyName}`} status={STATUS[item.status] || item.status} tone={['succeeded', 'recovered'].includes(item.status) ? 'ok' : ['failed', 'waiting_for_ip'].includes(item.status) ? 'bad' : 'warn'} actions={<>{['pending_approval', 'failed', 'observing'].includes(item.status) ? <button className="primary" onClick={() => ctx.executeIncident(item.id)}>执行</button> : null}{item.dnsChangeIds?.length && item.status !== 'rolled_back' ? <button className="ghost" onClick={() => ctx.rollbackIncident(item.id)}>回滚</button> : null}{deletable ? <button className="ghost danger-text-button" onClick={() => ctx.requestIncidentDelete(item.id)}>删除</button> : null}</>} />; })}</DataView>;
-  if (section === 'bots') return <DataView {...bulkProps} search={search} title="Telegram 机器人" copy="每个机器人可独立配置授权用户、菜单功能和关联任务" action="新增机器人" onAction={() => ctx.openCreate('bot')} empty="还没有配置 Telegram 机器人">{visibleRecords.map((item) => <Row key={item.id} title={item.name || '未命名机器人'} subtitle={`${item.userIds?.length || 0} 个授权用户 · ${item.automationTaskIds?.length || 0} 个自动化任务`} status={item.enabled && item.configured ? '运行中' : item.configured ? '已停用' : '未配置 Token'} tone={item.enabled && item.configured ? 'ok' : 'muted'} actions={<button className="ghost" onClick={() => ctx.openEdit('bot', item)}>编辑</button>} />)}</DataView>;
+  if (section === 'bots') return <DataView {...bulkProps} search={search} title="Telegram 机器人" copy="每个机器人可独立配置授权用户、菜单功能和关联任务" action="新增机器人" onAction={() => ctx.openCreate('bot')} empty="还没有配置 Telegram 机器人">{renderList((item) => <Row key={item.id} title={item.name || '未命名机器人'} subtitle={`${item.userIds?.length || 0} 个授权用户 · ${item.automationTaskIds?.length || 0} 个自动化任务`} status={item.enabled && item.configured ? '运行中' : item.configured ? '已停用' : '未配置 Token'} tone={item.enabled && item.configured ? 'ok' : 'muted'} actions={<button className="ghost" onClick={() => ctx.openEdit('bot', item)}>编辑</button>} />)}</DataView>;
   if (section === 'assets') return <DataView {...bulkProps} search={search} title="IP 资产" copy="支持批量导入；删除空闲 IP 时自动从所有关联备用池移除" action="批量导入 IP" secondaryAction="单个新增" onAction={ctx.openAssetImport} onSecondaryAction={() => ctx.openCreate('asset')} empty="还没有 IP 资产">{visibleRecords.map((item) => <Row key={item.id} title={item.name || item.address} subtitle={assetSubtitle(item)} status={STATUS[item.health] || item.health} tone={item.health === 'healthy' ? 'ok' : item.health === 'unhealthy' ? 'bad' : 'muted'} actions={<><button className="ghost" onClick={() => ctx.openEdit('asset', item)}>编辑</button><button className="ghost danger-text-button" onClick={() => ctx.requestAssetDelete(item)}>删除</button></>} />)}</DataView>;
-  if (section === 'pools') return <DataView {...bulkProps} search={search} title="备用池" copy="IP 可加入多个备用池；成功切换后会自动消耗并删除" action="新增备用池" onAction={() => ctx.openCreate('pool')} empty="还没有备用池">{visibleRecords.map((item) => <Row key={item.id} className="ops-pool-row" title={item.name} subtitle={`${item.assetIds?.length || 0} 个 IP · ${poolProbeLabel(item, state.probes)} · ${allocationLabel(item)}`} status={item.enabled ? '可分配' : '已停用'} tone={item.enabled ? 'ok' : 'muted'} details={item.healthCheck ? <PoolHealthProgress job={item.healthCheck} /> : null} actions={<><button className="ghost" onClick={() => ctx.openPoolExternal(item.id)}>外部调用</button><button className="ghost" onClick={() => ctx.openEdit('pool', item)}>编辑</button>{item.healthCheck?.status === 'running' ? <button className="ghost" disabled={ctx.poolStopping.includes(item.id)} onClick={() => ctx.stopPoolHealth(item)}>{ctx.poolStopping.includes(item.id) ? '停止中...' : '停止检测'}</button> : <button className="ghost" disabled={!item.assetIds?.length} onClick={() => ctx.requestPoolHealth(item)}>检测并删除不通 IP</button>}<button className="ghost danger-text-button" disabled={!item.assetIds?.length} onClick={() => ctx.requestPoolCleanup(item)}>删除本池空闲 IP</button></>} />)}</DataView>;
+  if (section === 'pools') return <DataView {...bulkProps} search={search} title="备用池" copy="IP 可加入多个备用池；成功切换后会自动消耗并删除" action="新增备用池" onAction={() => ctx.openCreate('pool')} empty="还没有备用池">{renderList((item) => <Row key={item.id} className="ops-pool-row" title={item.name} subtitle={`${item.assetIds?.length || 0} 个 IP · ${poolProbeLabel(item, state.probes)} · ${allocationLabel(item)}`} status={item.enabled ? '可分配' : '已停用'} tone={item.enabled ? 'ok' : 'muted'} details={item.healthCheck ? <PoolHealthProgress job={item.healthCheck} /> : null} actions={<><button className="ghost" onClick={() => ctx.openPoolExternal(item.id)}>外部调用</button><button className="ghost" onClick={() => ctx.openEdit('pool', item)}>编辑</button>{item.healthCheck?.status === 'running' ? <button className="ghost" disabled={ctx.poolStopping.includes(item.id)} onClick={() => ctx.stopPoolHealth(item)}>{ctx.poolStopping.includes(item.id) ? '停止中...' : '停止检测'}</button> : <button className="ghost" disabled={!item.assetIds?.length} onClick={() => ctx.requestPoolHealth(item)}>检测并删除不通 IP</button>}<button className="ghost danger-text-button" disabled={!item.assetIds?.length} onClick={() => ctx.requestPoolCleanup(item)}>删除本池空闲 IP</button></>} />)}</DataView>;
   if (section === 'usage') return <UsageRecordsView records={state.ipUsageRecords || []} query={search} onQueryChange={ctx.onSearchChange} onClear={() => ctx.onHistoryCleanup('ipUsageRecords')} clearing={ctx.historyClearing} />;
-  if (section === 'accounts') return <DataView {...bulkProps} search={search} title="服务商账号" copy="保存凭证后，系统按完整域名自动识别托管域和解析记录" action="新增账号" onAction={() => ctx.openCreate('account')} empty="还没有 DNS 服务商账号">{visibleRecords.map((item) => <Row key={item.id} title={item.name} subtitle={PROVIDERS[item.provider] || item.provider} status={item.configured ? (item.status === 'healthy' ? '连接正常' : '待测试') : '未配置凭证'} tone={item.status === 'healthy' ? 'ok' : 'warn'} onTripleClick={() => ctx.duplicateRecord('account', item)} actions={<><button className="ghost" onClick={async () => { try { const data = await ctx.api(`/api/dns-accounts/${item.id}/test`, { method: 'POST' }); ctx.onState(data.state); ctx.toast('连接测试成功'); } catch (error) { ctx.toast(error.message); } }}>测试</button><button className="ghost" onClick={() => ctx.openEdit('account', item)}>编辑</button></>} />)}</DataView>;
-  if (section === 'bindings') return <DataView {...bulkProps} search={search} title="解析绑定" copy="按完整域名管理 A、AAAA、CNAME、TXT、NS、CAA 记录和多值地址" action="新增解析绑定" onAction={() => ctx.openCreate('binding')} empty="还没有解析绑定">{visibleRecords.map((item) => { const values = item.currentValues?.length ? item.currentValues : ['A', 'AAAA'].includes(item.recordType) ? (item.managedValues?.length ? item.managedValues : item.backupIps || []) : item.recordValues || []; return <Row key={item.id} title={item.name} subtitle={`${item.recordType} · ${item.domain} · ${values.length} 个记录值${values.length ? ` · ${values.join(', ')}` : ''}`} status={item.enabled ? '已启用' : '已停用'} tone={item.enabled ? 'ok' : 'muted'} onTripleClick={() => ctx.duplicateRecord('binding', item)} actions={<><button className="ghost" onClick={async () => { try { const data = await ctx.api(`/api/dns-bindings/${item.id}/sync`, { method: 'POST' }); ctx.onState(data.state); ctx.toast(`已读取远端 ${data.values?.length || 0} 个记录值`); } catch (error) { ctx.toast(error.message); } }}>读取远端</button><button className="ghost" onClick={() => ctx.openEdit('binding', item)}>编辑</button></>} />; })}</DataView>;
+  if (section === 'accounts') return <DataView {...bulkProps} search={search} title="服务商账号" copy="保存凭证后，系统按完整域名自动识别托管域和解析记录" action="新增账号" onAction={() => ctx.openCreate('account')} empty="还没有 DNS 服务商账号">{renderList((item) => <Row key={item.id} title={item.name} subtitle={PROVIDERS[item.provider] || item.provider} status={item.configured ? (item.status === 'healthy' ? '连接正常' : '待测试') : '未配置凭证'} tone={item.status === 'healthy' ? 'ok' : 'warn'} onTripleClick={() => ctx.duplicateRecord('account', item)} actions={<><button className="ghost" onClick={async () => { try { const data = await ctx.api(`/api/dns-accounts/${item.id}/test`, { method: 'POST' }); ctx.onState(data.state); ctx.toast('连接测试成功'); } catch (error) { ctx.toast(error.message); } }}>测试</button><button className="ghost" onClick={() => ctx.openEdit('account', item)}>编辑</button></>} />)}</DataView>;
+  if (section === 'bindings') return <DataView {...bulkProps} search={search} title="解析绑定" copy="拖动手柄调整顺序，连续点按同一行三次复制配置" action="新增解析绑定" onAction={() => ctx.openCreate('binding')} empty="还没有解析绑定">
+    {renderList((item) => {
+      const addressRecord = ['A', 'AAAA'].includes(item.recordType);
+      const configuredValues = addressRecord ? (item.managedValues?.length ? item.managedValues : item.backupIps || []) : item.recordValues || [];
+      const values = item.currentValues?.length ? item.currentValues : configuredValues;
+      const sync = async () => {
+        try {
+          const data = await ctx.api(`/api/dns-bindings/${encodeURIComponent(item.id)}/sync`, { method: 'POST' });
+          ctx.onState(data.state);
+          ctx.toast(`已读取远端 ${data.values?.length || 0} 个记录值`);
+        } catch (error) { ctx.toast(error.message); }
+      };
+      return <Row key={item.id} title={item.name} subtitle={`${item.recordType} · ${item.domain} · ${values.length} 个记录值${values.length ? ` · ${values.join(', ')}` : ''}`}
+        status={item.enabled ? '已启用' : '已停用'} tone={item.enabled ? 'ok' : 'muted'}
+        onTripleClick={() => ctx.duplicateRecord('binding', item)} actions={<>
+          <button className="ghost" onClick={sync}>读取远端</button>
+          <button className="ghost" onClick={() => ctx.openEdit('binding', item)}>编辑</button>
+        </>} />;
+    })}
+  </DataView>;
   return <DataView search={search} title="解析记录变更" dangerAction="清理全部" dangerDisabled={ctx.historyClearing} onDangerAction={() => ctx.onHistoryCleanup('dnsChanges')} copy="记录每次远端 DNS 写入的变更前后值；故障事件可整组回滚" empty="还没有解析记录变更" emptyCopy="保存解析绑定或执行故障切换后会自动生成记录。">{visibleRecords.map((item) => {
     const binding = state.dnsBindings?.find((entry) => entry.id === item.bindingId);
     const account = state.dnsAccounts?.find((entry) => entry.id === item.accountId);
@@ -669,7 +742,22 @@ function UsageRecordsView({ records, onClear, clearing, query = '', onQueryChang
 }
 
 function Row({ title, subtitle, status, tone = 'muted', actions, onTripleClick, details, className = '' }) {
-  return <article className={`ops-row ${className}`} onClick={(event) => { if (onTripleClick && event.detail === 3 && !event.target.closest('button')) onTripleClick(); }}><div className="ops-row-main"><span className={`ops-dot ${tone}`} /><div><strong>{title}</strong>{subtitle ? <span>{subtitle}</span> : null}</div></div><div className="ops-row-side"><em className={`ops-status ${tone}`}>{status}</em>{actions ? <div className="ops-row-actions">{actions}</div> : null}</div>{details}</article>;
+  const clicks = useRef(null);
+  const handleClick = (event) => {
+    if (event.detail === 0 || event.target.closest('button, a, input, select, textarea, label')) {
+      clicks.current = null;
+      return;
+    }
+    const previous = clicks.current;
+    const count = previous && event.timeStamp - previous.lastClick <= 500
+      ? previous.count + 1 : 1;
+    clicks.current = { count, lastClick: event.timeStamp };
+    if (count === 3) {
+      clicks.current = null;
+      onTripleClick();
+    }
+  };
+  return <article className={`ops-row ${className}${onTripleClick ? ' ops-row-copyable' : ''}`} onClick={onTripleClick ? handleClick : undefined}><div className="ops-row-main"><span className={`ops-dot ${tone}`} /><div><strong>{title}</strong>{subtitle ? <span>{subtitle}</span> : null}</div></div><div className="ops-row-side"><em className={`ops-status ${tone}`}>{status}</em>{actions ? <div className="ops-row-actions">{actions}</div> : null}</div>{details}</article>;
 }
 
 function validPoolProbes(value, probes = []) {

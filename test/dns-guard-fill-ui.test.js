@@ -7,6 +7,7 @@ import test from 'node:test';
 import { transformSync } from 'esbuild';
 import * as permissions from '../shared/telegram-permissions.js';
 import * as search from '../shared/workspace-search.js';
+import * as listOrder from '../shared/orchestration-order.js';
 
 const source = fs.readFileSync(new URL('../src/OrchestrationWorkspace.jsx', import.meta.url), 'utf8');
 const compiled = transformSync(`${source}\nexport { GuardEditor, PoolEditor, normalizeDraft, serializeDraft, sourceStatusLabel, sourceStatusTone, STATUS };`, { loader: 'jsx', format: 'cjs', jsx: 'automatic' }).code;
@@ -18,6 +19,7 @@ vm.runInNewContext(compiled, { module, exports: module.exports, structuredClone,
   if (path === 'lucide-react') return { Plus: 'plus-icon', Trash2: 'trash-icon', ScanSearch: 'scan-icon', LoaderCircle: 'loading-icon' };
   if (path.endsWith('telegram-permissions.js')) return permissions;
   if (path.endsWith('probe-capabilities.js')) return probeCapabilities;
+  if (path.endsWith('orchestration-order.js')) return listOrder;
   if (path.endsWith('workspace-search.js')) return search;
   return {};
 } });

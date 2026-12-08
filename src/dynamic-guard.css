@@ -1,4 +1,9 @@
 .dynamic-list { display: flex; flex-direction: column; gap: 8px; }
+.dynamic-list .guard-sort-list { display: flex; flex-direction: column; gap: 10px; }
+.dynamic-list .guard-sort-item { border-bottom: 0; }
+@media (max-width: 760px) {
+  .dynamic-list .dynamic-card-title { min-height: 36px; padding-right: 44px; }
+}
 .dynamic-load-error { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
 .dynamic-load-error > span { flex: 1 1 220px; min-width: 0; overflow-wrap: anywhere; }
 .dynamic-card { flex: 0 0 auto; min-width: 0; padding: 12px 14px; border: 1px solid var(--border-soft); border-radius: 12px; background: var(--card-bg); }

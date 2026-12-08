@@ -161,8 +161,8 @@ const orchestrationDeps = {
   readPoolHealthSchedule,
   updatePoolHealthState,
   readDnsGuardStatusState,
-  readDnsGuardOrderState,
-  updateDnsGuardOrderState,
+  readListOrderState,
+  writeListOrderState,
   readOrchestrationStatusState,
   updateState,
   sanitizeState: sanitizeStateForClient,
@@ -2270,18 +2270,18 @@ function readCloudState(keys) {
   return structuredClone(state);
 }
 
-function readDnsGuardOrderState() {
+function readListOrderState(recordsKey, orderKey) {
   ensureStorage();
-  return { dnsGuards: (cachedState.dnsGuards || []).map(({ id }) => ({ id })), dnsGuardOrder: [...(cachedState.dnsGuardOrder || [])] };
+  return {
+    [recordsKey]: (cachedState[recordsKey] || []).map(({ id }) => ({ id })),
+    [orderKey]: [...(cachedState[orderKey] || [])]
+  };
 }
 
-function updateDnsGuardOrderState(mutator) {
+function writeListOrderState(orderKey, order) {
   ensureStorage();
-  const selected = readDnsGuardOrderState();
-  mutator(selected);
-  const next = { ...cachedState, dnsGuardOrder: selected.dnsGuardOrder };
-  // Publish after persistence succeeds. Sorting never clones/migrates running
-  // guards, reads pool inventory or changes any collection except display order.
+  const next = { ...cachedState, [orderKey]: order };
+  // Publish only after persistence succeeds. Runtime collections keep their storage order.
   dbSetJson(STORAGE_KEYS.state, next);
   cachedState = next;
 }
@@ -2318,6 +2318,7 @@ function readDynamicGuardStatus() {
   // Sanitize before cloning, avoiding encrypted commands and probe secrets in
   // frequently polled snapshots. Histories are loaded separately by page.
   return structuredClone({ guards: (cachedState.dynamicGuards || []).map((guard) => sanitizeDynamicGuard(guard)),
+    dynamicGuardOrder: cachedState.dynamicGuardOrder || [],
     probes: (cachedState.probes || []).map(({ id, name, enabled, status, lastSeenAt }) => ({ id, name, enabled, status, lastSeenAt })),
     bots: (cachedState.telegramBots || []).map(({ id, name, enabled, tokenEnc }) => ({ id, name, enabled, configured: Boolean(tokenEnc) })),
     serverTime: Date.now() });
@@ -2342,15 +2343,17 @@ function readGuardHistoryPage(key, guardId, requestedPage = 0) {
   return { records, page, pages, total: matches.length };
 }
 
-// This private writer only permits mutations of dynamic guards and, when
-// requested, their history. Keep other collections shared and publish after
-// persistence succeeds; a failed write must never modify the live cache.
+// Keep unrelated collections shared and publish only after persistence succeeds.
 function updateDynamicGuardState(mutator, withHistory = false, guardId = null) {
   ensureStorage();
   const selected = { dynamicGuards: (cachedState.dynamicGuards || []).map((guard) =>
     !guardId || guard.id === guardId ? structuredClone(guard) : guard) };
   if (withHistory) selected.dynamicGuardRuns = structuredClone(cachedState.dynamicGuardRuns || []);
   mutator(selected);
+  if (cachedState.dynamicGuardOrder?.length && selected.dynamicGuards.length < cachedState.dynamicGuards.length) {
+    const remaining = new Set(selected.dynamicGuards.map(({ id }) => id));
+    selected.dynamicGuardOrder = cachedState.dynamicGuardOrder.filter(id => remaining.has(id));
+  }
   const next = { ...cachedState, ...selected };
   dbSetJson(STORAGE_KEYS.state, next);
   cachedState = next;

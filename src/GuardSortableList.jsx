@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { GripVertical } from 'lucide-react';
 import { dnsGuardOrder, moveDnsGuard } from '../shared/dns-guard-order.js';
 
-export default function GuardSortableList({ items, records, order, scope, api, onState, toast, onSaving, onReorder, disabled = false, children }) {
+export default function GuardSortableList({ items, records, order, scope, api, onState, toast, onSaving, onReorder, resource = 'dns-guards', orderKey = 'dnsGuardOrder', disabled = false, children }) {
   const [preview, setPreview] = useState(null);
   const [dragging, setDragging] = useState(null);
   const [saving, setSaving] = useState(false);
@@ -48,21 +48,21 @@ export default function GuardSortableList({ items, records, order, scope, api, o
     if (pending.current || disabled) return;
     const next = moveDnsGuard(currentOrder, id, targetId, placement);
     if (next.every((value, index) => value === currentOrder[index])) return;
-    if (onSaving(true) === false) { toast('正在保存排序，请稍候'); return; }
+    if (onSaving?.(true) === false) { toast('正在保存排序，请稍候'); return; }
     pending.current = true;
     setSaving(true);
     setPreview(next);
     try {
       if (onReorder) await onReorder({ id, targetId, placement });
       else {
-        const data = await api('/api/dns-guards/order', { method: 'PUT', timeoutMs: 15000, body: JSON.stringify({ id, targetId, placement }) });
-        onState(current => ({ ...current, dnsGuardOrder: data.dnsGuardOrder }));
+        const data = await api(`/api/${resource}/order`, { method: 'PUT', timeoutMs: 15000, body: JSON.stringify({ id, targetId, placement }) });
+        onState(current => ({ ...current, [orderKey]: data[orderKey] }));
       }
       toast('排序已保存');
     } catch (error) { toast(`排序保存失败：${error.message}`); }
     finally {
       pending.current = false;
-      onSaving(false);
+      onSaving?.(false);
       if (mounted.current) { setSaving(false); setPreview(null); }
     }
   };

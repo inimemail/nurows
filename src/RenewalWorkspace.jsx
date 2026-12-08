@@ -2,13 +2,15 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { CalendarClock, Plus, Settings, Trash2, Copy, Pencil, MoreHorizontal, X, RefreshCw } from 'lucide-react';
 import { startPolling } from '../shared/polling.js';
 import { filterWorkspaceRecords } from '../shared/workspace-search.js';
+import { copyName } from './copy-name.js';
 import { DEFAULT_RENEWAL_SETTINGS, RENEWAL_CURRENCIES, RENEWAL_PERIODS, beijingDate, renewalStatus, renewalAmount, sortRenewals, renewalIdentityIndex, renewalDuplicateField, renewalBotIds, renewalExtension } from '../shared/renewals.js';
 import './renewals.css';
 
 const EMPTY = { name: '', address: '', price: '', currency: 'CNY', dueDate: '', botIds: [], notificationEnabled: true, note: '' };
 const FILTERS = [['all', '全部'], ['soon', '即将到期'], ['valid', '有效'], ['expired', '已过期'], ['unknown', '未知日期']];
 export function duplicateRenewal(item) {
-  return { ...EMPTY, price: item.price, currency: item.currency, dueDate: item.dueDate, botIds: [...item.botIds], notificationEnabled: item.notificationEnabled !== false, note: item.note };
+  return { ...EMPTY, name: copyName(item.name, 120), address: item.address, price: item.price, currency: item.currency,
+    dueDate: item.dueDate, botIds: [...item.botIds], notificationEnabled: item.notificationEnabled !== false, note: item.note };
 }
 
 export default function RenewalWorkspace({ state, search = '', api, onState, toast, Dialog, onSearchScopeChange }) {

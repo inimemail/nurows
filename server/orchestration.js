@@ -4518,14 +4518,9 @@ async function updateDnsRecord(account, credentials, zone, binding, values) {
   }
   if (account.provider === 'porkbun') return updatePorkbunRecords(credentials, zone, binding, values);
   if (account.provider === 'cloudns') return updateCloudnsRecords(credentials, zone, binding, values);
-  const recordIds = account.provider === 'huawei' ? [] : await discoverProviderRecordIds(account, credentials, zone, binding);
+  if (account.provider === 'huawei') return updateHuaweiDnsRecord(account, credentials, zone, binding, values);
+  const recordIds = await discoverProviderRecordIds(account, credentials, zone, binding);
   if (!values.length) {
-    if (account.provider === 'huawei') {
-      const recordId = cleanText(binding.providerRecordId || binding.providerRecordIds?.[0], 200);
-      const recordset = recordId ? { id: recordId } : await findHuaweiRecordset(account, credentials, zone, binding);
-      if (recordset?.id) await huaweiRequest(account, credentials, 'DELETE', `/v2/zones/${encodeURIComponent(zone.providerZoneId)}/recordsets/${encodeURIComponent(recordset.id)}`);
-      return [];
-    }
     for (const id of recordIds) {
       if (account.provider === 'cloudflare') await cloudflareRequest(credentials, 'DELETE', `/zones/${encodeURIComponent(zone.providerZoneId)}/dns_records/${encodeURIComponent(id)}`);
       else if (account.provider === 'aliyun') await aliyunRequest(credentials, 'DeleteDomainRecord', { RecordId: id });
@@ -4540,17 +4535,6 @@ async function updateDnsRecord(account, credentials, zone, binding, values) {
       create: async (value) => (await cloudflareRequest(credentials, 'POST', `/zones/${encodeURIComponent(zone.providerZoneId)}/dns_records`, { type: binding.recordType, name: binding.domain, content: value, ttl: binding.ttl, proxied: false })).result?.id,
       remove: (id) => cloudflareRequest(credentials, 'DELETE', `/zones/${encodeURIComponent(zone.providerZoneId)}/dns_records/${encodeURIComponent(id)}`)
     });
-  }
-  if (account.provider === 'huawei') {
-    const recordId = cleanText(binding.providerRecordId || binding.providerRecordIds?.[0], 200);
-    const recordset = recordId ? { id: recordId } : await findHuaweiRecordset(account, credentials, zone, binding);
-    const payload = { name: `${binding.domain}.`, type: binding.recordType, ttl: binding.ttl, records: values };
-    if (recordset?.id) {
-      await huaweiRequest(account, credentials, 'PUT', `/v2/zones/${encodeURIComponent(zone.providerZoneId)}/recordsets/${encodeURIComponent(recordset.id)}`, payload);
-      return [recordset.id];
-    }
-    const created = await huaweiRequest(account, credentials, 'POST', `/v2/zones/${encodeURIComponent(zone.providerZoneId)}/recordsets`, payload);
-    return created?.id ? [String(created.id)] : [];
   }
   if (account.provider === 'aliyun') {
     return reconcileProviderRecords(recordIds, values, {
@@ -4573,6 +4557,48 @@ async function updateDnsRecord(account, credentials, zone, binding, values) {
   });
 }
 
+async function updateHuaweiDnsRecord(account, credentials, zone, binding, values) {
+  const maxAttempts = 3;
+  const pathname = `/v2/zones/${encodeURIComponent(zone.providerZoneId)}/recordsets`;
+  const recordId = cleanText(binding.providerRecordId || binding.providerRecordIds?.[0], 200);
+  const payload = { name: `${binding.domain}.`, type: binding.recordType, ttl: binding.ttl, records: values };
+  let recordset = recordId ? { id: recordId } : await findHuaweiRecordset(account, credentials, zone, binding);
+  if (!values.length && !recordset?.id) return [];
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      if (!values.length) {
+        await huaweiRequest(account, credentials, 'DELETE', `${pathname}/${encodeURIComponent(recordset.id)}`);
+        return [];
+      }
+      if (recordset?.id) {
+        await huaweiRequest(account, credentials, 'PUT', `${pathname}/${encodeURIComponent(recordset.id)}`, payload);
+        return [String(recordset.id)];
+      }
+      const created = await huaweiRequest(account, credentials, 'POST', pathname, payload);
+      return created?.id ? [String(created.id)] : [];
+    } catch (error) {
+      if (!dnsRequestFailure(error) && ![502, 503, 504].includes(error.providerStatus)) throw error;
+      const failure = new Error(`${error.message}；已尝试 ${attempt} 次写入`, { cause: error });
+      failure.name = error.name;
+      failure.code = error.code;
+      failure.providerStatus = error.providerStatus;
+      let remote;
+      try {
+        // A lost acknowledgement can follow a successful write. Verify via the provider API.
+        remote = await findHuaweiRecordset(account, credentials, zone, { ...binding, providerRecordId: recordset?.id || '' }, { retryCheck: true });
+      } catch (lookupError) {
+        failure.message += `，核对失败：${lookupError.message}`;
+        throw failure;
+      }
+      if (!values.length && !remote) return [];
+      if (values.length && remote?.id && sameStringSet(remote.records, values)
+        && Number(remote.ttl) === Number(binding.ttl)) return [String(remote.id)];
+      if (attempt === maxAttempts || (recordset?.id && remote?.id !== recordset.id)) throw failure;
+      recordset = remote;
+    }
+  }
+}
+
 async function reconcileProviderRecords(recordIds, values, adapter) {
   if (!values.length) throw new Error('DNS 记录值不能为空');
   const nextIds = [];
@@ -4586,17 +4612,19 @@ async function reconcileProviderRecords(recordIds, values, adapter) {
   return nextIds;
 }
 
-async function findHuaweiRecordset(account, credentials, zone, binding) {
+async function findHuaweiRecordset(account, credentials, zone, binding, { retryCheck = false } = {}) {
   if (binding.providerRecordId) {
     try {
       const recordset = await huaweiRequest(account, credentials, 'GET', `/v2/zones/${encodeURIComponent(zone.providerZoneId)}/recordsets/${encodeURIComponent(binding.providerRecordId)}`);
       if (recordset && normalizeDomain(recordset.name) === binding.domain && recordset.type === binding.recordType) return recordset;
-    } catch (_error) {
+    } catch (error) {
+      if (retryCheck && error.providerStatus !== 404) throw error;
       // The record may have been deleted and recreated manually; discover its current ID by name.
     }
   }
   const query = `?name=${encodeURIComponent(`${binding.domain}.`)}&type=${encodeURIComponent(binding.recordType)}&limit=500`;
   const data = await huaweiRequest(account, credentials, 'GET', `/v2/zones/${encodeURIComponent(zone.providerZoneId)}/recordsets${query}`);
+  if (retryCheck && !Array.isArray(data?.recordsets)) throw new Error('华为云 DNS API 未返回记录列表');
   const matches = (data.recordsets || []).filter((item) => normalizeDomain(item.name) === binding.domain && item.type === binding.recordType);
   if (matches.length > 1) {
     const requestedLine = cleanText(binding.recordLine, 100).toLowerCase();
@@ -4826,7 +4854,9 @@ async function huaweiRequest(account, credentials, method, pathname, body) {
   const authorization = `SDK-HMAC-SHA256 Access=${credentials.accessKey || ''}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
   const headers = { host, 'x-sdk-date': date, authorization };
   if (body) headers['content-type'] = 'application/json';
-  const { response, payload: result } = await dnsProviderRequest(parsed, { method: method.toUpperCase(), headers, body: payload || undefined }, { provider: '华为云', readOnly: method.toUpperCase() === 'GET' });
+  const readOnly = method.toUpperCase() === 'GET';
+  const { response, payload: result } = await dnsProviderRequest(parsed, { method: method.toUpperCase(), headers, body: payload || undefined },
+    { provider: '华为云', readOnly, timeoutMs: readOnly ? undefined : 60000 });
   if (!response.ok) {
     const error = new Error(result.error_msg || result.message || '华为云 DNS API 请求失败');
     error.providerStatus = response.status;

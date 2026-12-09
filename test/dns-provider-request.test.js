@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import crypto from 'node:crypto';
 import http from 'node:http';
-import { dnsProviderRequest, DNS_PROVIDER_TIMEOUT_MS } from '../server/dns-provider-request.js';
+import { dnsProviderRequest, dnsRequestFailure, DNS_PROVIDER_TIMEOUT_MS } from '../server/dns-provider-request.js';
 
 const success = () => new Response('{"values":["192.0.2.1"]}', { status: 200 });
 function runtime(sequence) {
@@ -73,6 +73,62 @@ test('a stalled HTTP response body obeys the deadline and cannot be mistaken for
     assert.equal(calls-before,readOnly?2:1);
   }
   assert.equal(DNS_PROVIDER_TIMEOUT_MS,20000);
+});
+
+function huaweiWrite(sequence) {
+  const source = fs.readFileSync(new URL('../server/orchestration.js', import.meta.url), 'utf8');
+  const extract = (start, end) => source.slice(source.indexOf(start), source.indexOf(end));
+  const run = runtime(sequence);
+  const update = vm.runInNewContext([
+    extract('async function huaweiRequest(', 'async function aliyunRequest('),
+    extract('async function updateHuaweiDnsRecord(', 'async function reconcileProviderRecords('),
+    extract('async function findHuaweiRecordset(', 'async function discoverProviderRecordIds('),
+    'updateHuaweiDnsRecord'
+  ].join('\n'), {
+    crypto, URL, dnsRequestFailure,
+    dnsProviderRequest: (url, options, policy) => dnsProviderRequest(url, options, policy, run),
+    sha256: value => crypto.createHash('sha256').update(value).digest('hex'), percentEncode: encodeURIComponent,
+    cleanText: value => String(value || ''), normalizeDomain: value => value.replace(/\.$/, ''),
+    sameStringSet: (left, right) => JSON.stringify([...new Set(left)].sort()) === JSON.stringify([...new Set(right)].sort())
+  });
+  return { ...run, methods: () => run.calls.map(([, options]) => options.method),
+    write: (id = 'record', values = ['192.0.2.2']) => update({}, {}, { providerZoneId: 'zone' }, {
+      domain: 'www.example.com', recordType: 'A', providerRecordId: id, ttl: 300
+    }, values) };
+}
+
+const timedOut = () => new DOMException('timeout', 'TimeoutError');
+const huaweiResponse = (value, status = 200) => new Response(JSON.stringify(value), { status });
+const huaweiRecord = (...records) => ({ id: 'record', name: 'www.example.com.', type: 'A', ttl: 300, records });
+
+test('Huawei writes get three 60-second deadlines and verify the outcome after each timeout', async () => {
+  const unchanged = () => huaweiResponse(huaweiRecord('192.0.2.1'));
+  const run = huaweiWrite([timedOut(), unchanged(), timedOut(), unchanged(), timedOut(), unchanged()]);
+  await assert.rejects(run.write(), /单次 60 秒.*已尝试 3 次写入/);
+  assert.deepEqual(run.methods(), ['PUT', 'GET', 'PUT', 'GET', 'PUT', 'GET']);
+  assert.deepEqual(run.deadlines, [60000, 20000, 60000, 20000, 60000, 20000]);
+
+  const recovered = huaweiWrite([timedOut(), unchanged(), timedOut(), unchanged(), timedOut(), huaweiResponse(huaweiRecord('192.0.2.2'))]);
+  assert.deepEqual(Array.from(await recovered.write()), ['record']);
+  assert.deepEqual(recovered.methods(), run.methods());
+});
+
+test('Huawei reconciles creation and deletion before sending another write, including an unavailable lookup', async () => {
+  const created = huaweiWrite([huaweiResponse({ recordsets: [] }), timedOut(), huaweiResponse({ recordsets: [huaweiRecord('192.0.2.2')] })]);
+  assert.deepEqual(Array.from(await created.write('')), ['record']);
+  assert.deepEqual(created.methods(), ['GET', 'POST', 'GET']);
+
+  const deleted = huaweiWrite([timedOut(), huaweiResponse({}, 404), huaweiResponse({ recordsets: [] })]);
+  assert.deepEqual(Array.from(await deleted.write('record', [])), []);
+  assert.deepEqual(deleted.methods(), ['DELETE', 'GET', 'GET']);
+
+  const unknown = huaweiWrite([timedOut(), timedOut(), timedOut()]);
+  await assert.rejects(unknown.write(), /已尝试 1 次写入，核对失败/);
+  assert.deepEqual(unknown.methods(), ['PUT', 'GET', 'GET']);
+
+  const denied = huaweiWrite([huaweiResponse({ error_msg: 'forbidden' }, 403)]);
+  await assert.rejects(denied.write(), /forbidden/);
+  assert.deepEqual(denied.methods(), ['PUT']);
 });
 
 test('provider adapters classify RPC reads separately from mutations, including writes sent over GET', async () => {

@@ -101,7 +101,7 @@ export function normalizeCloudSpec(provider, input = {}, encrypt, old = {}) {
   }
   if (provider === 'linode' && !spec.sshKey && !autoPassword && !passwordEnc) fail('请输入实例密码或打开自动生成密码');
   if (provider === 'azure' && !spec.sshKey && !autoPassword && !passwordEnc) fail('Azure 创建实例需要 SSH 公钥或密码');
-  return { ...spec, passwordEnc, autoPassword };
+  return { ...spec, passwordEnc, autoPassword, ...(input.autoPasswordOverride === true ? { autoPasswordOverride: true } : {}) };
 }
 
 export function safeSpec({ passwordEnc, ...spec }) {

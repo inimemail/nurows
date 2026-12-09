@@ -34,6 +34,8 @@ const accountBlocked = phase => ['bad_credentials', 'permission', 'billing', 'cl
 const generateSshKey = promisify(generateKeyPair);
 const providerLabel = key => CLOUD_PROVIDERS[key]?.label || key;
 const unique = values => [...new Set(values)];
+const sameSecret = (left, right) => Boolean(left && right
+  && left.iv === right.iv && left.tag === right.tag && left.data === right.data);
 const delayError = error => error instanceof CloudError ? error.kind : 'uncertain';
 const publicError = error => error instanceof CloudError ? error.message : '操作未能完成，请检查状态后重试';
 const usesInstanceName = provider => provider === 'azure' || provider === 'gcp';
@@ -89,6 +91,36 @@ export function createCloudService(deps) {
   const accountState = item => store.accountCounts(item.id);
   const publicAccount = ({ credentialsEnc, ...account }) => ({ ...account, ...accountState(account), credentialsConfigured: Boolean(credentialsEnc) });
   const publicRule = ({ profiles, ...rule }) => ({ ...rule, profiles: profiles.map(({ spec, regionOverrides, ...profile }) => ({ ...profile, regionOverrides, spec: safeSpec(spec) })) });
+  function migrateInheritedCredentials() {
+    store.transaction(() => {
+      for (const rule of store.list('rules')) {
+        let changed = false;
+        const profiles = rule.profiles.map(profile => {
+          if (!profile.inheritFrom) return profile;
+          const source = rule.profiles.find(item => item.accountId === profile.inheritFrom);
+          if (!source) return profile;
+          const spec = { ...profile.spec };
+          let profileChanged = false;
+          if (!spec.passwordEnc && source.spec?.passwordEnc) {
+            spec.passwordEnc = source.spec.passwordEnc;
+            profileChanged = true;
+          }
+          if (profile.spec?.autoPasswordOverride !== true && Object.hasOwn(source.spec || {}, 'autoPassword')) {
+            if (spec.autoPassword !== source.spec.autoPassword) {
+              spec.autoPassword = source.spec.autoPassword;
+              profileChanged = true;
+            }
+          }
+          changed ||= profileChanged;
+          return profileChanged ? { ...profile, spec } : profile;
+        });
+        if (changed) {
+          store.save('rules', { ...rule, profiles, revision: randomUUID(), updated: now(), due: now() });
+        }
+      }
+    });
+  }
+  migrateInheritedCredentials();
   const needsCreationLookup = vm => !vm.remoteId && !vm.createCleanup && (vm.submitted || vm.phase === 'unknown' && vm.held && !vm.managed && vm.spec);
   const isReconcilingCreation = vm => !vm.operation && UNCONFIRMED_CREATION_PHASES.includes(vm.phase) && needsCreationLookup(vm);
   const isDeletingUnconfirmedCreation = vm => vm.operation?.kind === 'delete' && !vm.remoteId && vm.submitted;
@@ -359,7 +391,20 @@ export function createCloudService(deps) {
       const allPrimaryRegions = profile.allPrimaryRegions === true;
       const primaryRegionCount = allPrimaryRegions ? regions.length : profile.primaryRegionCount ?? 1;
       if (!Number.isInteger(primaryRegionCount) || primaryRegionCount < 1 || primaryRegionCount > regions.length) fail('请至少选择一个首选区域');
-      const spec = normalizeCloudSpec(account.provider, profile.spec, deps.encrypt, priorProfiles.get(account.id)?.spec);
+      const priorProfile = priorProfiles.get(account.id);
+      const priorSource = priorProfiles.get(priorProfile?.inheritFrom);
+      const inheritedBefore = priorProfile?.inheritFrom
+        && sameSecret(priorProfile.spec?.passwordEnc, priorSource?.spec?.passwordEnc);
+      const hasOwnPassword = Boolean(text(entry.spec?.password, 128));
+      const clearsPassword = entry.spec?.clearPassword === true;
+      const sourceHasPassword = Boolean(text(source?.profile?.spec?.password, 128)
+        || priorProfiles.get(inheritFrom)?.spec?.passwordEnc);
+      const canInheritPassword = inheritFrom && !hasOwnPassword && !clearsPassword
+        && (!priorProfile?.spec?.passwordEnc || inheritedBefore);
+      const oldSpec = canInheritPassword && sourceHasPassword
+        ? { ...priorProfile?.spec, passwordEnc: priorProfile?.spec?.passwordEnc || { configured: true } }
+        : priorProfile?.spec;
+      const spec = normalizeCloudSpec(account.provider, profile.spec, deps.encrypt, oldSpec);
       const regionOverrides = {};
       for (const region of regions) {
         const override = profile.regionOverrides?.[region];
@@ -384,6 +429,20 @@ export function createCloudService(deps) {
       return { accountId: account.id, regions, primaryRegionCount, allPrimaryRegions, spec, regionOverrides, monthlyPrice, ...(grouped ? { role } : {}),
         ...(inheritFrom ? { inheritFrom } : {}) };
     });
+    const profilesByAccount = new Map(profiles.map(profile => [profile.accountId, profile]));
+    for (const profile of profiles) {
+      if (!profile.inheritFrom) continue;
+      const sourceProfile = profilesByAccount.get(profile.inheritFrom);
+      const submittedProfile = inputsByAccount.get(profile.accountId)?.profile;
+      const priorProfile = priorProfiles.get(profile.accountId);
+      const priorSource = priorProfiles.get(priorProfile?.inheritFrom);
+      const inheritedBefore = priorProfile?.inheritFrom
+        && sameSecret(priorProfile.spec?.passwordEnc, priorSource?.spec?.passwordEnc);
+      const hasOwnPassword = Boolean(text(submittedProfile?.spec?.password, 128));
+      const clearsPassword = submittedProfile?.spec?.clearPassword === true;
+      if (hasOwnPassword || clearsPassword || priorProfile?.spec?.passwordEnc && !inheritedBefore) continue;
+      profile.spec.passwordEnc = sourceProfile?.spec?.passwordEnc || null;
+    }
     if (grouped) profiles.sort((a, b) => Number(a.role === 'backup') - Number(b.role === 'backup'));
     const tencentProfiles = profiles.filter(profile => inputsByAccount.get(profile.accountId).account.provider === 'tencent');
     const tencent = tencentProfiles.length > 0;

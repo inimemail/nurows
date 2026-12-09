@@ -344,6 +344,52 @@ test('same-provider defaults update inherited orders while preserving the destin
   assert.equal(detached.spec.network, 'child-network');
 });
 
+test('new inherited accounts use the default login password and follow later default password changes', t => {
+  const f = fixture(t);
+  const child = f.cloud.saveAccount({ provider: 'linode', name: '沿用密码账号', credentials: { token: 'separate-token' } });
+  const [original] = f.rule.profiles;
+  const saved = f.cloud.saveRule({ ...f.rule, profiles: [
+    { ...original, role: 'primary', spec: { ...original.spec, password: 'Source-password-A9!', autoPassword: false } },
+    { accountId: child.id, role: 'backup', inheritFrom: f.account.id, regions: original.regions, spec: {} }
+  ] }, f.rule.id);
+  const childProfile = saved.profiles.find(profile => profile.accountId === child.id);
+  const sourceProfile = saved.profiles.find(profile => profile.accountId === f.account.id);
+  const stored = f.cloud.store.get('rules', f.rule.id).profiles;
+  const storedChild = stored.find(profile => profile.accountId === child.id);
+  const storedSource = stored.find(profile => profile.accountId === f.account.id);
+  assert.equal(childProfile.spec.autoPassword, false);
+  assert.equal(f.deps.decrypt(storedChild.spec.passwordEnc), 'Source-password-A9!');
+  assert.deepEqual(storedChild.spec.passwordEnc, storedSource.spec.passwordEnc);
+
+  f.cloud.saveRule({ ...saved, profiles: saved.profiles.map(profile => profile.accountId === f.account.id
+    ? { ...profile, spec: { ...profile.spec, password: 'Updated-password-B8!' } } : profile) }, saved.id);
+  const updated = f.cloud.store.get('rules', f.rule.id).profiles.find(profile => profile.accountId === child.id);
+  assert.equal(f.deps.decrypt(updated.spec.passwordEnc), 'Updated-password-B8!');
+  assert.equal(sourceProfile.spec.passwordConfigured, true);
+});
+
+test('service startup repairs inherited login settings already stored by older rules', t => {
+  const f = fixture(t);
+  const child = f.cloud.saveAccount({ provider: 'linode', name: '旧规则账号', credentials: { token: 'legacy-child-token' } });
+  const [original] = f.rule.profiles;
+  const saved = f.cloud.saveRule({ ...f.rule, profiles: [
+    { ...original, role: 'primary', spec: { ...original.spec, password: 'Source-password-A9!', autoPassword: false } },
+    { accountId: child.id, role: 'backup', inheritFrom: f.account.id, regions: original.regions, spec: {} }
+  ] }, f.rule.id);
+  const storedRule = f.cloud.store.get('rules', saved.id);
+  const storedChild = storedRule.profiles.find(profile => profile.accountId === child.id);
+  delete storedChild.spec.passwordEnc;
+  storedChild.spec.autoPassword = true;
+  f.cloud.store.save('rules', storedRule);
+
+  createCloudService(f.deps);
+
+  const migratedChild = f.cloud.store.get('rules', saved.id).profiles.find(profile => profile.accountId === child.id);
+  const source = f.cloud.store.get('rules', saved.id).profiles.find(profile => profile.accountId === f.account.id);
+  assert.deepEqual(migratedChild.spec.passwordEnc, source.spec.passwordEnc);
+  assert.equal(migratedChild.spec.autoPassword, false);
+});
+
 test('rule defaults reject cross-provider inheritance and circular account references', t => {
   const f = fixture(t);
   const foreign = f.cloud.saveAccount({ provider: 'digitalocean', name: 'DO', credentials: { token: 'another-provider-token' } });

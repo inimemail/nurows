@@ -41,6 +41,8 @@ export function cloudProfileWithDefaults(profile, source) {
   const spec = { ...profile.spec };
   if (primaryChanged) for (const field of regionalFields) spec[field] = profile.regionOverrides?.[regions[0]]?.[field];
   for (const field of sharedFields) spec[field] = source.spec?.[field];
+  if (profile.spec?.autoPasswordOverride !== true) spec.autoPassword = source.spec?.autoPassword;
+  if (!spec.passwordConfigured && source.spec?.passwordConfigured) spec.passwordConfigured = true;
   const regionOverrides = {};
   for (const region of regions.slice(1)) {
     const override = { ...profile.regionOverrides?.[region] };

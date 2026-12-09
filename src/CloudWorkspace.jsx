@@ -1287,10 +1287,13 @@ function InheritedAccountEnvironment({ account, api, profile, effective, wantsIp
         {!tencent && <Input label="SSH 用户名" value={profile.spec.username} onChange={username => patchSpec({ username })} />}
         {meta.password && <Input label="实例登录密码（可选）" type="password" autoComplete="new-password"
           minLength={12} maxLength={tencent ? 30 : 128} value={profile.spec.password}
-          placeholder={profile.spec.passwordConfigured ? '留空沿用此账号的已保存密码' : undefined}
+          placeholder={effective.spec.passwordConfigured
+            ? profile.spec.passwordConfigured ? '留空沿用此账号的已保存密码' : '留空沿用默认账号的已保存密码'
+            : undefined}
           onChange={password => patchSpec({ password, clearPassword: false, ...(tencent && password ? { autoPassword: false } : {}) })} />}
-        {tencent && <Toggle label="自动生成登录密码" checked={profile.spec.autoPassword === true}
-          onChange={autoPassword => patchSpec({ autoPassword, ...(autoPassword ? { clearPassword: true, password: '' } : {}) })} />}
+        {tencent && <Toggle label="自动生成登录密码" checked={(profile.spec.autoPasswordOverride === true
+          ? profile.spec.autoPassword : effective.spec.autoPassword) === true}
+          onChange={autoPassword => patchSpec({ autoPassword, autoPasswordOverride: true, ...(autoPassword ? { clearPassword: true, password: '' } : {}) })} />}
         {meta.password && profile.spec.passwordConfigured && <Toggle label="清除旧密码" checked={Boolean(profile.spec.clearPassword)}
           onChange={clearPassword => patchSpec({ clearPassword, ...(clearPassword ? { password: '' } : {}) })} />}
       </div>

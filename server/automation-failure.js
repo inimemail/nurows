@@ -4,7 +4,12 @@ function reason(item) {
   if (item.awaitingInput) return '等待交互输入，请检查任务的等待关键词和输入步骤';
   const error = String(item.error || '');
   if (/timed? out.*handshake|handshake.*timed? out/i.test(error)) return 'SSH 握手超时，请检查 SSH 端口和连接超时设置';
-  if (/authentication|auth.*failed|permission denied/i.test(error)) return 'SSH 认证失败，请检查用户名、密码或密钥';
+  if (/^All configured authentication methods failed$|^Authentication failed$/i.test(error)) {
+    return 'SSH 认证失败，请检查用户名、密码或密钥';
+  }
+  if (/permission denied/i.test(error)) {
+    return '远程命令权限不足，请检查账号权限、sudo 配置和命令内容';
+  }
   if (/ECONNREFUSED/i.test(error)) return 'SSH 连接被拒绝，请检查端口和服务';
   if (/ENOTFOUND|EAI_AGAIN/i.test(error)) return '主机域名解析失败';
   if (/ETIMEDOUT|connect.*timed? out/i.test(error)) return 'SSH 连接超时，请检查网络与防火墙';

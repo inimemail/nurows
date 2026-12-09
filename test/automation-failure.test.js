@@ -17,6 +17,14 @@ test('automation failure summaries include the host and useful cause without ter
   assert.ok(!message.includes('password-secret'));assert.ok(!message.includes('private-token'));assert.ok(!message.includes('192.0.2.4'));
 });
 
+test('authentication failures remain distinct from remote command permission errors', () => {
+  const auth = automationJobFailure({ results: [{ host:'172.232.149.41', status:'error', error:'All configured authentication methods failed' }] });
+  const permission = automationJobFailure({ results: [{ host:'172.232.149.41', status:'error', error:'Permission denied: /etc/example' }] });
+  assert.match(auth, /SSH 认证失败/);
+  assert.match(permission, /远程命令权限不足/);
+  assert.doesNotMatch(permission, /SSH 认证失败/);
+});
+
 test('automation wait timeouts retain pending and interactive details before cancellation overwrites them',async()=>{
   const source=fs.readFileSync(new URL('../server/index.js',import.meta.url),'utf8');
   const job={results:[{host:'192.0.2.1',status:'running',awaitingInput:true},{host:'192.0.2.2',status:'queued'}]};

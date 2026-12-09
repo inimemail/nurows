@@ -8,7 +8,7 @@ export async function createProxySocket(proxy, host, port, timeout) {
       command: 'connect',
       proxy: { host: proxy.host, port: proxy.port, type: 5, userId: proxy.username || undefined, password: proxy.password || undefined },
       destination: { host, port },
-      timeout
+      timeout: timeout || 15000
     });
     return socket;
   }

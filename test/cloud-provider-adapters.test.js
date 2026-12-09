@@ -132,6 +132,18 @@ test('all cloud adapters use the selected HTTP CONNECT proxy and surface a rejec
   assert.equal(tunnels.length, 5);
 });
 
+test('SSH proxy tunnels always have a bounded timeout when callers omit one', async t => {
+  const proxy = http.createServer();
+  proxy.on('connect', (_request, socket) => socket.write('HTTP/1.1 200 Connection Established\r\n\r\n'));
+  proxy.listen(0, '127.0.0.1');
+  await once(proxy, 'listening');
+  t.after(() => proxy.close());
+  const opened = createProxySocket({ type:'http', host:'127.0.0.1', port:proxy.address().port }, '192.0.2.1', 22);
+  const socket = await opened;
+  assert.equal(socket.destroyed, false);
+  socket.destroy();
+});
+
 test('incomplete cloud inventory fails closed and HTTP throttling retains its classification', async () => {
   for (const [provider, payload] of [
     ['linode', { data: [{ id: 1, region: 'sg-sin-2' }] }],

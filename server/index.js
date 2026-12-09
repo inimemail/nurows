@@ -964,7 +964,10 @@ app.post('/api/automation-jobs/:id/retry-failed', (req, res) => {
   const state = readState();
   const task = state.automationTasks.find((item) => item.id === previous.taskId);
   if (!task) { res.status(404).json({ error: '自动化配置不存在' }); return; }
-  const job = startAutomationTask(task, hosts, state, req.auth.encryptionKey);
+  const retryAttemptsByHost = Object.fromEntries(previous.results
+    .filter((item) => hosts.includes(item.host))
+    .map((item) => [item.host, Number(item.retryAttempt) || 0]));
+  const job = startAutomationTask(task, hosts, state, req.auth.encryptionKey, { retryAttemptsByHost });
   res.json({ ok: true, jobId: job.id, results: job.results });
 });
 
@@ -2776,7 +2779,7 @@ function runInteractiveCommandJob(job, proxies, encryptionKeyHex) {
   refreshCommandJobStatus(job);
 }
 
-function createAutomationJob(task, temporaryServers, command, context = {}) {
+function createAutomationJob(task, temporaryServers, command, context = {}, options = {}) {
   const waitKeywords = task.steps.filter((step) => step.type === 'wait' && step.value.trim()).map((step) => interpolateAutomationValue(step.value.trim(), context));
   const job = createCommandJob(temporaryServers, command, waitKeywords);
   job.type = 'automation';
@@ -2785,7 +2788,7 @@ function createAutomationJob(task, temporaryServers, command, context = {}) {
   job.concurrency = Math.min(300, Math.max(1, Number(task.concurrency) || 100));
   job.serverById = new Map(temporaryServers.map((item) => [item.id, item]));
   job.automationSteps = task.steps;
-  job.retryCount = task.retryCount;
+  job.retryCount = Number(task.retryCount) || 0;
   job.stepTimeout = task.stepTimeout;
   job.automationResponders = [];
   task.steps.forEach((step, index) => {
@@ -2806,11 +2809,11 @@ function createAutomationJob(task, temporaryServers, command, context = {}) {
   return job;
 }
 
-function startAutomationTask(task, hosts, state, encryptionKeyHex) {
-  return startAutomationTaskWithContext(task, hosts, state, encryptionKeyHex, {});
+function startAutomationTask(task, hosts, state, encryptionKeyHex, options = {}) {
+  return startAutomationTaskWithContext(task, hosts, state, encryptionKeyHex, {}, options);
 }
 
-function startAutomationTaskWithContext(task, hosts, state, encryptionKeyHex, context = {}) {
+function startAutomationTaskWithContext(task, hosts, state, encryptionKeyHex, context = {}, options = {}) {
   const password = getStoredSecretValue(task, encryptionKeyHex);
   const temporaryServers = hosts.map((host) => ({
     id: uuidv4(), name: host, host, port: task.port, username: task.username,
@@ -2827,7 +2830,11 @@ function startAutomationTaskWithContext(task, hosts, state, encryptionKeyHex, co
       return [];
     })
     .join('\n');
-  const job = createAutomationJob(task, temporaryServers, command, context);
+  const job = createAutomationJob(task, temporaryServers, command, context, options);
+  for (const result of job.results) {
+    result.retryAttempt = Number(options.retryAttemptsByHost?.[result.host]) || 0;
+    result.executionAttempt = result.retryAttempt + 1;
+  }
   commandJobs.set(job.id, job);
   updateState((draft) => {
     draft.automationRuns = [{ id: job.id, taskId: task.id, taskName: task.name, total: hosts.length, ok: 0, error: 0, status: 'running', startedAt: job.startedAt, finishedAt: '' }, ...(draft.automationRuns || [])].slice(0, 30);
@@ -3228,7 +3235,7 @@ function runAutomationJob(job, proxies, encryptionKeyHex) {
       const serverItem = job.serverById.get(resultItem.serverId);
       active += 1;
       resultItem.status = 'running';
-      startInteractiveCommandSession(job, resultItem, serverItem, proxies, encryptionKeyHex);
+      startInteractiveCommandSession(job, resultItem, serverItem, proxies, encryptionKeyHex, resultItem.executionAttempt || 1);
     }
   };
   job.automationInterval = setInterval(() => {
@@ -3976,7 +3983,7 @@ async function configureTelegramMenu(token, settings) {
   await telegramCall(token, 'setChatMenuButton', { menu_button: { type: 'commands' } });
 }
 
-function startInteractiveCommandSession(job, resultItem, serverItem, proxies, encryptionKeyHex) {
+function startInteractiveCommandSession(job, resultItem, serverItem, proxies, encryptionKeyHex, executionAttempt = 1) {
   if (job.cancelled) return;
   const proxy = proxies.find((item) => item.id === serverItem.proxyId) || null;
   let serverPassword = '';
@@ -3988,7 +3995,8 @@ function startInteractiveCommandSession(job, resultItem, serverItem, proxies, en
     Object.assign(resultItem, {
       ok: false,
       status: 'error',
-      error: error.message || '密码无法解密，请重新保存密码',
+      error: job.type === 'automation' ? `无法读取 SSH 凭证（第 ${executionAttempt} 次尝试）：${error.message || '密码无法解密，请重新保存密码'}` : error.message || '密码无法解密，请重新保存密码',
+      failedAt: new Date().toISOString(),
       awaitingInput: false
     });
     refreshCommandJobStatus(job);
@@ -4054,6 +4062,7 @@ function startInteractiveCommandSession(job, resultItem, serverItem, proxies, en
       ok: false,
       status: 'error',
       error: message || '执行失败',
+      failedAt: new Date().toISOString(),
       awaitingInput: false
     });
     if (!resultItem.stdout) {
@@ -4064,14 +4073,19 @@ function startInteractiveCommandSession(job, resultItem, serverItem, proxies, en
   };
 
   const connectOptions = buildConnectOptions(serverItem, serverPassword);
+  let proxyReady = !proxy;
+  let sshReady = false;
   const connectWithSocket = (socket) => {
     ssh.connect(socket ? { ...connectOptions, sock: socket } : connectOptions);
   };
 
   if (proxy) {
-    createProxySocket({ ...proxy, password: proxyPassword }, serverItem.host, serverItem.port)
-      .then((socket) => connectWithSocket(socket))
-      .catch((error) => markRuntimeError(`代理连接失败: ${error.message}`));
+    createProxySocket({ ...proxy, password: proxyPassword }, serverItem.host, serverItem.port, connectOptions.readyTimeout)
+      .then((socket) => { proxyReady = true; connectWithSocket(socket); })
+      .catch((error) => {
+        markRuntimeError(`代理连接失败: ${error.message}`);
+        finalizeRuntime();
+      });
   } else {
     connectWithSocket(null);
   }
@@ -4080,6 +4094,7 @@ function startInteractiveCommandSession(job, resultItem, serverItem, proxies, en
   resultItem.retryAttempt = Number(resultItem.retryAttempt) || 0;
 
   ssh.on('ready', () => {
+    sshReady = true;
     ssh.shell(
       {
         cols: 120,
@@ -4133,12 +4148,27 @@ function startInteractiveCommandSession(job, resultItem, serverItem, proxies, en
   });
 
   ssh.on('error', (error) => {
-    if (job.type === 'automation' && resultItem.retryAttempt < (Number(job.retryCount) || 0) && !job.cancelled) {
+    const definitelyBeforeExecution = job.type === 'automation' && !sshReady && proxyReady && !runtime.commandDispatched
+      && !job.cancelled && error.level !== 'client-authentication'
+      && resultItem.retryAttempt < (Number(job.retryCount) || 0);
+    if (definitelyBeforeExecution) {
+      const attempt = (resultItem.executionAttempt || executionAttempt) + 1;
+      const clients = new Set([...runtime.clients].filter(client => client.readyState === client.OPEN));
+      if (clients.size) job.pendingClients.set(resultItem.serverId, clients);
       resultItem.retryAttempt += 1;
+      resultItem.executionAttempt = attempt;
       resultItem.status = 'running';
+      resultItem.ok = false;
+      resultItem.error = '';
+      resultItem.stdout = '';
+      resultItem.stderr = '';
+      resultItem.exitCode = null;
       runtime.closed = true;
-      try { ssh.end(); } catch (_error) { /* best effort */ }
-      setTimeout(() => startInteractiveCommandSession(job, resultItem, serverItem, proxies, encryptionKeyHex), 600 * resultItem.retryAttempt);
+      try { ssh.destroy(); } catch (_error) { /* best effort */ }
+      setTimeout(() => {
+        if (job.cancelled || resultItem.status !== 'running' || resultItem.executionAttempt !== attempt) return;
+        startInteractiveCommandSession(job, resultItem, serverItem, proxies, encryptionKeyHex, attempt);
+      }, Math.min(5000, 600 * resultItem.retryAttempt));
       return;
     }
     markRuntimeError(error.message || 'SSH 连接失败');
@@ -4149,6 +4179,11 @@ function startInteractiveCommandSession(job, resultItem, serverItem, proxies, en
       markRuntimeError('连接已关闭');
     }
     finalizeRuntime();
+  });
+  ssh.on('keyboard-interactive', (_name, _instructions, _language, prompts, finish) => {
+    const prompt = String(prompts[0]?.prompt || '').toLowerCase();
+    if (prompts.length === 1 && !prompts[0].echo && /pass(word|phrase)/.test(prompt) && serverPassword) finish([serverPassword]);
+    else finish([]);
   });
 }
 
@@ -4816,7 +4851,7 @@ function buildConnectOptions(serverItem, password) {
     readyTimeout: Math.min(120000, Math.max(3000, Number(serverItem.connectTimeout) * 1000 || 15000)),
     keepaliveInterval: SSH_KEEPALIVE_INTERVAL_MS,
     keepaliveCountMax: SSH_KEEPALIVE_COUNT_MAX,
-    tryKeyboard: false
+    tryKeyboard: true
   };
 }
 

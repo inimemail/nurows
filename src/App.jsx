@@ -895,9 +895,6 @@ export default function App() {
     const keyword = search.trim().toLowerCase();
     return keyword ? automationTasks.filter(item => item.name.toLowerCase().includes(keyword)) : automationTasks;
   }, [search, automationTasks]);
-  useEffect(() => {
-    if (tab !== 'automation' || !assetDrawerOpen) setAutomationSorting(false);
-  }, [tab, assetDrawerOpen]);
   const selectedAutomationTask = automationTasks.find((item) => item.id === automationTaskId) || null;
   const automationCounts = {
     total: automationResults.length,

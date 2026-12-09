@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { GripVertical } from 'lucide-react';
 import { dnsGuardOrder, moveDnsGuard } from '../shared/dns-guard-order.js';
 
-export default function GuardSortableList({ items, records, order, scope, api, onState, onOrder, toast, onSaving, onReorder, resource = 'dns-guards', orderKey = 'dnsGuardOrder', disabled = false, showHandle = true, children }) {
+export default function GuardSortableList({ items, records, order, scope, api, onState, onOrder, toast, onSaving, onReorder, resource = 'dns-guards', orderKey = 'dnsGuardOrder', disabled = false, showHandle = true, dragFromContent = false, children }) {
   const [preview, setPreview] = useState(null);
   const [dragging, setDragging] = useState(null);
   const [saving, setSaving] = useState(false);
@@ -10,6 +10,7 @@ export default function GuardSortableList({ items, records, order, scope, api, o
   const drag = useRef(null);
   const frame = useRef(0);
   const pending = useRef(false);
+  const suppressClick = useRef(false);
   const mounted = useRef(true);
   const currentOrder = useMemo(() => dnsGuardOrder(records, order || []), [records, order]);
   const visible = useMemo(() => {
@@ -41,7 +42,7 @@ export default function GuardSortableList({ items, records, order, scope, api, o
   }, []);
   // Filtering while dragging must not drop onto a now-hidden task.
   const ids = items.map(item => item.id).join('|');
-  useEffect(() => { cancel(); }, [scope, ids, disabled, showHandle]);
+  useEffect(() => { cancel(); }, [scope, ids, disabled, showHandle, dragFromContent]);
   useEffect(() => { if (drag.current) drag.current.rows = null; }, [visible]);
 
   const save = async (id, targetId, placement) => {
@@ -108,7 +109,8 @@ export default function GuardSortableList({ items, records, order, scope, api, o
 
   const start = (event, id) => {
     if (disabled || pending.current || visible.length < 2 || (event.pointerType === 'mouse' && event.button !== 0) || event.isPrimary === false) return;
-    event.preventDefault();
+    if (!dragFromContent) event.preventDefault();
+    suppressClick.current = false;
     cancel();
     let scroller = root.current?.parentElement;
     while (scroller && (!/(auto|scroll)/.test(getComputedStyle(scroller).overflowY) || scroller.scrollHeight <= scroller.clientHeight)) scroller = scroller.parentElement;
@@ -130,6 +132,7 @@ export default function GuardSortableList({ items, records, order, scope, api, o
     cancelAnimationFrame(frame.current);
     track(value.lastFrameAt ?? 0, true);
     const target = value.moved && value.target;
+    suppressClick.current = value.moved;
     cancel();
     if (target) void save(target.id, target.targetId, target.placement);
   };
@@ -151,7 +154,22 @@ export default function GuardSortableList({ items, records, order, scope, api, o
         }}>
         <GripVertical size={14} aria-hidden="true" />
       </button> : null}
-      {children(item)}
+      {children(item, dragFromContent ? {
+        onPointerDown: event => {
+          if (event.pointerType === 'touch' && !event.target.closest('[data-sort-touch-target]')) return;
+          start(event, item.id);
+        },
+        onPointerMove: move,
+        onPointerUp: finish,
+        onPointerCancel: cancel,
+        onLostPointerCapture: cancel,
+        onClickCapture: event => {
+          if (!suppressClick.current || event.detail === 0) return;
+          suppressClick.current = false;
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      } : undefined)}
     </div>)}
   </div>;
 }

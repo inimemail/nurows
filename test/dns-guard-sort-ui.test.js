@@ -75,6 +75,51 @@ test('hiding the handles keeps the saved display order and cancels an unfinished
   assert.deepEqual(Array.from(tree.props.children, row => row.props.children[1]), ['b', 'a', 'c']);
 });
 
+test('automation cards drag directly without sorting controls and suppress only the click after a drag', async () => {
+  const calls = [];
+  const h = harness(async (...args) => { calls.push(args); return { dnsGuardOrder: ['b', 'a', 'c'] }; });
+  h.props.showHandle = false;
+  h.props.dragFromContent = true;
+  h.props.children = (_item, props) => ({ type: 'button', props });
+  const tree = h.render();
+  assert.ok(tree.props.children.every(row => row.props.children[0] === null));
+  const card = tree.props.children[0].props.children[1].props;
+  const click = { detail: 1, preventDefault() { this.prevented = true; }, stopPropagation() { this.stopped = true; } };
+  card.onPointerDown(h.event(35, 'mouse'));
+  card.onPointerUp(h.event(35, 'mouse'));
+  card.onClickCapture(click);
+  assert.equal(click.prevented, undefined);
+  assert.equal(calls.length, 0);
+  card.onPointerDown(h.event(35, 'mouse'));
+  card.onPointerMove(h.event(125, 'mouse'));
+  card.onPointerUp(h.event(125, 'mouse'));
+  card.onClickCapture(click);
+  assert.equal(click.prevented, true);
+  assert.equal(click.stopped, true);
+  assert.equal(calls.length, 1);
+  await new Promise(setImmediate);
+  assert.deepEqual(Array.from(h.state().dnsGuardOrder), ['b', 'a', 'c']);
+});
+
+test('automation touch dragging uses the existing task mark while the card body stays scrollable', async () => {
+  const calls = [];
+  const h = harness(async (...args) => { calls.push(args); return { dnsGuardOrder: ['b', 'a', 'c'] }; });
+  h.props.showHandle = false;
+  h.props.dragFromContent = true;
+  h.props.children = (_item, props) => ({ type: 'button', props });
+  const card = h.render().props.children[0].props.children[1].props;
+  card.onPointerDown({ ...h.event(35), target: { closest: () => null } });
+  card.onPointerMove(h.event(125));
+  card.onPointerUp(h.event(125));
+  assert.equal(calls.length, 0);
+  assert.equal(h.frames.size, 0);
+  card.onPointerDown({ ...h.event(35), target: { closest: () => ({}) } });
+  card.onPointerMove(h.event(125));
+  card.onPointerUp(h.event(125));
+  assert.equal(calls.length, 1);
+  await new Promise(setImmediate);
+});
+
 test('cancellation, tap and changing search never save; keyboard errors restore previous order', async () => {
   let calls = 0;
   const h = harness(async () => { calls++; throw new Error('offline'); });

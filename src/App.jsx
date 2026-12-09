@@ -462,7 +462,6 @@ export default function App() {
   const [commandText, setCommandText] = useState('');
   const [temporaryCommandText, setTemporaryCommandText] = useState('');
   const [automationTaskId, setAutomationTaskId] = useState('');
-  const [automationSorting, setAutomationSorting] = useState(false);
   const [automationDraft, setAutomationDraft] = useState(EMPTY_AUTOMATION_TASK);
   const [automationHosts, setAutomationHosts] = useState('');
   const [automationJobId, setAutomationJobId] = useState('');
@@ -2601,12 +2600,8 @@ export default function App() {
             {tab === 'automation' ? <div className="automation-list-heading">
               <div>
                 <strong>自动化任务</strong>
-                <span>{automationSorting ? '拖动任务图标排序' : `${automationTasks.length} 个任务`}</span>
+                <span>{automationTasks.length} 个任务</span>
               </div>
-              {automationTasks.length > 1 || automationSorting ? (
-                <button className="ghost automation-sort-toggle" type="button" aria-pressed={automationSorting}
-                  onClick={() => setAutomationSorting(current => !current)}>{automationSorting ? '完成' : '排序'}</button>
-              ) : null}
             </div> : <div>
               <strong>{tab === 'servers' ? '资产树' : tab === 'commands' ? '命令模板' : tab === 'webhooks' ? 'Webhook 任务' : tab === 'probes' ? '探针管理' : tab === 'pools' ? '备用 IP 池' : tab === 'dns' ? '解析管理' : tab === 'epay' ? '易支付' : '代理列表'}</strong>
               <span>
@@ -2786,19 +2781,19 @@ export default function App() {
           ) : null}
 
           {tab === 'automation' ? (
-            <div className={`panel-scroll stack-list automation-task-list${automationSorting ? ' is-sorting' : ''}`}>
+            <div className="panel-scroll stack-list automation-task-list">
               {visibleAutomationTasks.length ? <GuardSortableList items={visibleAutomationTasks} records={automationTasks}
                 order={state.automationTaskOrder} scope={search} resource={ORCHESTRATION_ORDERS.automation.resource}
                 orderKey={ORCHESTRATION_ORDERS.automation.orderKey} api={api} onOrder={publishOrder} toast={toast}
-                onSaving={onOrderSaving} showHandle={automationSorting} disabled={busy.automationSave || busy.configBulkDelete}>
-                {(item) => (
-                  <button type="button" className={'stack-card automation-task-card ' + (automationTaskId === item.id ? 'selected' : '')}
+                onSaving={onOrderSaving} showHandle={false} dragFromContent disabled={busy.automationSave || busy.configBulkDelete}>
+                {(item, dragProps) => (
+                  <button type="button" {...dragProps} className={'stack-card automation-task-card ' + (automationTaskId === item.id ? 'selected' : '')}
                     onClick={event => {
                       if (event.detail === 3) { duplicateAutomationTask(item); return; }
                       selectAutomationTask(item);
                       closeAssetDrawerOnMobile();
                     }}>
-                    <div><span className="automation-task-mark"><AutomationIcon /></span><strong>{item.name}</strong></div>
+                    <div><span className="automation-task-mark" data-sort-touch-target><AutomationIcon /></span><strong>{item.name}</strong></div>
                     <span>{item.steps?.length || 0} 个步骤</span><em>{item.concurrency} 并发</em>
                   </button>
                 )}

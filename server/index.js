@@ -639,6 +639,20 @@ app.post('/api/auth/account', (req, res) => {
 });
 
 app.get('/api/state', (req, res) => {
+  const view = req.query.view;
+  if (view === 'servers') {
+    const { groups, servers, proxies } = readState(['groups', 'servers', 'proxies']);
+    return res.json({ groups, servers: servers.map(sanitizeServerForClient), proxies: proxies.map(sanitizeProxyForClient) });
+  }
+  if (view === 'commands') return res.json(readState(['commands']));
+  if (view === 'automation') {
+    const { automationTasks } = readState(['automationTasks']);
+    return res.json({ automationTasks: automationTasks.map(sanitizeAutomationTaskForClient) });
+  }
+  if (view === 'proxies') {
+    const { proxies } = readState(['proxies']);
+    return res.json({ proxies: proxies.map(sanitizeProxyForClient) });
+  }
   res.json(sanitizeStateForClient(readState(), req.auth));
 });
 

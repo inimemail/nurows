@@ -25,27 +25,27 @@ export default function WebhookWorkspace({ api, toast, Dialog, cache, search = '
   latest.current = data;
   useEffect(() => { onSearchScopeChange?.({ tab: 'webhooks', section: 'webhooks' }); }, [onSearchScopeChange]);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; generation.current++; editorRequest.current++; }; }, []);
-  useEffect(() => { const timer = setTimeout(() => { setQuery(search); setPage(1); }, 250); return () => clearTimeout(timer); }, [search]);
   useEffect(() => {
-    let stop, cancelled = false;
-    const start = () => {
-      stop?.(); if (document.hidden || cancelled) return;
-      let active = true, due = 0;
-      const cleanup = startPolling(async (signal) => {
-        if (lock.current || Date.now() < due) return;
-        const version = generation.current;
-        try {
-          const result = await api(`/api/webhooks?search=${encodeURIComponent(query)}&page=${page}`, { signal });
-          if (!active || cancelled || version !== generation.current) return;
-          if (JSON.stringify(latest.current) !== JSON.stringify(result)) { latest.current = result; setData(result); }
-          cache.current = { data: result }; setError('');
-          due = Date.now() + (result.active ? 2000 : 10000);
-        } catch (err) { if (active && !cancelled && version === generation.current) setError(err.message); due = Date.now() + 5000; }
-      }, 2000);
-      stop = () => { active = false; cleanup(); };
-    };
-    start(); document.addEventListener('visibilitychange', start);
-    return () => { cancelled = true; stop?.(); document.removeEventListener('visibilitychange', start); };
+    if (search === query) return;
+    const timer = setTimeout(() => { setQuery(search); setPage(1); }, 250);
+    return () => clearTimeout(timer);
+  }, [search, query]);
+  useEffect(() => {
+    let interval = 10000;
+    return startPolling(async signal => {
+      if (lock.current) return;
+      const version = generation.current;
+      try {
+        const result = await api(`/api/webhooks?search=${encodeURIComponent(query)}&page=${page}`, { signal });
+        if (signal.aborted || version !== generation.current) return;
+        if (JSON.stringify(latest.current) !== JSON.stringify(result)) { latest.current = result; setData(result); }
+        cache.current = { data: result }; setError('');
+        interval = result.active ? 2000 : 10000;
+      } catch (err) {
+        if (!signal.aborted && version === generation.current) setError(err.message);
+        interval = 5000;
+      }
+    }, () => interval);
   }, [api, query, page, refresh, cache]);
   async function mutate(path, body, method = 'POST') {
     if (lock.current) throw new Error('操作正在处理，请稍后');

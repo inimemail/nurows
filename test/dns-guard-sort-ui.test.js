@@ -14,7 +14,15 @@ function harness(api = async () => ({ dnsGuardOrder: ['b', 'a', 'c'] })) {
   let cursor = 0, frameId = 0, layoutReads = 0, state = { dnsGuardOrder: [] };
   const items = ['a', 'b', 'c'].map(id => ({ id, name: id }));
   const scroller = { scrollTop: 0, clientHeight: 220, scrollHeight: 800, parentElement: null, getBoundingClientRect: () => ({ top: 0, bottom: 220 }) };
-  const root = { parentElement: scroller, querySelectorAll: () => props.items.map((item, i) => ({ dataset: { guardSortId: item.id }, getBoundingClientRect: () => { layoutReads++; return { top: i * 70 - scroller.scrollTop, bottom: (i + 1) * 70 - scroller.scrollTop }; } })) };
+  const rowClasses = new Map();
+  const root = { parentElement: scroller, get children() {
+    return props.items.map((item, index) => {
+      if (!rowClasses.has(item.id)) rowClasses.set(item.id, new Set());
+      const classes = rowClasses.get(item.id);
+      return { dataset: { guardSortId: item.id }, classList: { add: name => classes.add(name), remove: name => classes.delete(name) },
+        getBoundingClientRect: () => { layoutReads++; return { top: index * 70 - scroller.scrollTop, bottom: (index + 1) * 70 - scroller.scrollTop }; } };
+    });
+  } };
   const flags = [], messages = [];
   const react = {
     useState: initial => { const i = cursor++; slots[i] ??= { value: initial }; return [slots[i].value, value => { slots[i].value = typeof value === 'function' ? value(slots[i].value) : value; }]; },
@@ -32,7 +40,7 @@ function harness(api = async () => ({ dnsGuardOrder: ['b', 'a', 'c'] })) {
   const render = () => { cursor = 0; const tree = module.exports.default(props); tree.props.ref.current = root; effects.splice(0).forEach(fn => fn()); return tree; };
   const handle = (tree, i) => tree.props.children[i].props.children[0].props;
   const event = (y, pointerType = 'touch') => ({ pointerId: 1, pointerType, button: 0, clientX: 10, clientY: y, preventDefault() {}, currentTarget: { setPointerCapture() {} } });
-  return { render, handle, event, props, frames, flags, messages, scroller, listeners, document, layoutReads: () => layoutReads, state: () => state, unmount: () => slots.forEach(slot => slot.cleanup?.()) };
+  return { render, handle, event, props, frames, flags, messages, scroller, listeners, document, rowClasses, layoutReads: () => layoutReads, state: () => state, unmount: () => slots.forEach(slot => slot.cleanup?.()) };
 }
 
 test('touch and mouse save only on drop, preserve actions, and disable repeated saves', async () => {
@@ -113,11 +121,26 @@ test('automation touch dragging uses the existing task mark while the card body 
   card.onPointerUp(h.event(125));
   assert.equal(calls.length, 0);
   assert.equal(h.frames.size, 0);
-  card.onPointerDown({ ...h.event(35), target: { closest: () => ({}) } });
+  card.onPointerDown({ ...h.event(35), target: { closest: selector => selector === '[data-sort-touch-target]' ? {} : null } });
   card.onPointerMove(h.event(125));
   card.onPointerUp(h.event(125));
   assert.equal(calls.length, 1);
   await new Promise(setImmediate);
+});
+
+test('a nested control remains clickable inside a drag-enabled card after a completed move', async () => {
+  const h = harness();
+  h.props.showHandle = false;
+  h.props.dragFromContent = true;
+  h.props.children = (_item, props) => ({ type: 'article', props });
+  const drag = h.render().props.children[0].props.children[1].props;
+  drag.onPointerDown(h.event(35, 'mouse'));
+  drag.onPointerMove(h.event(125, 'mouse'));
+  drag.onPointerUp(h.event(125, 'mouse'));
+  await new Promise(setImmediate);
+  drag.onPointerDown({ ...h.event(35, 'mouse'), target: { closest: () => ({}) } });
+  assert.equal(h.frames.size, 0);
+  drag.onClickCapture({ detail: 1, preventDefault: () => assert.fail('nested button click was suppressed') });
 });
 
 test('cancellation, tap and changing search never save; keyboard errors restore previous order', async () => {
@@ -152,13 +175,17 @@ test('long-list dragging caches row geometry instead of forcing layout for every
   h.props.items = h.props.records = Array.from({ length: 1000 }, (_, i) => ({ id: `g${i}`, name: `g${i}` }));
   const button = h.handle(h.render(), 0);
   button.onPointerDown(h.event(35));
+  assert.equal(h.frames.size, 0);
   for (let i = 1; i <= 60; i++) {
     button.onPointerMove(h.event(100 + i));
     const [id, tick] = [...h.frames][0]; h.frames.delete(id); tick(i * 16);
   }
   assert.equal(h.layoutReads(), 999);
+  assert.equal(h.frames.size, 0, 'stationary pointer away from edges needs no animation loop');
+  assert.deepEqual([...h.rowClasses.values()].flatMap(classes => [...classes]), ['drop-before']);
   button.onPointerCancel();
   assert.equal(h.frames.size, 0);
+  assert.ok([...h.rowClasses.values()].every(classes => !classes.size));
 });
 
 test('new tasks stay visible while saving; deleted tasks never reappear from an optimistic order', async () => {

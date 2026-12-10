@@ -59,7 +59,6 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
   const [saved] = useState(() => readWorkspaceLocation(username, 'cloud-filters') || {});
   const [section, setSection] = useState(() => sections.some(([id]) => id === initialSection) ? initialSection : 'rules');
   const [list, setList] = useState(null);
-  const [canPrefetch, setCanPrefetch] = useState(false);
   const [choiceData, setChoices] = useState(() => cache.choices?.data || EMPTY);
   const { ipPoolOrder, probeOrder, telegramBotOrder, automationTaskOrder } = displayOrders || {};
   const choices = useMemo(() => ({
@@ -126,7 +125,6 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
       const entry = rememberList(cache.lists, listRequest.path, next);
       setList(previous => previous?.request === listRequest && previous.entry === entry && !previous.error
         ? previous : { request: listRequest, entry });
-      setCanPrefetch(true);
     }, () => interval, { onError: err => {
       interval = 20000;
       setList(previous => ({
@@ -135,20 +133,24 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
       }));
     } });
   }, [api, cache, listRequest, dialogOpen, busy]);
+  const activeListLoaded = Boolean(currentList?.entry);
   useEffect(() => {
-    if (!canPrefetch) return;
+    if (!activeListLoaded || dialogOpen || busy) return;
     const controller = new AbortController();
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
     const before = version.current;
-    for (const [id] of sections) {
-      const path = listUrl(id);
-      if (cache.lists.has(path)) continue;
-      api(ROOT + path, { signal }).then(data => {
-        if (!signal.aborted && before === version.current && !cache.lists.has(path)) rememberList(cache.lists, path, data);
-      }).catch(() => {});
-    }
-    return () => controller.abort();
-  }, [api, cache, canPrefetch]);
+    const timer = setTimeout(async () => {
+      for (const [id] of sections) {
+        if (controller.signal.aborted || before !== version.current) return;
+        const path = listUrl(id);
+        if (id === section || cache.lists.has(path)) continue;
+        try {
+          const data = await api(ROOT + path, { signal: controller.signal, timeoutMs: 15000 });
+          if (!controller.signal.aborted && before === version.current && !cache.lists.has(path)) rememberList(cache.lists, path, data);
+        } catch { /* The active list will retry when opened. */ }
+      }
+    }, 800);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [api, cache, activeListLoaded, listRequest, section, dialogOpen, busy]);
   useEffect(() => {
     if (!refreshDetails) return;
     return startPolling(async signal => {

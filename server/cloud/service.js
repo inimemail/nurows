@@ -492,14 +492,17 @@ export function createCloudService(deps) {
   function probeSet(rule, state, pool = state.ipPools.find(item => item.id === rule.poolId), allowPartial = false) {
     return pool?.enabled !== false && pool ? selectedCloudProbes(pool, state.probes, rule, now(), allowPartial) : [];
   }
-  function inventoryFor(rules) {
-    const state = inventoryState();
+  function inventoryFor(rules, { listOnly = false } = {}) {
+    const addressPools = new Set(rules.filter(rule => rule.targetMode !== 'instances').map(rule => rule.poolId));
+    const state = listOnly && !addressPools.size ? deps.readState(['ipPools', 'probes']) : inventoryState();
     const selectedPools = new Set(rules.map(rule => rule.poolId));
     const pools = new Map(state.ipPools.filter(pool => selectedPools.has(pool.id)).map(pool => [pool.id, pool]));
-    const assets = new Map(state.ipAssets.filter(asset => asset.enabled !== false && asset.health === 'healthy').map(asset => [asset.id, asset.address]));
+    const assets = new Map(addressPools.size
+      ? state.ipAssets.filter(asset => asset.enabled !== false && asset.health === 'healthy').map(asset => [asset.id, asset.address]) : []);
     const canonical = new Map();
     const candidates = new Map();
     for (const pool of pools.values()) {
+      if (!addressPools.has(pool.id)) continue;
       const grouped = { 4: new Set(), 6: new Set() };
       for (const id of pool.assetIds || []) {
         if (!assets.has(id)) continue;
@@ -542,7 +545,6 @@ export function createCloudService(deps) {
     const { state, pools, candidates, available: free } = inventory;
     const pool = pools.get(rule.poolId);
     const poolAddresses = candidates.get(rule.poolId)?.[rule.family] || [];
-    const availableAddresses = new Set([...poolAddresses].filter(address => free.has(address)));
     const jobs = store.ruleInstances(rule.id);
     const grouped = Boolean(rule.profiles[0]?.role);
     const primaryCount = grouped ? rule.profiles.filter(profile => profile.role === 'primary').length : 1;
@@ -625,7 +627,10 @@ export function createCloudService(deps) {
     const hasRoute = (route, index) => route.usable && regionPlans[index].eligible.length > 0;
     const hasReadyRoute = (route, index) => route.usable && regionPlans[index].ready.length > 0;
     const target = rule.target * (perAccount ? primaryCount : 1);
-    let available = isMachineTarget ? readyAddresses.size : availableAddresses.size;
+    let available = readyAddresses.size;
+    if (!isMachineTarget) for (const address of poolAddresses) {
+      if (free.has(address)) available++;
+    }
     let shortage = Math.max(0, target - available - pending - existingToVerify);
     let backupRoom = 0;
     if (perAccount) {
@@ -2468,7 +2473,7 @@ export function createCloudService(deps) {
         region: text(query.region, 80),
         exclude: live ? TERMINAL : [],
         phases: text(query.status, 30) ? [query.status] : [] }, true);
-      const inventory = section === 'rules' && result.items.length ? inventoryFor(result.items) : null;
+      const inventory = section === 'rules' && result.items.length ? inventoryFor(result.items, { listOnly: true }) : null;
       const accountSnapshots = new Map();
       let freeAddresses;
       if (section === 'instances') {

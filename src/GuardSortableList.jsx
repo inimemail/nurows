@@ -4,7 +4,6 @@ import { dnsGuardOrder, moveDnsGuard } from '../shared/dns-guard-order.js';
 
 export default function GuardSortableList({ items, records, order, scope, api, onState, onOrder, toast, onSaving, onReorder, resource = 'dns-guards', orderKey = 'dnsGuardOrder', disabled = false, showHandle = true, dragFromContent = false, children }) {
   const [preview, setPreview] = useState(null);
-  const [dragging, setDragging] = useState(null);
   const [saving, setSaving] = useState(false);
   const root = useRef(null);
   const drag = useRef(null);
@@ -24,7 +23,8 @@ export default function GuardSortableList({ items, records, order, scope, api, o
     const value = drag.current;
     drag.current = null;
     if (value?.handle.hasPointerCapture?.(value.pointerId)) value.handle.releasePointerCapture(value.pointerId);
-    if (mounted.current) setDragging(null);
+    value?.source?.classList.remove('is-dragging');
+    if (value?.target) value.target.element.classList.remove(`drop-${value.target.placement}`);
   };
   useEffect(() => {
     mounted.current = true;
@@ -41,7 +41,7 @@ export default function GuardSortableList({ items, records, order, scope, api, o
     };
   }, []);
   // Filtering while dragging must not drop onto a now-hidden task.
-  const ids = items.map(item => item.id).join('|');
+  const ids = useMemo(() => visible.map(item => item.id).join('|'), [visible]);
   useEffect(() => { cancel(); }, [scope, ids, disabled, showHandle, dragFromContent]);
   useEffect(() => { if (drag.current) drag.current.rows = null; }, [visible]);
 
@@ -71,40 +71,43 @@ export default function GuardSortableList({ items, records, order, scope, api, o
   };
 
   const track = (timestamp, final = false) => {
+    frame.current = 0;
     const value = drag.current;
-    if (!value) return;
-    if (value.moved) {
-      if (!value.rows) {
-        const offset = value.scroller.scrollTop;
-        value.rows = [...(root.current?.querySelectorAll('[data-guard-sort-id]') || [])]
-          .filter(row => row.dataset.guardSortId !== value.id)
-          .map(row => { const rect = row.getBoundingClientRect(); return { id: row.dataset.guardSortId, center: (rect.top + rect.bottom) / 2 + offset }; });
-      }
-      const bounds = value.scroller === document.scrollingElement
-        ? { top: 0, bottom: window.innerHeight } : value.scroller.getBoundingClientRect();
-      const edge = Math.min(64, (bounds.bottom - bounds.top) / 4);
-      const speed = value.y < bounds.top + edge ? -1 : value.y > bounds.bottom - edge ? 1 : 0;
-      const elapsed = Math.min(32, Math.max(0, timestamp - (value.lastFrameAt ?? timestamp - 16)));
-      value.lastFrameAt = timestamp;
-      if (speed && !final) value.scroller.scrollTop += speed * .75 * elapsed;
-      // A held pointer needs no repeated layout reads unless auto-scroll moved
-      // the list. Keep dragging cheap even with hundreds of tasks.
-      if (!final && value.lastY === value.y && value.lastScrollTop === value.scroller.scrollTop) {
-        frame.current = requestAnimationFrame(track);
-        return;
-      }
-      value.lastY = value.y;
-      value.lastScrollTop = value.scroller.scrollTop;
-      const y = value.y + value.scroller.scrollTop;
-      let low = 0, high = value.rows.length;
-      while (low < high) { const mid = (low + high) >>> 1; if (value.rows[mid].center < y) low = mid + 1; else high = mid; }
-      const previous = value.rows[low - 1], following = value.rows[low];
-      const row = !following || (previous && y - previous.center < following.center - y) ? previous : following;
-      const target = row ? { id: value.id, targetId: row.id, placement: y < row.center ? 'before' : 'after' } : null;
-      value.target = target;
-      setDragging(old => old?.targetId === target?.targetId && old?.placement === target?.placement ? old : target);
+    if (!value?.moved) return;
+    if (!value.rows) {
+      const offset = value.scroller.scrollTop;
+      value.rows = [...(root.current?.children || [])]
+        .filter(row => row.dataset.guardSortId !== value.id)
+        .map(element => {
+          const rect = element.getBoundingClientRect();
+          return { element, id: element.dataset.guardSortId, center: (rect.top + rect.bottom) / 2 + offset };
+        });
     }
-    if (!final) frame.current = requestAnimationFrame(track);
+    const bounds = value.scroller === document.scrollingElement
+      ? { top: 0, bottom: window.innerHeight } : value.scroller.getBoundingClientRect();
+    const edge = Math.min(64, (bounds.bottom - bounds.top) / 4);
+    const speed = value.y < bounds.top + edge ? -1 : value.y > bounds.bottom - edge ? 1 : 0;
+    const elapsed = Math.min(32, Math.max(1, timestamp - (value.lastFrameAt ?? timestamp - 16)));
+    value.lastFrameAt = timestamp;
+    const previousScroll = value.scroller.scrollTop;
+    if (speed && !final) value.scroller.scrollTop += speed * Math.max(1, .75 * elapsed);
+    const y = value.y + value.scroller.scrollTop;
+    let low = 0, high = value.rows.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (value.rows[mid].center < y) low = mid + 1;
+      else high = mid;
+    }
+    const previous = value.rows[low - 1], following = value.rows[low];
+    const row = !following || (previous && y - previous.center < following.center - y) ? previous : following;
+    const placement = row && (y < row.center ? 'before' : 'after');
+    if (row?.element !== value.target?.element || placement !== value.target?.placement) {
+      // The pointer only changes two rows. Keep these transient styles out of React rendering.
+      if (value.target) value.target.element.classList.remove(`drop-${value.target.placement}`);
+      value.target = row ? { element: row.element, targetId: row.id, placement } : null;
+      row?.element.classList.add(`drop-${placement}`);
+    }
+    if (!final && previousScroll !== value.scroller.scrollTop) frame.current = requestAnimationFrame(track);
   };
 
   const start = (event, id) => {
@@ -116,13 +119,17 @@ export default function GuardSortableList({ items, records, order, scope, api, o
     while (scroller && (!/(auto|scroll)/.test(getComputedStyle(scroller).overflowY) || scroller.scrollHeight <= scroller.clientHeight)) scroller = scroller.parentElement;
     drag.current = { id, handle: event.currentTarget, pointerId: event.pointerId, y: event.clientY, startY: event.clientY, startX: event.clientX, moved: false, scroller: scroller || document.scrollingElement };
     event.currentTarget.setPointerCapture(event.pointerId);
-    frame.current = requestAnimationFrame(track);
   };
   const move = event => {
     const value = drag.current;
     if (!value || value.pointerId !== event.pointerId) return;
     value.y = event.clientY;
-    value.moved ||= Math.hypot(event.clientX - value.startX, event.clientY - value.startY) > 5;
+    if (!value.moved && Math.hypot(event.clientX - value.startX, event.clientY - value.startY) > 5) {
+      value.moved = true;
+      value.source = value.handle.closest?.('[data-guard-sort-id]');
+      value.source?.classList.add('is-dragging');
+    }
+    if (value.moved && !frame.current) frame.current = requestAnimationFrame(track);
   };
   const finish = event => {
     const value = drag.current;
@@ -134,12 +141,12 @@ export default function GuardSortableList({ items, records, order, scope, api, o
     const target = value.moved && value.target;
     suppressClick.current = value.moved;
     cancel();
-    if (target) void save(target.id, target.targetId, target.placement);
+    if (target) void save(value.id, target.targetId, target.placement);
   };
 
   return <div className={`guard-sort-list${saving ? ' is-saving' : ''}`} ref={root} aria-busy={saving}>
     {visible.map((item, index) => <div key={item.id} data-guard-sort-id={item.id}
-      className={`guard-sort-item${dragging?.id === item.id ? ' is-dragging' : ''}${dragging?.targetId === item.id ? ` drop-${dragging.placement}` : ''}`}>
+      className="guard-sort-item">
       {showHandle ? <button className="guard-sort-handle" type="button" disabled={disabled || saving || visible.length < 2}
         aria-label={`拖动排序：${item.name}`} title="拖动排序，也可用上下方向键移动"
         onPointerDown={event => start(event, item.id)} onPointerMove={move} onPointerUp={finish}
@@ -156,7 +163,11 @@ export default function GuardSortableList({ items, records, order, scope, api, o
       </button> : null}
       {children(item, dragFromContent ? {
         onPointerDown: event => {
-          if (event.pointerType === 'touch' && !event.target.closest('[data-sort-touch-target]')) return;
+          if (event.isPrimary === false) return;
+          suppressClick.current = false;
+          const control = event.target?.closest('button, a, input, select, textarea, [contenteditable], [role="button"]');
+          if (control && control !== event.currentTarget) return;
+          if (event.pointerType === 'touch' && !event.target?.closest('[data-sort-touch-target]')) return;
           start(event, item.id);
         },
         onPointerMove: move,

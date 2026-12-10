@@ -2286,6 +2286,25 @@ test('four accounts fill a shared four-instance target', async t => {
   assert.equal(f.actions.filter(([kind]) => kind === 'create').length, 4);
 });
 
+test('the machine-count rules list reads only pools and probes, while inventory rules still check address availability', t => {
+  const f = fixture(t);
+  f.state.ipAssets.push({ id: 'stock', address: '178.128.12.100', health: 'healthy' });
+  f.state.ipPools[0].assetIds.push('stock');
+  assert.equal(f.cloud.list('rules', { summary: '1' }).items[0].plan.available, 0);
+  const reads = [];
+  f.deps.readState = keys => {
+    reads.push(keys);
+    return Object.fromEntries(keys.map(key => [key, f.state[key]]));
+  };
+  const summary = () => f.cloud.list('rules', { summary: '1' }).items[0].plan;
+  assert.equal(summary().available, 0);
+  assert.deepEqual(reads, [['ipPools', 'probes']]);
+  f.cloud.saveRule({ ...f.rule, targetMode: 'inventory' }, f.rule.id);
+  reads.length = 0;
+  assert.equal(summary().available, 1);
+  assert.ok(reads[0].includes('ipAssets') && reads[0].includes('dnsBindings'));
+});
+
 test('the monthly estimate blocks creation until the running rule budget is updated', async t => {
   const f = fixture(t);
   const [profile] = f.rule.profiles;

@@ -12,7 +12,7 @@ import Dialog from './Dialog.jsx';
 import ServerGroupExportDialog from './ServerGroupExportDialog.jsx';
 import { copyNoteText } from './note-clipboard.js';
 import { copyName } from './copy-name.js';
-import { ORCHESTRATION_ORDERS, mergeDisplayOrders, orderedRecords } from '../shared/orchestration-order.js';
+import { ORCHESTRATION_ORDERS, mergeDisplayOrders, orderedRecords, recordsInDisplayOrder } from '../shared/orchestration-order.js';
 import { startPolling } from '../shared/polling.js';
 import GuardSortableList from './GuardSortableList.jsx';
 import { trackMobileViewport } from './mobile-viewport.js';
@@ -30,6 +30,7 @@ const TgHostingWorkspace = lazy(() => import('./TgHostingWorkspace.jsx'));
 
 const copyPasswordMissing = draft => Boolean(draft.passwordCopyError && !draft.password?.trim());
 const EMPTY_AUTOMATION_TASKS = [];
+const CONFIG_TAB_VIEWS = { servers: ['groups', 'servers', 'proxies'], commands: ['commands'], automation: ['automationTasks'], proxies: ['proxies'] };
 
 const EMPTY_SERVER = {
   id: '',
@@ -442,6 +443,8 @@ export default function App() {
   const [configState, setState] = useState({ groups: [], servers: [], commands: [], proxies: [], automationTasks: [], telegram: {}, probes: [], probeTargets: [], failoverPolicies: [], incidents: [], ipAssets: [], ipPools: [], ipLeases: [], ipUsageRecords: [], dnsAccounts: [], dnsZones: [], dnsBindings: [], dnsChanges: [], auditLogs: [], telegramBots: [] });
   const [displayOrders, setDisplayOrders] = useState(null);
   const state = useMemo(() => displayOrders ? { ...configState, ...displayOrders } : configState, [configState, displayOrders]);
+  const latestConfigState = useRef(configState);
+  latestConfigState.current = configState;
   const [tab, setTab] = useState('servers');
   const notesBeforeLeave = useRef(null);
   const [search, setSearch] = useState('');
@@ -527,9 +530,34 @@ export default function App() {
   });
   const [toasts, setToasts] = useState([]);
   const [stateLoaded, setStateLoaded] = useState(false);
-  useEffect(() => { setDisplayOrders(null); }, [auth.authenticated, auth.username]);
   useEffect(() => {
-    if (!auth.authenticated || !stateLoaded || !['automation', 'probes', 'pools', 'dns', 'telegram', 'cloud', 'webhooks', 'renewals'].includes(tab)) return;
+    if (!auth.authenticated || !stateLoaded) return;
+    const keys = CONFIG_TAB_VIEWS[tab];
+    if (!keys) return;
+    const controller = new AbortController();
+    const baseline = latestConfigState.current;
+    api(`/api/state?view=${tab}`, { signal: controller.signal, timeoutMs: 15000 })
+      .then(data => {
+        if (controller.signal.aborted) return;
+        const changed = keys.filter(key => Array.isArray(data[key]) && JSON.stringify(data[key]) !== JSON.stringify(baseline[key]));
+        if (!changed.length) return;
+        setState(current => {
+          let next = current;
+          for (const key of changed) {
+            // Keep any edits or newer snapshots committed while the request was in flight.
+            if (current[key] === baseline[key]) next = { ...next, [key]: data[key] };
+          }
+          return next;
+        });
+      })
+      .catch(error => { if (!controller.signal.aborted) toast(`列表刷新失败：${error.message}`); });
+    return () => controller.abort();
+  }, [auth.authenticated, auth.username, stateLoaded, tab]);
+  useEffect(() => { setDisplayOrders(null); }, [auth.authenticated, auth.username]);
+  const pollOrdersSeparately = ['automation', 'cloud', 'webhooks', 'renewals'].includes(tab)
+    || (tab === 'probes' && workspaceSearchScope?.tab === tab && workspaceSearchScope.section === 'dynamic');
+  useEffect(() => {
+    if (!auth.authenticated || !stateLoaded || !pollOrdersSeparately) return;
     return startPolling(async signal => {
       if (orderChange.current.saving) return;
       const version = orderChange.current.version;
@@ -538,7 +566,7 @@ export default function App() {
         setDisplayOrders(current => mergeDisplayOrders(current, next));
       }
     }, 10000);
-  }, [auth.authenticated, auth.username, stateLoaded, tab]);
+  }, [auth.authenticated, auth.username, stateLoaded, tab, pollOrdersSeparately]);
   const publishOrder = useMemo(() => next => setDisplayOrders(current => mergeDisplayOrders(current, next)), []);
   const topTabsRef = useRef(null);
   const initialSection = useMemo(() => readWorkspaceLocation(auth.username, tab)?.section, [auth.username, tab]);
@@ -607,7 +635,7 @@ export default function App() {
   }, [state.groups]);
 
   useEffect(() => {
-    if (editorDialog.open && editorDialog.type === 'server' && editorDialog.mode === 'create') {
+    if (editorDialog.open && editorDialog.type === 'server') {
       return;
     }
     const selected = state.servers.find((item) => item.id === selectedServerId);
@@ -615,7 +643,7 @@ export default function App() {
   }, [selectedServerId, state.servers, state.groups, editorDialog]);
 
   useEffect(() => {
-    if (editorDialog.open && editorDialog.type === 'command' && editorDialog.mode === 'create') {
+    if (editorDialog.open && editorDialog.type === 'command') {
       return;
     }
     const selected = state.commands.find((item) => item.id === selectedCommandId);
@@ -623,7 +651,7 @@ export default function App() {
   }, [selectedCommandId, state.commands, editorDialog]);
 
   useEffect(() => {
-    if (editorDialog.open && editorDialog.type === 'proxy' && editorDialog.mode === 'create') {
+    if (editorDialog.open && editorDialog.type === 'proxy') {
       return;
     }
     const selected = state.proxies.find((item) => item.id === selectedProxyId);
@@ -835,11 +863,9 @@ export default function App() {
         revision = data.revision;
         setAutomationResults((current) => mergeCommandDelta(current, data));
         if (data.status === 'done') {
-          api('/api/state', { signal: controller.signal }).then(next => {
-            if (!cancelled) setState(current => ({ ...current, automationRuns: next.automationRuns }));
-          }).catch(() => undefined);
           if (automationCompletionNotifiedJobIdRef.current !== automationJobId) {
             automationCompletionNotifiedJobIdRef.current = automationJobId;
+            setHistoryRevision(current => current + 1);
             toast('自动化任务执行完成');
           }
           return;
@@ -853,16 +879,15 @@ export default function App() {
     return () => { cancelled = true; controller.abort(); if (timer) window.clearTimeout(timer); };
   }, [automationJobId]);
 
-  const filteredServers = useMemo(() => {
+  const visibleServersByGroup = useMemo(() => {
     const keyword = search.trim().toLowerCase();
-    return state.servers.filter((item) => {
-      if (!keyword) {
-        return true;
-      }
-      return [item.name, item.host, item.username, item.note].some((text) =>
-        String(text || '').toLowerCase().includes(keyword)
-      );
-    });
+    const groups = new Map();
+    for (const item of state.servers) {
+      if (keyword && ![item.name, item.host, item.username, item.note].some(value => String(value || '').toLowerCase().includes(keyword))) continue;
+      if (!groups.has(item.groupId)) groups.set(item.groupId, []);
+      groups.get(item.groupId).push(item);
+    }
+    return groups;
   }, [search, state.servers]);
 
   const pickerFilteredServers = useMemo(
@@ -890,12 +915,18 @@ export default function App() {
     });
   }, [search, state.proxies]);
 
-  const automationTasks = state.automationTasks || EMPTY_AUTOMATION_TASKS;
+  const { automationTasks: automationTaskRecords = EMPTY_AUTOMATION_TASKS, automationTaskOrder } = state;
+  const automationTasks = useMemo(() => recordsInDisplayOrder(automationTaskRecords, automationTaskOrder), [automationTaskRecords, automationTaskOrder]);
   const visibleAutomationTasks = useMemo(() => {
     const keyword = search.trim().toLowerCase();
     return keyword ? automationTasks.filter(item => item.name.toLowerCase().includes(keyword)) : automationTasks;
   }, [search, automationTasks]);
   const selectedAutomationTask = automationTasks.find((item) => item.id === automationTaskId) || null;
+  useEffect(() => {
+    if (tab === 'automation' && stateLoaded && !automationEditorOpen && !selectedAutomationTask) {
+      setAutomationTaskId(automationTasks[0]?.id || '');
+    }
+  }, [tab, stateLoaded, automationEditorOpen, selectedAutomationTask, automationTasks]);
   const automationCounts = {
     total: automationResults.length,
     queued: automationResults.filter((item) => item.status === 'queued').length,
@@ -2670,7 +2701,7 @@ export default function App() {
           {tab === 'servers' ? (
             <div className="panel-scroll">
               {state.groups.map((group) => {
-                const items = filteredServers.filter((serverItem) => serverItem.groupId === group.id);
+                const items = visibleServersByGroup.get(group.id) || [];
                 const collapsed = collapsedGroups[group.id];
                 return (
                   <div key={group.id} className="tree-group">
@@ -2780,7 +2811,7 @@ export default function App() {
           {tab === 'automation' ? (
             <div className="panel-scroll stack-list automation-task-list">
               {visibleAutomationTasks.length ? <GuardSortableList items={visibleAutomationTasks} records={automationTasks}
-                order={state.automationTaskOrder} scope={search} resource={ORCHESTRATION_ORDERS.automation.resource}
+                order={automationTaskOrder} scope={search} resource={ORCHESTRATION_ORDERS.automation.resource}
                 orderKey={ORCHESTRATION_ORDERS.automation.orderKey} api={api} onOrder={publishOrder} toast={toast}
                 onSaving={onOrderSaving} showHandle={false} dragFromContent disabled={busy.automationSave || busy.configBulkDelete}>
                 {(item, dragProps) => (

@@ -82,7 +82,8 @@ export default function DynamicGuardWorkspace({ api, toast, Dialog, onOpenHistor
   const generation = useRef(0);
   const offset = useRef(cache?.current?.offset || 0);
   const latestData = useRef(data);
-  const snapshotKeyRef = useRef(dynamicSnapshotKey(data));
+  const snapshotKeyRef = useRef(null);
+  if (snapshotKeyRef.current === null) snapshotKeyRef.current = dynamicSnapshotKey(data);
   latestData.current = data;
   const mounted = useRef(true);
   const actionLock = useRef(new Set());
@@ -104,30 +105,18 @@ export default function DynamicGuardWorkspace({ api, toast, Dialog, onOpenHistor
     onState?.((current) => current.dynamicGuardsCount === result.guards.length ? current : { ...current, dynamicGuardsCount: result.guards.length });
   };
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; generation.current++; }; }, []);
-  useEffect(() => {
-    let cancelled = false;
-    let stop;
-    const start = () => {
-      stop?.();
-      if (typeof document !== 'undefined' && document.hidden) return;
-      let active = true;
-      const cleanup = startPolling(async (signal) => {
-        const version = generation.current;
-        try {
-          const result = await api('/api/dynamic-guards', { signal });
-          if (!active || cancelled || version !== generation.current) return;
-          offset.current = Number.isFinite(result.serverTime) ? result.serverTime - Date.now() : 0;
-          publish(result); setError('');
-        } catch (err) {
-          if (active && !cancelled && version === generation.current) setError(err.message);
-        }
-      }, 5000);
-      stop = () => { active = false; cleanup(); };
-    };
-    start();
-    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', start);
-    return () => { cancelled = true; stop?.(); if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', start); };
-  }, [api, refresh, onState, cache]);
+  useEffect(() => startPolling(async signal => {
+    const version = generation.current;
+    try {
+      const result = await api('/api/dynamic-guards', { signal });
+      if (signal.aborted || version !== generation.current) return;
+      offset.current = Number.isFinite(result.serverTime) ? result.serverTime - Date.now() : 0;
+      publish(result);
+      setError('');
+    } catch (err) {
+      if (!signal.aborted && version === generation.current) setError(err.message);
+    }
+  }, 5000), [api, refresh, onState, cache]);
   useEffect(() => {
     if (!loaded) return;
     const ids = new Set(data.probes.map(probe => probe.id));
@@ -222,13 +211,13 @@ export default function DynamicGuardWorkspace({ api, toast, Dialog, onOpenHistor
     <div className="ops-list dynamic-list">
       {!loaded ? <div className="ops-empty" role="status"><strong>{error ? '暂时无法读取任务' : '正在加载动态 IP 守护任务…'}</strong><span>{error ? '可点击重试，或等待自动重新读取。' : '正在读取任务列表，不需要等待守护检查完成。'}</span></div> : !visibleGuards.length ? <div className="ops-empty"><strong>{search.trim() ? '没有匹配的动态 IP 守护任务' : '还没有动态 IP 守护任务'}</strong><span>{search.trim() ? '请更换关键词或清空顶部搜索。' : '填写 DDNS 域名和换 IP API 命令即可开始。'}</span></div> :
       <GuardSortableList items={visibleGuards} records={data.guards} order={displayOrders?.dynamicGuardOrder ?? data.dynamicGuardOrder} scope={search}
-        toast={toast} onSaving={onOrderSaving} onReorder={reorder} disabled={Boolean(bulkDeletion?.busy)}>{(guard) => {
+        toast={toast} onSaving={onOrderSaving} onReorder={reorder} showHandle={false} dragFromContent disabled={Boolean(bulkDeletion?.busy)}>{(guard, dragProps) => {
         const bad = ['query_error', 'command_error', 'limit', 'waiting_probe'].includes(guard.status);
         const tone = guard.status === 'healthy' ? 'ok' : bad ? 'bad' : 'warn';
         const locked = busyIds.includes(guard.id) || guard.status === 'executing' || guard.flow?.commandState === 'executing';
         const manualBlock = locked ? '正在处理请求或执行 API 命令，请稍候' : !guard.enabled ? '请先启用任务' : guard.manualRequested ? '手动换 IP 已排队，请勿重复提交' : '';
-        return <article className="dynamic-card" key={guard.id}>
-          <div className="dynamic-card-title"><div><strong>{guard.name}</strong><span>{guard.domain} · {guard.recordType}</span></div><em className={`ops-status ${tone}`}>{LABELS[guard.status] || guard.status}</em></div>
+        return <article className="dynamic-card" key={guard.id} {...dragProps}>
+          <div className="dynamic-card-title" data-sort-touch-target><div><strong>{guard.name}</strong><span>{guard.domain} · {guard.recordType}</span></div><em className={`ops-status ${tone}`}>{LABELS[guard.status] || guard.status}</em></div>
           <div className="dynamic-facts"><div><span>当前 IP</span><code>{guard.currentIp || '尚未获取'}</code></div><div><span>最近解析</span><code>{guard.lastResolvedIp || '尚未解析'}</code></div><div title="每日额度按北京时间重置"><span>今日提交</span><strong>{guard.todayCount} / {guard.maxDaily || '不限'}</strong></div><div><span>探针</span><strong>{guard.probeIds.length ? `${guard.probeIds.length} 个` : '无探针'}</strong></div></div>
           <div className="dynamic-card-footer">
             <p className="dynamic-message">{guard.message}<GuardCountdown guard={guard} offset={offset.current} /></p>

@@ -121,20 +121,20 @@ export default function OrchestrationWorkspace({ tab, state, stateReady = true, 
 
   useEffect(() => {
     if (!stateReady || historyClearing || active === 'dynamic') return;
-    let cancelled = false;
     const stop = startPolling(async (signal) => {
       if (bulkDeletingRef.current) return;
       const mutationVersion = bulkMutationVersion.current;
       const orderVersion = orderChange.current.version;
       const data = await api(`/api/orchestration/status/${active}`, { signal });
-      if (bulkDeletingRef.current || mutationVersion !== bulkMutationVersion.current) return;
+      if (signal?.aborted || bulkDeletingRef.current || mutationVersion !== bulkMutationVersion.current) return;
       if (orderChange.current.saving || orderVersion !== orderChange.current.version) {
         for (const key of listOrderKeys) delete data[key];
       }
-      if (!cancelled && !signal?.aborted) onState((current) => ({ ...current, ...data }));
+      onOrder?.(data);
+      onState((current) => ({ ...current, ...data }));
     }, guardCheckActive || poolCheckActive ? 5000 : 10000);
-    return () => { cancelled = true; stop(); };
-  }, [api, onState, stateReady, active, guardCheckActive, poolCheckActive, historyRevision, historyClearing]);
+    return stop;
+  }, [api, onState, onOrder, stateReady, active, guardCheckActive, poolCheckActive, historyRevision, historyClearing]);
 
   useEffect(() => {
     if (!stateReady || !Array.isArray(state.probes)) return;

@@ -548,6 +548,76 @@ test('rules need confirmation and a single fresh Ping success publishes immediat
   assert.ok(!JSON.stringify(f.vms()).includes('passwordEnc'));
 });
 
+test('region destination pools follow the selected account and persist through IP acceptance', async t => {
+  const f = fixture(t);
+  f.state.ipPools.push({ id: 'pool-jp', name: '日本备用池', enabled: true, assetIds: [], probeIds: ['p1', 'p2'] });
+  const profile = f.rule.profiles[0];
+  const rule = f.cloud.saveRule({ ...f.rule, profiles: [{ ...profile, regionPoolMode: 'custom',
+    regionPoolOverrides: { 'sg-sin-2': 'pool-jp' } }] }, f.rule.id);
+  const plan = f.cloud.preview(rule.id);
+  assert.equal(plan.routes.find(route => route.region === 'sg-sin-2').targetPoolId, 'pool-jp');
+  assert.equal(plan.routes.find(route => route.region === 'jp-tyo-3').targetPoolId, 'pool');
+  f.enable();
+  await f.beginVerification();
+  const [vm] = f.vms();
+  assert.equal(vm.region, 'sg-sin-2');
+  assert.equal(vm.poolId, 'pool-jp');
+  const editedRule = f.cloud.rule(rule.id);
+  f.cloud.saveRule({ ...editedRule, profiles: editedRule.profiles.map(item => ({ ...item, regionPoolOverrides: {} })) }, rule.id);
+  await f.advance();
+  f.reports(true);
+  await f.advance();
+  assert.equal(f.cloud.inspect(vm.id).poolId, 'pool-jp');
+  assert.equal(f.state.ipPools.find(pool => pool.id === 'pool-jp').assetIds.length, 1);
+  assert.equal(f.state.ipPools.find(pool => pool.id === 'pool').assetIds.length, 0);
+});
+
+test('region destination pool mappings follow inherited profiles unless independently configured', t => {
+  const f = fixture(t);
+  f.state.ipPools.push({ id: 'pool-jp', name: '日本备用池', enabled: true, assetIds: [], probeIds: ['p1', 'p2'] });
+  const source = f.rule.profiles[0];
+  const configuredSource = { ...source, regionPoolMode: 'custom', regionPoolOverrides: { 'sg-sin-2': 'pool-jp' } };
+  const child = f.cloud.saveAccount({ provider: 'linode', name: '继承账号', credentials: { token: 'inherited' } });
+  const saved = f.cloud.saveRule({ ...f.rule, profiles: [configuredSource,
+    { accountId: child.id, role: 'backup', inheritFrom: source.accountId, regions: source.regions, spec: {} }] }, f.rule.id);
+  const inherited = saved.profiles.find(profile => profile.accountId === child.id);
+  assert.equal(inherited.regionPoolMode, 'inherit');
+  assert.equal(inherited.regionPoolOverrides['sg-sin-2'], 'pool-jp');
+  const changedSource = { ...saved.profiles.find(profile => profile.accountId === source.accountId), regions: ['jp-tyo-3'],
+    primaryRegionCount: 1, regionPoolOverrides: { 'sg-sin-2': 'pool-jp', 'jp-tyo-3': 'pool-jp' } };
+  const afterRegionEdit = f.cloud.saveRule({ ...saved, profiles: saved.profiles.map(profile =>
+    profile.accountId === source.accountId ? changedSource : profile) }, saved.id);
+  assert.deepEqual(afterRegionEdit.profiles.find(profile => profile.accountId === child.id).regionPoolOverrides, { 'jp-tyo-3': 'pool-jp' });
+  const independent = f.cloud.saveRule({ ...saved, profiles: saved.profiles.map(profile => profile.accountId === child.id
+    ? { ...profile, regionPoolMode: 'custom', regionPoolOverrides: {} } : profile) }, saved.id);
+  assert.deepEqual(independent.profiles.find(profile => profile.accountId === child.id).regionPoolOverrides, {});
+});
+
+test('a disabled regional destination pool neither counts inventory nor falls back to the default pool', t => {
+  const f = fixture(t);
+  f.state.ipPools.push({ id: 'pool-disabled', name: '停用池', enabled: false, assetIds: ['disabled-asset'], probeIds: ['p1'] });
+  f.state.ipAssets.push({ id: 'disabled-asset', address: '178.128.12.250', health: 'healthy' });
+  const profile = { ...f.rule.profiles[0], regions: ['sg-sin-2'], regionPoolMode: 'custom',
+    regionPoolOverrides: { 'sg-sin-2': 'pool-disabled' } };
+  const rule = f.cloud.saveRule({ ...f.rule, targetMode: 'inventory', profiles: [profile] }, f.rule.id);
+  const plan = f.cloud.preview(rule.id);
+  assert.equal(plan.available, 0);
+  assert.equal(plan.routes[0].targetPoolId, 'pool-disabled');
+  assert.equal(plan.routes[0].targetPoolReady, false);
+  assert.deepEqual(plan.selectedRoutes, []);
+});
+
+test('inventory previews count only pools assigned to that replenishment rule', t => {
+  const f = fixture(t);
+  f.state.ipPools.push({ id: 'other-pool', name: '其他规则池', enabled: true, assetIds: ['other-asset'], probeIds: ['p1', 'p2'] });
+  f.state.ipAssets.push({ id: 'other-asset', address: '178.128.12.251', health: 'healthy' });
+  const first = f.cloud.saveRule({ ...f.rule, targetMode: 'inventory' }, f.rule.id);
+  const second = f.cloud.saveRule({ ...first, id: undefined, copyFrom: undefined, name: '另一条库存规则', poolId: 'other-pool' });
+  const plans = f.cloud.list('rules', { summary: '1' }).items;
+  assert.equal(plans.find(rule => rule.id === first.id).plan.available, 0);
+  assert.equal(plans.find(rule => rule.id === second.id).plan.available, 1);
+});
+
 test('an offline Ping probe allows a healthy result but its missing report cannot authorize repair', async t => {
   const f = fixture(t);
   f.enable(); await f.beginVerification();

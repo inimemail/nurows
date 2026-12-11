@@ -43,7 +43,7 @@ const PROVIDERS = Object.entries(CLOUD_PROVIDERS).map(([id, info]) => ({ id, nam
 const EMPTY = { accounts: [], pools: [], probes: [], bots: [], tasks: [], rules: [], proxies: [] };
 const newAccount = provider => ({ name: '', provider: provider || 'linode', region: '', proxyId: '', maxInstances: 6, enabled: true, credentials: {}, botIds: [] });
 const newSpec = () => ({ size: '', image: '', network: '', firewall: '', keyName: '', sshKey: '', username: '', ipv6: false, password: '' });
-const newProfile = (accountId, role = 'primary') => ({ accountId, role, regions: [], spec: newSpec() });
+const newProfile = (accountId, role = 'primary') => ({ accountId, role, regions: [], regionPoolMode: 'custom', regionPoolOverrides: {}, spec: newSpec() });
 const newRule = () => ({ name: '', poolId: '', family: 4, port: 22, interval: DEFAULT_CLOUD_CHECK_INTERVAL, parallel: '', dailyLimit: '', rotationLimit: 1,
   targetMode: 'instances', checkType: 'ping', timeout: 5, checkRounds: 3, attemptsPerRound: 3, failuresRequired: 2,
   repair: 'rotate', taskId: '', profiles: [], probeIds: [], botIds: [] });
@@ -352,6 +352,7 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
         const body = kind === 'rules' ? { ...value, profiles: value.profiles.map(profile => ({
           accountId: profile.accountId, role: profile.role, inheritFrom: profile.inheritFrom, regions: profile.regions, spec: profile.spec,
           regionOverrides: profile.regionOverrides, monthlyPrice: profile.monthlyPrice,
+          regionPoolMode: profile.regionPoolMode, regionPoolOverrides: profile.regionPoolOverrides,
           primaryRegionCount: profile.primaryRegionCount, allPrimaryRegions: profile.allPrimaryRegions
         })) } : value;
         await request('/' + kind + (value.id ? '/' + value.id : ''), value.id ? 'PUT' : 'POST', body);
@@ -784,7 +785,8 @@ function PlanExtraRegions({ label, routes, api }) {
 function PlanRoute({ row, api }) {
   const [quoteOpen, setQuoteOpen] = useState(false);
   return <li>
-    <div className="cloud-plan-route-name"><code>{row.region}</code>{row.primaryRegion && <small>首选区域</small>}</div>
+    <div className="cloud-plan-route-name"><code>{row.region}</code>{row.primaryRegion && <small>首选区域</small>}
+      {row.targetPoolName && <small>备用池 · {row.targetPoolName}</small>}</div>
     <span className="cloud-plan-route-status" data-blocked={!row.usable || Boolean(row.planned && row.fallbackReason)}>{routeStatus(row)}</span>
     {row.bundleId && (row.planned
       ? <div className="cloud-tencent-route"><TencentRouteQuote api={api} row={row} /></div>
@@ -840,7 +842,7 @@ function TencentTraffic({ api, id }) {
 }
 
 const routeStatus = row => row.target && row.available >= row.target ? '已达标'
-  : !row.usable ? row.problem || row.blocked?.message || (row.waitingForPrimary ? '首选区域优先' : '暂不可用')
+  : !row.usable ? row.problem || row.blocked?.message || (row.waitingForPrimary ? '首选区域优先' : row.targetPoolProblem || '暂不可用')
     : row.planned ? ['本次计划创建', row.fallbackReason].filter(Boolean).join(' · ')
       : row.repairAction === 'delete' ? '销毁重建' : row.repairAction === 'rotate' ? '优先换 IPv4' : '仅通知';
 
@@ -1068,6 +1070,8 @@ function InstanceForm({ value, patch, accounts, api }) {
 
 function RuleForm({ value, patch, choices, api, validationTarget }) {
   const [expandedAccount, setExpandedAccount] = useState(value.profiles[0]?.accountId || '');
+  const [regionPoolsExpanded, setRegionPoolsExpanded] = useState(false);
+  const [regionPoolQuery, setRegionPoolQuery] = useState('');
   const accountSection = useRef(null);
   const accountFields = useRef(null);
   const excludedProfiles = useRef(new Map());
@@ -1076,12 +1080,14 @@ function RuleForm({ value, patch, choices, api, validationTarget }) {
   const profilesById = new Map(configuredAccounts.map(profile => [profile.accountId, profile]));
   const proxiesById = new Map(choices.proxies?.map(proxy => [proxy.id, proxy.name]));
   const effectiveProfile = profile => cloudProfileWithDefaults(profile, profilesById.get(profile.inheritFrom));
+  useEffect(() => { setRegionPoolsExpanded(false); setRegionPoolQuery(''); }, [expandedAccount]);
   const primaryProvider = accountsById.get(value.profiles[0]?.accountId)?.provider;
   const tencent = primaryProvider === 'tencent';
   const bundleProfile = tencent ? configuredAccounts.find(profile => !profile.inheritFrom) : null;
   const bundle = bundleProfile?.spec.size || '';
   const accountAllowed = account => !primaryProvider || (account.provider === 'tencent') === tencent;
   const remainingAccounts = MAX_CLOUD_RULE_ACCOUNTS - configuredAccounts.length;
+  const poolOptions = choices.pools.map(item => item.enabled === false ? { ...item, name: item.name + ' · 已停用', disabled: true } : item);
   const pool = choices.pools.find(item => item.id === value.poolId);
   const defaultTarget = value.targetMode === 'instances' && primaryProvider === 'linode' ? DEFAULT_LINODE_RULE_TARGET : '';
   const primaryCount = configuredAccounts.filter(profile => profile.role === 'primary').length;
@@ -1118,7 +1124,7 @@ function RuleForm({ value, patch, choices, api, validationTarget }) {
   function setProfiles(profiles) {
     const sources = new Set(profiles.map(profile => profile.accountId));
     const sorted = profiles.map(profile => profile.inheritFrom && !sources.has(profile.inheritFrom)
-      ? { ...effectiveProfile(profile), inheritFrom: undefined } : profile)
+      ? { ...effectiveProfile(profile), inheritFrom: undefined, regionPoolMode: 'custom' } : profile)
       .sort((a, b) => Number(a.role === 'backup') - Number(b.role === 'backup'));
     const nextTencent = accountsById.get(sorted[0]?.accountId)?.provider === 'tencent';
     patch({ profiles: sorted, ...(nextTencent ? { family: 4, targetMode: 'instances' } : {}) });
@@ -1139,7 +1145,8 @@ function RuleForm({ value, patch, choices, api, validationTarget }) {
       if (profilesById.has(id)) continue;
       const provider = accountsById.get(id)?.provider;
       const prior = excludedProfiles.current.get(id);
-      const profile = prior ? { ...prior, role } : { ...newProfile(id, role), inheritFrom: defaults.get(provider) };
+      const inheritFrom = defaults.get(provider);
+      const profile = prior ? { ...prior, role } : { ...newProfile(id, role), inheritFrom, regionPoolMode: inheritFrom ? 'inherit' : 'custom' };
       if (!profile.inheritFrom && !defaults.has(provider)) defaults.set(provider, id);
       profiles.push(profile);
     }
@@ -1158,7 +1165,7 @@ function RuleForm({ value, patch, choices, api, validationTarget }) {
             {primaryCount} 个首选账号 × {perAccountTarget} 台 = 共 {primaryCount * perAccountTarget} 台
           </small>}
         </div>
-        <Select label="通过检测后加入" required placeholder="请选择备用 IP 池" value={value.poolId} items={choices.pools} onChange={poolId => patch({ poolId, probeIds: [] })} />
+        <Select label="通过检测后加入" required placeholder="请选择备用 IP 池" value={value.poolId} items={poolOptions} onChange={poolId => patch({ poolId, probeIds: [] })} />
         <Select label="地址类型" value={tencent ? 4 : value.family} onChange={family => patch({ family: Number(family) })}
           items={tencent ? [{ id: 4, name: 'IPv4' }] : [{ id: 4, name: 'IPv4' }, { id: 6, name: 'IPv6' }]} />
       </div>
@@ -1197,6 +1204,10 @@ function RuleForm({ value, patch, choices, api, validationTarget }) {
         const { role } = profile;
         const inherited = profilesById.get(profile.inheritFrom);
         const effective = effectiveProfile(profile);
+        const regionPoolOverrideCount = Object.keys(effective.regionPoolOverrides || {}).filter(region =>
+          effective.regions?.includes(region) && effective.regionPoolOverrides[region]).length;
+        const matchingPoolRegions = (effective.regions || []).filter(region => !regionPoolQuery
+          || region.toLowerCase().includes(regionPoolQuery.trim().toLowerCase())).slice(0, 60);
         const isSource = configuredAccounts.some(row => row.inheritFrom === profile.accountId);
         const templates = configuredAccounts.filter(row => row.accountId !== profile.accountId && !row.inheritFrom
           && accountsById.get(row.accountId)?.provider === account?.provider)
@@ -1224,7 +1235,8 @@ function RuleForm({ value, patch, choices, api, validationTarget }) {
             </div>
           </div>
           {isSource ? <p>同平台已有账号沿用此配置。</p> : templates.length > 0 && <Select label="实例配置" value={profile.inheritFrom || ''} none="单独配置"
-            items={templates} onChange={inheritFrom => profilePatch(index, { ...(inheritFrom ? profile : effective), inheritFrom: inheritFrom || undefined })} />}
+            items={templates} onChange={inheritFrom => profilePatch(index, { ...(inheritFrom ? profile : effective), inheritFrom: inheritFrom || undefined,
+              regionPoolMode: inheritFrom ? 'inherit' : 'custom' })} />}
           {inherited ? <>
             <div className="cloud-profile-inherited">
               <span>{[regionSelectionLabel(effective), effective.spec.size, effective.spec.image].filter(Boolean).join(' · ') || '请先完成默认账号的实例配置'}</span>
@@ -1247,6 +1259,36 @@ function RuleForm({ value, patch, choices, api, validationTarget }) {
             onChange={spec => profilePatch(index, { spec })}
             overrides={profile.regionOverrides || {}} onOverride={(region, spec) => profilePatch(index, { regionOverrides: { ...profile.regionOverrides, [region]: spec } })} />}
           </>}
+          {effective.regions?.length > 0 && <div className="cloud-region-pools">
+            <div className="cloud-region-pools-head">
+              <div><strong>区域备用池分配</strong><small>未指定的区域使用规则默认池「{choices.pools.find(item => item.id === value.poolId)?.name || '未选择'}」。</small></div>
+              <div className="cloud-actions">
+                {inherited && <button type="button" className="ghost" onClick={() => {
+                  const follows = profile.regionPoolMode !== 'custom';
+                  profilePatch(index, { regionPoolMode: follows ? 'custom' : 'inherit',
+                    ...(follows ? { regionPoolOverrides: { ...effective.regionPoolOverrides } } : {}) });
+                  setRegionPoolsExpanded(follows);
+                }}>{profile.regionPoolMode === 'custom' ? '跟随实例配置账号' : '单独配置'}</button>}
+                {(!inherited || profile.regionPoolMode === 'custom') && <button type="button" className="ghost"
+                  onClick={() => setRegionPoolsExpanded(open => !open)}>{regionPoolsExpanded ? '收起区域设置' : '配置区域备用池'}</button>}
+              </div>
+            </div>
+            {(profile.inheritFrom && profile.regionPoolMode !== 'custom')
+              ? <p>区域备用池跟随实例配置账号。切换为单独配置后，可为此账号的区域分别指定备用池。</p>
+              : <p>{regionPoolsExpanded ? '留空的区域使用规则默认池。' : `已单独指定 ${regionPoolOverrideCount} 个区域，其余使用规则默认池。`}</p>}
+            {regionPoolsExpanded && (!profile.inheritFrom || profile.regionPoolMode === 'custom') &&
+              <><Input label="搜索区域" type="search" value={regionPoolQuery} onChange={setRegionPoolQuery} placeholder="输入区域代码筛选" />
+              <div className="cloud-region-pools-grid">{matchingPoolRegions.map(region => {
+                const regionIndex = effective.regions.indexOf(region);
+                const primaryRegions = cloudPrimaryRegionCount(effective);
+                const label = regionIndex < primaryRegions ? '首选' : '备用';
+                return <Select key={region} label={region + ' · ' + label}
+                  value={effective.regionPoolOverrides?.[region] || ''} none={'默认池 · ' + (choices.pools.find(item => item.id === value.poolId)?.name || '未选择')}
+                  items={poolOptions} onChange={poolId => profilePatch(index, { regionPoolMode: 'custom',
+                    regionPoolOverrides: { ...effective.regionPoolOverrides, [region]: poolId } })} />;
+              })}</div>{matchingPoolRegions.length < (effective.regions || []).filter(region => !regionPoolQuery
+                || region.toLowerCase().includes(regionPoolQuery.trim().toLowerCase())).length && <small>仅展示前 60 个匹配区域，请继续缩小搜索范围。</small>}</>}
+          </div>}
         </div>;
       })}
     </section>

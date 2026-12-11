@@ -399,6 +399,8 @@
   .cloud-content { padding-inline: 10px; }
   .cloud-list-head .cloud-actions { justify-content: flex-start; }
   .cloud-form-grid, .cloud-profile-head { grid-template-columns: minmax(0, 1fr); }
+  .cloud-region-pools { padding: 10px; }
+  .cloud-region-pools-grid { grid-template-columns: minmax(0, 1fr); }
   .cloud-row { gap: 8px; }
   .cloud-row-actions button, .cloud-actions button { min-height: 40px; }
   .cloud-row-state { text-align: end; }
@@ -425,6 +427,13 @@
 .cloud-profile-account small { color: var(--text-muted); }
 .cloud-profile-inherited { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border-radius: 9px; background: var(--card-bg); }
 .cloud-profile-inherited span { min-width: 0; font-size: 12px; color: var(--text-soft); overflow-wrap: anywhere; }
+.cloud-region-pools { display: grid; gap: 10px; min-width: 0; padding: 12px; border: 1px solid var(--border-soft); border-radius: 11px; background: var(--card-bg); }
+.cloud-region-pools-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.cloud-region-pools-head > div { display: grid; gap: 3px; min-width: 0; }
+.cloud-region-pools-head strong { font-size: 13px; color: var(--text-strong); }
+.cloud-region-pools-head small { color: var(--text-muted); font-size: 11px; overflow-wrap: anywhere; }
+.cloud-region-pools-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
+.cloud-region-pools-grid .cloud-field { min-width: 0; }
 .cloud-backup-regions { min-width: 0; border: 1px solid var(--border-soft); border-radius: 11px; background: var(--card-bg); }
 .cloud-backup-regions > summary { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 12px; min-height: 44px; cursor: pointer; }
 .cloud-backup-regions summary::-webkit-details-marker { display: none; }

@@ -43,6 +43,9 @@ export function cloudProfileWithDefaults(profile, source) {
   for (const field of sharedFields) spec[field] = source.spec?.[field];
   if (profile.spec?.autoPasswordOverride !== true) spec.autoPassword = source.spec?.autoPassword;
   if (!spec.passwordConfigured && source.spec?.passwordConfigured) spec.passwordConfigured = true;
+  const followsRegionPools = profile.regionPoolMode !== 'custom';
+  const poolOverrides = followsRegionPools ? source.regionPoolOverrides || {} : profile.regionPoolOverrides || {};
+  const regionPoolOverrides = Object.fromEntries(Object.entries(poolOverrides).filter(([region]) => regions.includes(region)));
   const regionOverrides = {};
   for (const region of regions.slice(1)) {
     const override = { ...profile.regionOverrides?.[region] };
@@ -60,7 +63,8 @@ export function cloudProfileWithDefaults(profile, source) {
     if (Object.keys(override).length) regionOverrides[region] = override;
   }
   return { ...profile, regions, primaryRegionCount: cloudPrimaryRegionCount({ ...source, regions }),
-    allPrimaryRegions: source.allPrimaryRegions === true, monthlyPrice: source.monthlyPrice, spec, regionOverrides };
+    allPrimaryRegions: source.allPrimaryRegions === true, monthlyPrice: source.monthlyPrice, spec, regionOverrides,
+    regionPoolMode: followsRegionPools ? 'inherit' : 'custom', regionPoolOverrides };
 }
 
 export const CLOUD_NETWORK = {

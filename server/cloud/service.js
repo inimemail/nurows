@@ -157,7 +157,7 @@ export function createCloudService(deps) {
       id: randomUUID(), phase, created, message, provider: account?.provider || vm?.provider || '',
       accountId, accountName: account?.name || '', ruleId,
       ruleName: rule?.name || '', name: vm?.name || '', instanceId: vm?.id || '',
-      remoteId: vm?.remoteId || '', addresses: vm?.addresses || [], region: vm?.region || '', poolId: rule?.poolId || '', dedupe,
+      remoteId: vm?.remoteId || '', addresses: vm?.addresses || [], region: vm?.region || '', poolId: vm?.poolId || rule?.poolId || '', dedupe,
       ...(vm?.cloudRequestId ? { cloudRequestId: vm.cloudRequestId } : {}),
       ...(notify ? { notification: 'pending', botIds: unique(botIds || [...(account?.botIds || []), ...(rule?.botIds || [])]), due: created } : {})
     });
@@ -345,7 +345,7 @@ export function createCloudService(deps) {
       let updatedRules = 0, pausedRules = 0;
       for (const rule of store.list('rules')) {
         const profiles = rule.profiles.filter(profile => profile.accountId !== id)
-          .map(profile => profile.inheritFrom === id ? { ...profile, inheritFrom: undefined } : profile);
+          .map(profile => profile.inheritFrom === id ? { ...profile, inheritFrom: undefined, regionPoolMode: 'custom' } : profile);
         if (profiles.length === rule.profiles.length) continue;
         const enabled = rule.enabled && profiles.length > 0;
         const routeCooldowns = rule.routeCooldowns && Object.fromEntries(Object.entries(rule.routeCooldowns)
@@ -417,6 +417,15 @@ export function createCloudService(deps) {
           regionOverrides[region] = fields;
         }
       }
+      const regionPoolOverrides = {};
+      if (profile.regionPoolOverrides && typeof profile.regionPoolOverrides === 'object' && !Array.isArray(profile.regionPoolOverrides)) {
+        for (const [region, poolId] of Object.entries(profile.regionPoolOverrides)) {
+          if (!regions.includes(region)) continue;
+          const destination = text(poolId, 100);
+          if (!destination) continue;
+          regionPoolOverrides[region] = destination;
+        }
+      }
       for (const [index, region] of regions.slice(1).entries()) {
         const tier = index + 1 < primaryRegionCount ? '首选区域' : '备用区域';
         if (account.provider === 'aws' && !regionOverrides[region]?.image) fail('请给 AWS ' + tier + ' ' + region + ' 选择该区域的 AMI');
@@ -426,7 +435,8 @@ export function createCloudService(deps) {
       if (!Number.isFinite(monthlyPrice) || monthlyPrice < 0 || monthlyPrice > 100000) fail('月费估值格式不正确');
       const role = profile.role ?? priorProfiles.get(account.id)?.role ?? (index === 0 ? 'primary' : 'backup');
       if (grouped && !['primary', 'backup'].includes(role)) fail('请选择首选或备用账号组');
-      return { accountId: account.id, regions, primaryRegionCount, allPrimaryRegions, spec, regionOverrides, monthlyPrice, ...(grouped ? { role } : {}),
+      return { accountId: account.id, regions, primaryRegionCount, allPrimaryRegions, spec, regionOverrides, regionPoolOverrides,
+        regionPoolMode: inheritFrom && profile.regionPoolMode !== 'custom' ? 'inherit' : 'custom', monthlyPrice, ...(grouped ? { role } : {}),
         ...(inheritFrom ? { inheritFrom } : {}) };
     });
     const profilesByAccount = new Map(profiles.map(profile => [profile.accountId, profile]));
@@ -452,6 +462,9 @@ export function createCloudService(deps) {
     const state = deps.readState(['ipPools', 'automationTasks']);
     const pool = state.ipPools.find(item => item.id === input.poolId);
     if (!pool) fail('请选择目标备用池');
+    for (const profile of profiles) for (const poolId of Object.values(profile.regionPoolOverrides || {})) {
+      if (!state.ipPools.some(item => item.id === poolId)) fail('区域备用池已删除，请重新选择');
+    }
     const probeIds = listIds(input.probeIds);
     if (probeIds.some(id => !pool.probeIds?.includes(id))) fail('只能选择绑定到目标池的探针');
     const family = input.family === 6 || input.family === '6' ? 6 : 4;
@@ -492,10 +505,25 @@ export function createCloudService(deps) {
   function probeSet(rule, state, pool = state.ipPools.find(item => item.id === rule.poolId), allowPartial = false) {
     return pool?.enabled !== false && pool ? selectedCloudProbes(pool, state.probes, rule, now(), allowPartial) : [];
   }
+  const destinationPoolId = (rule, accountId, region) => {
+    const profile = rule.profiles.find(item => item.accountId === accountId);
+    return profile?.regionPoolOverrides?.[region] || rule.poolId;
+  };
+  function routeProbeSet(rule, state, accountId, region, allowPartial = false) {
+    const pool = state.ipPools.find(item => item.id === destinationPoolId(rule, accountId, region));
+    const selectedRule = pool?.id === rule.poolId ? rule : { ...rule, probeIds: [] };
+    return { pool, probes: probeSet(selectedRule, state, pool, allowPartial && rule.checkType === 'ping') };
+  }
+  function instanceProbeSet(rule, state, vm, allowPartial = false) {
+    const poolId = vm.poolId || rule.poolId;
+    const pool = state.ipPools.find(item => item.id === poolId);
+    return probeSet(poolId === rule.poolId ? rule : { ...rule, probeIds: [] }, state, pool, allowPartial);
+  }
   function inventoryFor(rules, { listOnly = false } = {}) {
-    const addressPools = new Set(rules.filter(rule => rule.targetMode !== 'instances').map(rule => rule.poolId));
+    const rulePools = rule => unique([rule.poolId, ...rule.profiles.flatMap(profile => Object.values(profile.regionPoolOverrides || {}))]);
+    const addressPools = new Set(rules.filter(rule => rule.targetMode !== 'instances').flatMap(rulePools));
     const state = listOnly && !addressPools.size ? deps.readState(['ipPools', 'probes']) : inventoryState();
-    const selectedPools = new Set(rules.map(rule => rule.poolId));
+    const selectedPools = new Set(rules.flatMap(rulePools));
     const pools = new Map(state.ipPools.filter(pool => selectedPools.has(pool.id)).map(pool => [pool.id, pool]));
     const assets = new Map(addressPools.size
       ? state.ipAssets.filter(asset => asset.enabled !== false && asset.health === 'healthy').map(asset => [asset.id, asset.address]) : []);
@@ -544,7 +572,14 @@ export function createCloudService(deps) {
   function preview(rule, inventory = inventoryFor([rule]), accountSnapshots = new Map(), existingToVerify = 0, includeRoutes = true) {
     const { state, pools, candidates, available: free } = inventory;
     const pool = pools.get(rule.poolId);
-    const poolAddresses = candidates.get(rule.poolId)?.[rule.family] || [];
+    const routeChecks = new Map();
+    const routeCheckFor = (accountId, region) => {
+      const key = accountId + '\0' + region;
+      if (!routeChecks.has(key)) routeChecks.set(key, routeProbeSet(rule, state, accountId, region, rule.checkType === 'ping'));
+      return routeChecks.get(key);
+    };
+    const poolAddresses = [...new Set(rulePoolIds(rule).filter(id => pools.get(id)?.enabled !== false)
+      .flatMap(id => [...(candidates.get(id)?.[rule.family] || [])]))];
     const jobs = store.ruleInstances(rule.id);
     const grouped = Boolean(rule.profiles[0]?.role);
     const primaryCount = grouped ? rule.profiles.filter(profile => profile.role === 'primary').length : 1;
@@ -590,7 +625,8 @@ export function createCloudService(deps) {
       }
     }
     const reservedMonthly = ruleMonthlyCost(rule, jobs);
-    const probes = probeSet(rule, state, pool, rule.checkType === 'ping');
+    const probes = unique(rule.profiles.flatMap(profile => profile.regions.flatMap(region =>
+      routeCheckFor(profile.accountId, region).probes)));
     const syncing = rule.profiles.some(profile => syncingAccounts.has(profile.accountId));
     const today = new Date(now() + 8 * 60 * MINUTE);
     today.setUTCHours(0, 0, 0, 0);
@@ -624,8 +660,12 @@ export function createCloudService(deps) {
     });
     const routeAt = now();
     const regionPlans = rule.profiles.map(profile => creationRegions(rule, profile, routeAt));
-    const hasRoute = (route, index) => route.usable && regionPlans[index].eligible.length > 0;
-    const hasReadyRoute = (route, index) => route.usable && regionPlans[index].ready.length > 0;
+    const routeReady = (route, region) => {
+      const { pool: targetPool, probes } = routeCheckFor(route.accountId, region);
+      return Boolean(targetPool && targetPool.enabled !== false && probes.length);
+    };
+    const hasRoute = (route, index) => route.usable && regionPlans[index].eligible.some(region => routeReady(route, region));
+    const hasReadyRoute = (route, index) => route.usable && regionPlans[index].ready.some(region => routeReady(route, region));
     const target = rule.target * (perAccount ? primaryCount : 1);
     let available = readyAddresses.size;
     if (!isMachineTarget) for (const address of poolAddresses) {
@@ -666,8 +706,13 @@ export function createCloudService(deps) {
       return route.problem || rule.profiles[index].regions.map(region => creationRouteBlock(rule, route.accountId, region, routeAt))
         .find(Boolean)?.message;
     }).filter(Boolean) : [];
+    const hasRoutePools = rule.profiles.some(profile => profile.regions.some(region =>
+      state.ipPools.some(item => item.id === destinationPoolId(rule, profile.accountId, region))));
+    const hasRouteProbes = rule.profiles.some(profile => profile.regions.some(region =>
+      routeCheckFor(profile.accountId, region).probes.length > 0));
+    const hasRegionPoolOverride = rule.profiles.some(profile => Object.values(profile.regionPoolOverrides || {}).length > 0);
     const reason = !rule.profiles.length ? '请重新选择云账号'
-      : !pool ? '目标备用池已删除' : pool.enabled === false ? '目标备用池已停用' : !probes.length ? '没有符合条件的在线探针'
+      : !hasRoutePools ? '区域对应的备用池已删除' : !hasRouteProbes ? hasRegionPoolOverride ? '区域对应的备用池已停用或没有在线探针' : '没有符合条件的在线探针'
       : !shortage ? '' : remainingToday <= 0 ? '已达每日创建上限'
       : canStart ? '' : unique(blockedRoutes).join(' · ') || '等待可用的补机账号';
     const startLimit = reason || syncing || existingToVerify || waitingForSynced ? 0 : Math.max(0, Math.min(shortage, parallel - pending, remainingToday));
@@ -676,15 +721,23 @@ export function createCloudService(deps) {
       const profile = rule.profiles[index];
       const canQueue = startLimit > 0 && route.usable && !locks.has(route.accountId) && !route.creating
         && (perAccount ? (route.role === 'primary' ? route.needsInstances : backupRoom > 0) : !primaryRouteAvailable || route.role === 'primary');
-      const { ready, fallbackReason } = regionPlans[index];
+      const { fallbackReason } = regionPlans[index];
+      const ready = regionPlans[index].ready.filter(region => routeReady(route, region));
       const selectedRegion = canQueue ? leastUsedRegion(profile, ready, routeAt) : undefined;
       const regions = includeRoutes === 'schedule' ? (selectedRegion ? [selectedRegion] : []) : profile.regions;
       const primaryRegions = new Set(profile.regions.slice(0, cloudPrimaryRegionCount(profile)));
       return regions.map(region => {
         const blocked = creationRouteBlock(rule, route.accountId, region, routeAt);
+        const targetPoolId = destinationPoolId(rule, route.accountId, region);
+        const targetPool = pools.get(targetPoolId) || state.ipPools.find(item => item.id === targetPoolId);
+        const { probes: targetProbes } = routeCheckFor(route.accountId, region);
+        const targetPoolProblem = !targetPool ? '区域备用池已删除' : targetPool.enabled === false ? '区域备用池已停用'
+          : !targetProbes.length ? '区域备用池没有符合条件的在线探针' : '';
         const primaryRegion = primaryRegions.has(region);
         const waitingForPrimary = !primaryRegion && !fallbackReason;
-        return { ...route, region, usable: route.usable && !blocked && !waitingForPrimary, primaryRegion,
+        return { ...route, region, targetPoolId, targetPoolName: targetPool?.name || '', targetPoolReady: Boolean(targetPool?.enabled !== false && targetProbes.length),
+          ...(targetPoolProblem ? { targetPoolProblem } : {}),
+          usable: route.usable && !blocked && !waitingForPrimary && Boolean(targetPool?.enabled !== false && targetProbes.length), primaryRegion,
           ...(waitingForPrimary ? { waitingForPrimary } : {}),
           ...(!primaryRegion && fallbackReason && region === selectedRegion ? { fallbackReason } : {}),
           selectedRegion: region === selectedRegion, ...(blocked ? { blocked } : {}),
@@ -694,7 +747,7 @@ export function createCloudService(deps) {
     const firstRoute = !grouped && startLimit ? routes.findIndex(route => route.selectedRegion) : -1;
     const selectedRoutes = grouped && includeRoutes ? groupedCreationRoutes(routes, startLimit, rule.monthlyBudget, reservedMonthly,
       perAccount ? backupRoom : null) : firstRoute >= 0 ? [firstRoute] : [];
-    return { revision: rule.revision, poolName: pool?.name || '', target, available, pending, shortage, probes, attempts, routes, reason, existingToVerify, waitingForSynced, syncing,
+    return { revision: rule.revision, poolName: pool?.name || '', target, available, pending, shortage, probes, hasRouteProbes, attempts, routes, reason, existingToVerify, waitingForSynced, syncing,
       ...(perAccount ? { perAccountTarget: rule.target, ...(includeRoutes ? {} : { stock, backupRoom }) } : {}),
       ...(grouped ? { primaryCount, backupCount: rule.profiles.length - primaryCount, parallel } : {}),
       selectedRoutes,
@@ -728,17 +781,20 @@ export function createCloudService(deps) {
   }
 
   function ensureRulePoolAvailable(rule) {
-    if (store.list('rules', { phases: ['online'] }).some(item => item.id !== rule.id && item.enabled && item.poolId === rule.poolId && item.family === rule.family)) {
+    const destinations = rulePoolIds(rule);
+    if (store.list('rules', { phases: ['online'] }).some(item => item.id !== rule.id && item.enabled && item.family === rule.family
+      && rulePoolIds(item).some(id => destinations.includes(id)))) {
       fail('同一个备用池的同一种地址只能启用一条补机规则', 409);
     }
   }
+  function rulePoolIds(rule) { return unique([rule.poolId, ...rule.profiles.flatMap(profile => Object.values(profile.regionPoolOverrides || {}))]); }
 
   function setRuleEnabled(rule, enabled) {
     if (enabled) {
       if (!rule.profiles.length) fail('请先编辑规则并选择云账号');
       ensureRulePoolAvailable(rule);
       const plan = preview(rule);
-      if (!plan.probes.length) fail('请先绑定可用探针再启用规则');
+      if (!plan.probes.length && !plan.hasRouteProbes) fail('请先给规则默认池或区域备用池绑定可用探针再启用规则');
       if (rule.trafficAlertPercent) {
         trafficDue = 0;
         trafficCursor = '';
@@ -756,13 +812,14 @@ export function createCloudService(deps) {
     });
   }
 
-  function newInstance(account, spec, region, rule, prefix) {
+  function newInstance(account, spec, region, rule, prefix, poolId) {
     const id = randomUUID();
     const base = (text(prefix, 60) || 'nr').toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/^[^a-z]+|[-]+$/g, '').slice(0, 27) || 'nr';
     const name = base + '-' + id.replaceAll('-', '').slice(0, 12);
     const password = spec.passwordEnc || (spec.autoPassword ? deps.encrypt('NrA9!' + randomBytes(account.provider === 'tencent' ? 15 : 18).toString('base64url')) : null);
     const vm = store.save('instances', {
       id, name, accountId: account.id, provider: account.provider, ruleId: rule?.id || '',
+      ...(poolId || rule?.poolId ? { poolId: poolId || rule.poolId } : {}),
       spec: { ...spec, passwordEnc: undefined }, passwordEnc: password, managed: true, addresses: [], region, size: spec.size, image: spec.image,
       ruleRevision: rule?.revision,
       phase: 'creating', status: 'unknown', message: '等待向云商提交创建', created: now(), due: now(), submitted: false
@@ -811,16 +868,18 @@ export function createCloudService(deps) {
 
   function matchingAdoptions(vm, rules, poolIds) {
     if (!vm.remoteId || vm.status !== 'running') return [];
-    const matches = rules.filter(rule => (!rule.bundleId || rule.bundleId === vm.size) && vm.addresses.some(ip => net.isIP(ip) === rule.family)
-      && rule.profiles.some(profile => profile.accountId === vm.accountId)
-      && poolIds.every(id => id === rule.poolId));
-    const inRegion = matches.filter(rule => rule.profiles.some(profile => profile.accountId === vm.accountId && profile.regions.includes(vm.region)));
-    return inRegion.length ? inRegion : matches;
+    return rules.filter(rule => {
+      const profile = rule.profiles.find(item => item.accountId === vm.accountId);
+      if (!profile || (rule.bundleId && rule.bundleId !== vm.size)
+        || !vm.addresses.some(ip => net.isIP(ip) === rule.family)) return false;
+      return poolIds.every(id => id === destinationPoolId(rule, vm.accountId, vm.region));
+    });
   }
 
   function adoptInstance(vm, rule, message, syncedAdoption = false, observationOnly = false) {
     const profile = rule.profiles.find(profile => profile.accountId === vm.accountId);
-    return setPhase(vm, 'provisioning', message, now(), { managed: vm.managed || !observationOnly, observationOnly, held: false, ruleId: rule.id, initialized: true, syncedAdoption,
+    return setPhase(vm, 'provisioning', message, now(), { managed: vm.managed || !observationOnly, observationOnly, held: false, ruleId: rule.id,
+      poolId: vm.poolId || destinationPoolId(rule, vm.accountId, vm.region), initialized: true, syncedAdoption,
       ...(vm.provider === 'tencent' ? { allowAutoReclaim: vm.allowAutoReclaim ?? true } : {}),
       monthlyPrice: profile.monthlyPrice, spec: vm.spec || { username: profile.spec.username } });
   }
@@ -1126,7 +1185,7 @@ export function createCloudService(deps) {
         { check: null, targetFailure: null, sharedCheckDeadline: null, monitoring: false, failures: 0, probeAfter: now() });
       return;
     }
-    const probes = probeSet(rule, state, undefined, ping);
+    const probes = instanceProbeSet(rule, state, vm, ping);
     if (!probes.length) {
       setPhase(vm, 'verifying', '等待目标池的在线探针', now() + 30 * SECOND, { check: null });
       return;
@@ -1177,7 +1236,8 @@ export function createCloudService(deps) {
           setPhase(vm, 'allocated', '地址已被占用，本次验收未发布到备用池', 0, { check: null, monitoring: false });
           return;
         }
-        if (use.pools.some(id => id !== rule.poolId)) {
+        const destinationPoolId = vm.poolId || rule.poolId;
+        if (use.pools.some(id => id !== destinationPoolId)) {
           setPhase(vm, 'held', '地址已关联其他备用池，已保留实例', 0, { check: null, monitoring: false });
           return;
         }
@@ -1190,7 +1250,7 @@ export function createCloudService(deps) {
           launchInitialization(vm, rule, address);
           return;
         }
-        const assetId = deps.publish(rule.poolId, address, vm);
+        const assetId = deps.publish(destinationPoolId, address, vm);
         vm = { ...vm, assetId, lastPooledAddress: address };
         event('success', '探针验收通过，IP 已加入备用池', { account, rule, vm, notify: true });
       }
@@ -1202,7 +1262,7 @@ export function createCloudService(deps) {
       event('uncertain', '探针结果不一致，已保留实例等待复查', { rule, vm, notify: true, dedupe: vm.id + ':split' });
       return;
     }
-    if (ping && !probeSet(rule, state).length) {
+    if (ping && !instanceProbeSet(rule, state, vm).length) {
       setPhase(vm, 'verifying', '等待所有探针恢复后复查', now() + 30 * SECOND, { check: null, failures: 0 });
       return;
     }
@@ -1254,7 +1314,7 @@ export function createCloudService(deps) {
   }
 
   function processTargetFailure(vm, rule, account, state) {
-    const probes = probeSet(rule, state);
+    const probes = instanceProbeSet(rule, state, vm);
     if (vm.held || !vm.targetFailure || !repairEvidenceIsCurrent(vm, rule, probes, state)) {
       resetTargetFailure(vm);
     } else {
@@ -1423,7 +1483,7 @@ export function createCloudService(deps) {
     if (!op) return;
     if (!op.sent) {
       const initialState = op.automatic && inventoryState();
-      const recoveryProbes = (currentRule, state) => probeSet(currentRule, state, undefined, op.provisioningFailed && currentRule.checkType === 'ping');
+      const recoveryProbes = (currentRule, state) => instanceProbeSet(currentRule, state, vm, op.provisioningFailed && currentRule.checkType === 'ping');
       const initialProbes = op.automatic && rule?.enabled ? recoveryProbes(rule, initialState) : [];
       if (op.automatic && (!rule?.enabled || !initialProbes.length)) {
         setPhase(vm, vm.phase, '等待补机规则和验收探针恢复', now() + 30 * SECOND);
@@ -1825,7 +1885,7 @@ export function createCloudService(deps) {
         }
         if (vm.phase === 'in_service') vm = setPhase(vm, 'verifying', '正在复查在用实例', now(), { monitoring: true });
       } else if (vm.phase === 'ready' || vm.monitoring) {
-        const pool = state.ipPools.find(item => item.id === rule?.poolId);
+        const pool = state.ipPools.find(item => item.id === (vm.poolId || rule?.poolId));
         const use = stateUse(vm, state);
         if (use.used && rule?.targetMode === 'instances') {
           vm = setPhase(vm, 'verifying', '正在复查在用实例', now(),
@@ -1948,9 +2008,10 @@ export function createCloudService(deps) {
           const { accountId, region, primaryRegion, fallbackReason } = routes[index];
           const profile = rule.profiles.find(item => item.accountId === accountId);
           const account = get('accounts', accountId);
-          const vm = newInstance(account, { ...profile.spec, ...profile.regionOverrides?.[region] }, region, rule);
+          const vm = newInstance(account, { ...profile.spec, ...profile.regionOverrides?.[region] }, region, rule, undefined,
+            routes[index].targetPoolId || rule.poolId);
           accountSnapshots.delete(accountId);
-          store.save('instances', { ...vm, routeIndex: index, monthlyPrice: profile.monthlyPrice || 0 });
+          store.save('instances', { ...vm, poolId: routes[index].targetPoolId || rule.poolId, routeIndex: index, monthlyPrice: profile.monthlyPrice || 0 });
           if (!primaryRegion) {
             event('success', '已排队使用备用区域补机。' + fallbackReason, { rule, account, vm, notify: true, dedupe: account.id + ':' + region });
           } else if (profile.role === 'backup' || !grouped && profile !== rule.profiles[0]) {
@@ -2278,7 +2339,7 @@ export function createCloudService(deps) {
 
   function syncedAdoptionPlan(candidates, rules, slots, state, targetRuleId) {
     const enabledPools = new Set(state.ipPools.filter(pool => pool.enabled !== false).map(pool => pool.id));
-    const usableRules = rules.filter(rule => enabledPools.has(rule.poolId));
+    const usableRules = rules.filter(rule => rulePoolIds(rule).some(id => enabledPools.has(id)));
     if (!usableRules.length) return [];
     const addresses = new Set(candidates.flatMap(vm => vm.addresses));
     const free = availableIpAddresses(state, addresses, deps.currentProtection(state), now());
@@ -2427,7 +2488,7 @@ export function createCloudService(deps) {
         const rule = store.get('rules', vm.ruleId);
         if (!rule?.enabled || net.isIP(evidence.address) !== rule.family || !rule.profiles.some(profile => profile.accountId === vm.accountId)) continue;
         state ||= { ipPools: deps.readState(['ipPools']).ipPools, probes };
-        if (!matchesCloudTargetFailure(evidence, target, cloudProbeConfig(rule), probeSet(rule, state))) continue;
+        if (!matchesCloudTargetFailure(evidence, target, cloudProbeConfig(rule), instanceProbeSet(rule, state, vm))) continue;
         setPhase(vm, 'verifying', '检查目标已确认实例地址不可用', time,
           { targetFailure: evidence, check: null, sharedCheckDeadline: null, monitoring: false });
       }
@@ -2575,7 +2636,7 @@ export function createCloudService(deps) {
       const account = get('accounts', vm.accountId);
       const pools = new Set(state.ipPools.filter(pool => pool.enabled !== false).map(pool => pool.id));
       const canAdopt = account.enabled && !vm.ruleId && !vm.operation && !usage.used && (vm.managed || accountState(account).managed < account.maxInstances);
-      const adoptRules = canAdopt ? matchingAdoptions(vm, adoptionRules(vm.accountId).filter(item => pools.has(item.poolId)), usage.pools)
+      const adoptRules = canAdopt ? matchingAdoptions(vm, adoptionRules(vm.accountId).filter(item => rulePoolIds(item).some(id => pools.has(id))), usage.pools)
         .map(({ id, name, family }) => ({ id, name, family })) : [];
       return { ...publicVm(vm), usage, adoptRules, ruleName: rule?.name || '', accountName: account.name };
     },

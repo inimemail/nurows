@@ -2492,6 +2492,13 @@ export function createCloudService(deps) {
             return { id: item.id, name: item.name, family: item.family, phase: item.phase, enabled: item.enabled,
               target: plan.target, message: item.message, accountCount: item.profiles.length,
               ...(plan.primaryCount !== undefined ? { primaryCount: plan.primaryCount, backupCount: plan.backupCount } : {}),
+              regionSummary: item.profiles.map(profile => {
+                const account = accountSnapshots.get(profile.accountId);
+                const primaryCount = cloudPrimaryRegionCount(profile);
+                return { accountName: account?.name || profile.accountId,
+                  primary: profile.allPrimaryRegions ? `全部首选 ${profile.regions.length}` : `首选 ${primaryCount} 个`,
+                  backup: `备用 ${Math.max(0, profile.regions.length - primaryCount)} 个` };
+              }),
               regions: item.profiles.map(profile => profile.allPrimaryRegions ? `全部首选 · ${profile.regions.length} 个`
                 : profile.regions[0] + (profile.regions.length > 1 ? ` +${profile.regions.length - 1}` : '')).join(' / '),
               plan: { poolName: plan.poolName, reason: plan.reason, available: plan.available, pending: plan.pending, waitingForSynced: plan.waitingForSynced,

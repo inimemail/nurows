@@ -2522,10 +2522,19 @@ test('clearing history during delivery keeps Telegram notification and its clear
 test('a rule preserves the preferred region and all selected backup regions beyond the former limit', t => {
   const f = fixture(t);
   const regions = ['sg-sin-2', ...Array.from({ length: 20 }, (_, index) => 'fixture-region-' + index)];
-  const rule = f.cloud.saveRule({ ...f.rule, profiles: [{ ...f.rule.profiles[0], regions }] }, f.rule.id);
+  const backup = f.cloud.saveAccount({ provider: 'linode', name: '备用账号', credentials: { token: 'backup-token' } });
+  const rule = f.cloud.saveRule({ ...f.rule, profiles: [
+    { ...f.rule.profiles[0], regions, allPrimaryRegions: true },
+    { ...f.rule.profiles[0], accountId: backup.id, role: 'backup', regions: ['jp-tyo-3', 'us-ord'], primaryRegionCount: 1 }
+  ] }, f.rule.id);
   assert.deepEqual(rule.profiles[0].regions, regions);
-  assert.deepEqual(f.cloud.preview(rule.id).routes.map(route => route.region), regions);
-  assert.equal(f.cloud.list('rules', { summary: '1' }).items[0].regions, 'sg-sin-2 +20');
+  assert.deepEqual(f.cloud.preview(rule.id).routes.map(route => route.region), [...regions, 'jp-tyo-3', 'us-ord']);
+  const summary = f.cloud.list('rules', { summary: '1' }).items[0];
+  assert.equal(summary.regions, '全部首选 · 21 个 / jp-tyo-3 +1');
+  assert.deepEqual(summary.regionSummary, [
+    { accountName: 'Linode 测试', primary: '全部首选 21', backup: '备用 0 个' },
+    { accountName: '备用账号', primary: '首选 1 个', backup: '备用 1 个' }
+  ]);
 });
 
 test('cloud account proxies are isolated, follow proxy edits, and never fall back to a direct connection', async t => {

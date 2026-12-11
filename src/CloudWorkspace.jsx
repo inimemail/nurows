@@ -89,6 +89,7 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
   const version = useRef(0);
   const dialogRequest = useRef(null);
   const mounted = useRef(false);
+  const rowClicks = useRef(null);
   const catalogCache = cache.catalogs;
   const editing = Boolean(editor);
   const dialogOpen = Boolean(editor || confirm || details || result || credential || preview);
@@ -261,6 +262,28 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
       value: editRule(duplicate ? { ...rule, id: undefined, copyFrom: rule.id, name: copyName(rule.name, 120) } : rule)
     }),
       error => setEditor({ ...pending, error }));
+  }
+  function copyRowOnClick(event, item) {
+    if (event.detail === 0 || lock.current || dialogOpen || event.target.closest('button, a, input, select, textarea, label')) {
+      rowClicks.current = null;
+      return;
+    }
+    const previous = rowClicks.current;
+    const count = previous?.row === event.currentTarget && event.timeStamp - previous.time <= 500
+      ? previous.count + 1 : 1;
+    if (count < 3) {
+      rowClicks.current = { row: event.currentTarget, time: event.timeStamp, count };
+      return;
+    }
+    rowClicks.current = null;
+    if (section === 'rules') {
+      openRule(item, true);
+      return;
+    }
+    const { provider, region, proxyId, maxInstances, enabled, botIds } = item;
+    openEditor({ kind: 'accounts', duplicate: true, value: {
+      ...newAccount(provider), name: copyName(item.name, 120), region, proxyId, maxInstances, enabled, botIds: [...(botIds || [])]
+    } });
   }
   function saveEditor() {
     const value = editor.value;
@@ -437,7 +460,8 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
           : '';
         const rowClass = 'cloud-row' + (hasRowResult ? ' cloud-row-with-result' : '') + (section === 'accounts' ? ' cloud-account-row' : '')
           + (section === 'rules' ? ' cloud-rule-row' : '');
-        return <article className={rowClass} key={item.id}>
+        return <article className={rowClass} key={item.id}
+          onClick={section === 'rules' || section === 'accounts' ? event => copyRowOnClick(event, item) : undefined}>
           <div className="cloud-row-main">
             {['accounts', 'instances'].includes(section) && <input type="checkbox" aria-label={'选择 ' + item.name} checked={selected.includes(item.id)} onChange={() => setSelected(prev => prev.includes(item.id) ? prev.filter(id => id !== item.id) : [...prev, item.id])} />}
             {section === 'rules' ? <div className="cloud-rule-info">
@@ -446,9 +470,15 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
                 <span className="cloud-rule-pool"><Database size={13} aria-hidden="true" />{item.plan.poolName || '备用池不可用'}</span>
                 <span className="cloud-rule-family">IPv{item.family}</span>
                 <span>{item.primaryCount === undefined ? item.accountCount + ' 个账号' : '首选 ' + item.primaryCount + ' · 备用 ' + item.backupCount}</span>
+                {item.regionSummary?.length > 0 && <details className="cloud-rule-region-details">
+                  <summary title={item.regionSummary.map(region => `${region.accountName} · ${region.primary} · ${region.backup}`).join('\n')}>区域配置 · {item.accountCount} 账号</summary>
+                  <div className="cloud-rule-region-popover">{item.regionSummary.map((region, index) => <span key={`${region.accountName}-${index}`}>
+                    <strong>{region.accountName}</strong><small>{region.primary} · {region.backup}</small>
+                  </span>)}</div>
+                </details>}
               </div>
               {item.plan.reason ? <small className="cloud-rule-reason"><CircleAlert size={13} aria-hidden="true" />{item.plan.reason}</small>
-                : (item.message || item.regions) && <small>{item.message || item.regions}</small>}
+                : item.message && <small>{item.message}</small>}
             </div> : <div><strong>{rowName}</strong><span>{secondary}</span>
               {section === 'instances' && <small>{item.addresses.join(' / ') || (item.checkingCreation ? '核对创建结果' : item.status === 'running' || item.operationPending ? '无公网地址' : '等待公网地址')} {item.held ? '· 已保留' : item.ruleId ? '· 自动托管' : item.managed ? '· 手动创建' : '· 云端同步'}
                 {item.addressInUse && ' · 公网 IP 已占用'}</small>}
@@ -503,7 +533,7 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
     {editor && !confirm && <Dialog className={'cloud-dialog cloud-editor-dialog'
       + (['rules', 'instances'].includes(editor.kind) ? ' cloud-form-dialog' : '')
       + (editor.kind === 'rules' ? ' cloud-rule-editor-dialog' : '')}
-      title={editor.duplicate ? '复制补机规则' : editor.kind === 'import' ? '批量导入云账号' : editor.kind === 'sync' ? '同步云端虚拟机' : editor.value.id ? '编辑' + title : actionLabel} onClose={closeEditor}
+      title={editor.duplicate ? (editor.kind === 'rules' ? '复制补机规则' : '复制云账号') : editor.kind === 'import' ? '批量导入云账号' : editor.kind === 'sync' ? '同步云端虚拟机' : editor.value.id ? '编辑' + title : actionLabel} onClose={closeEditor}
       footer={<div className="cloud-editor-footer">
         {!credential && formError && <p className="auth-error cloud-editor-error" role="alert">{formError}</p>}
         <div className="dialog-actions"><button className="ghost" disabled={busy} onClick={closeEditor}>{editor.loading ? '关闭' : '取消'}</button>
@@ -513,7 +543,7 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
         const response = await request('/accounts/' + editor.value.id + '/sync', 'POST', { region: editor.value.region });
         toast(syncedInstances(response)); setEditor(null);
       }); else saveEditor(); }}>
-        {editor.kind === 'accounts' && <AccountForm value={editor.value} patch={patch} bots={choices.bots} proxies={choices.proxies || []} api={api} onViewToken={openAccountToken} />}
+        {editor.kind === 'accounts' && <AccountForm value={editor.value} patch={patch} bots={choices.bots} proxies={choices.proxies || []} api={api} onViewToken={openAccountToken} duplicate={editor.duplicate} />}
         {editor.kind === 'rules' && <RuleForm value={editor.value} patch={patch} choices={choices} api={api} validationTarget={editor.validationTarget} />}
         {editor.kind === 'instances' && <InstanceForm value={editor.value} patch={patch} accounts={choices.accounts} api={api} />}
         {editor.kind === 'sync' && <><p>{editor.value.name} · 匹配唯一启用规则的实例会自动纳入。</p>
@@ -822,7 +852,7 @@ function Checklist({ label, items, value, onChange, empty = '暂无可选项' })
   return <fieldset className="cloud-checklist"><legend>{label}</legend>{items.length ? items.map(item => <Toggle key={item.id} label={item.name}
     checked={value.includes(item.id)} onChange={checked => onChange(checked ? [...value, item.id] : value.filter(id => id !== item.id))} />) : <small>{empty}</small>}</fieldset>;
 }
-function AccountForm({ value, patch, bots, proxies, api, onViewToken }) {
+function AccountForm({ value, patch, bots, proxies, api, onViewToken, duplicate }) {
   const meta = CLOUD_PROVIDERS[value.provider];
   const [showToken, setShowToken] = useState(false);
   const [manualAzureScope, setManualAzureScope] = useState(false);
@@ -906,7 +936,8 @@ function AccountForm({ value, patch, bots, proxies, api, onViewToken }) {
     </section>
     <section className="cloud-section">
       <h3>{value.provider === 'linode' || value.provider === 'digitalocean' ? 'API Token' : '云账号凭证'}</h3>
-      <p>{value.provider === 'linode' ? '填写个人 API Token。自动开机和回收需要 Linodes 读写权限。'
+      <p>{duplicate ? '填写新账号的云平台凭证后保存。'
+        : value.provider === 'linode' ? '填写个人 API Token。自动开机和回收需要 Linodes 读写权限。'
         : value.provider === 'digitalocean' ? '填写云平台生成的 API Token。'
           : value.provider === 'tencent' ? '填国际站 API 密钥。验证会读取实例，补机和回收还需要相应的云端操作权限。'
             : '填入云平台生成的凭证后，可以先验证。'}</p>

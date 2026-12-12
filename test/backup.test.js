@@ -271,13 +271,85 @@ test('management script creates a restorable archive and rolls back a failed res
   await fs.mkdir(path.join(deployment,'app/server'),{recursive:true});await fs.mkdir(path.join(deployment,'data'));
   const db=new Database(path.join(deployment,'data/custom.db'));db.exec('CREATE TABLE app_kv(key TEXT PRIMARY KEY,value TEXT)');db.prepare('INSERT INTO app_kv VALUES(?,?)').run('auth','{"configured":false}');db.prepare('INSERT INTO app_kv VALUES(?,?)').run('state','{"servers":[{"name":"old-server"}]}');db.close();
   await fs.writeFile(path.join(deployment,'.env'),'PORT=12345\nSQLITE_DB_PATH=/app/data/custom.db\nCUSTOM=preserve\n');await fs.writeFile(path.join(deployment,'docker-compose.yml'),'services: {}');await fs.writeFile(path.join(deployment,'manage.sh'),'#!/bin/bash\n');await fs.writeFile(path.join(deployment,'app/package.json'),'{}');await fs.writeFile(path.join(deployment,'app/server/index.js'),'// fixture');
+  const helpers = ['storage-backup.js', 'backup-archive.py', 'backup-crypto.cjs'];
+  for (const name of helpers) await fs.copyFile(path.join(root, 'server', name), path.join(deployment, 'app/server', name));
+  const sourceBundle = path.join(tmp, 'nurows-fixture'), bundleArchive = path.join(tmp, 'source.tar.gz');
+  await fs.cp(path.join(deployment, 'app'), sourceBundle, { recursive: true });
+  await run('tar', ['-czf', bundleArchive, '-C', tmp, 'nurows-fixture']);
+  const tempBundles = path.join(tmp, 'download-tmp');
+  await fs.mkdir(tempBundles);
   const backupScript=`source "$1/install.sh"
     ensure_host_dependencies(){ :; }; require_docker(){ :; }; require_compose(){ :; }; require_cmd(){ command -v "$1" >/dev/null || [[ "$1" == flock ]]; }; flock(){ :; }
     get_workdir(){ printf '%s' "$fixture"; }
-    compose_cmd(){ if [[ "$1" == ps ]]; then printf 'fixture'; else local dest; dest="$(basename "$8")"; (cd "$repo" && node --input-type=module - "$fixture/data" "$fixture/data/$dest" "$fixture/data/custom.db"); fi; }
-    repo="$1"; fixture="$2"; run_backup_codec(){ node "$1" "$2" "$3"; }; backup_service "$repo"`;
-  execFileSync('bash',['-c',backupScript,'test',root,deployment],{cwd:root,stdio:'pipe'});
-  const archive=path.join(deployment,'backups',(await fs.readdir(path.join(deployment,'backups'))).find(n=>n.endsWith('.tar.gz.enc')));assert.ok(archive);
+    compose_cmd(){
+      case "$1" in
+        ps) printf 'fixture' ;;
+        exec)
+          local dest
+          dest="$(basename "$8")"
+          (cd "$repo" && node --input-type=module - "$fixture/data" "$fixture/data/$dest" "$fixture/data/custom.db") ;;
+        up) [[ "$command" == upgrade ]] ;;
+        *) return 2 ;;
+      esac
+    }
+    repo="$1"; fixture="$2"; source_archive="$3"; SCRIPT_DIR="$4"; command="$5"
+    curl(){
+      printf 'fixture download\\n' >&2
+      [[ "$3" == -o ]] || return 2
+      if [[ "$BACKUP_FIXTURE_FAILURE" == download ]]; then
+        printf 'interrupted transfer' > "$4"
+        return 18
+      fi
+      cp "$source_archive" "$4"
+    }
+    run_backup_codec(){
+      if [[ "$BACKUP_FIXTURE_FAILURE" == encryption ]]; then
+        printf 'incomplete archive'
+        return 1
+      fi
+      node "$1" "$2" "$3"
+    }
+    clear(){ :; }
+    if [[ "$command" == upgrade ]]; then
+      sync_app_bundle(){ [[ -f "$1/server/backup-crypto.cjs" ]]; }
+      ensure_runtime_env_file(){ :; }; ensure_data_permissions(){ :; }; ensure_storage_mount(){ :; }
+      copy_manage_script(){ :; }; build_tg_browser(){ :; }; wait_service_ready(){ :; }; print_access_info(){ :; }
+    fi
+    dispatch_command "$command"`;
+  const backup = (command, { input, failure = '' } = {}) => spawnSync('bash',
+    ['-c', backupScript, 'test', root, deployment, bundleArchive, tmp, command], {
+    cwd: tmp, env: { ...process.env, TMPDIR: tempBundles, BACKUP_FIXTURE_FAILURE: failure }, encoding: 'utf8', input
+  });
+  const local = backup('', { input: '5\n\n0\n' });
+  assert.equal(local.status, 0, local.stderr);
+  assert.doesNotMatch(local.stderr, /正在下载 NuroSSH|fixture download/);
+  assert.match(local.stderr, /一致性备份已创建/);
+  const archiveName = (await fs.readdir(path.join(deployment, 'backups'))).find(name => name.endsWith('.tar.gz.enc'));
+  assert.ok(archiveName);
+  const archive = path.join(deployment, 'backups', archiveName);
+  await fs.unlink(path.join(deployment, 'app/server/backup-crypto.cjs'));
+  const fallback = backup('run-backup');
+  assert.equal(fallback.status, 0, fallback.stderr);
+  assert.equal((fallback.stderr.match(/fixture download/g) || []).length, 1);
+  assert.equal((fallback.stderr.match(/正在下载 NuroSSH/g) || []).length, 1);
+  assert.deepEqual(await fs.readdir(tempBundles), []);
+  const completed = (await fs.readdir(path.join(deployment, 'backups'))).sort();
+  for (const failure of ['download', 'encryption']) {
+    const failed = backup('run-backup', { failure });
+    assert.notEqual(failed.status, 0, failed.stderr);
+    assert.equal((failed.stderr.match(/fixture download/g) || []).length, 1);
+    assert.doesNotMatch(failed.stderr, /一致性备份已创建/);
+    assert.deepEqual(await fs.readdir(tempBundles), []);
+    assert.deepEqual((await fs.readdir(path.join(deployment, 'backups'))).sort(), completed);
+    assert.deepEqual((await fs.readdir(path.join(deployment, 'data'))).filter(name => name.startsWith('.backup-')), []);
+  }
+  assert.equal(await fs.stat(archive).then(stat => stat.isFile()), true);
+  await fs.writeFile(path.join(deployment, 'app/server/backup-crypto.cjs'), 'throw new Error("wrong helper");');
+  const beforeUpgrade = backup('upgrade');
+  assert.equal(beforeUpgrade.status, 0, beforeUpgrade.stderr);
+  assert.match(beforeUpgrade.stderr, /一致性备份已创建/);
+  assert.equal((beforeUpgrade.stderr.match(/fixture download/g) || []).length, 1);
+  assert.deepEqual(await fs.readdir(tempBundles), []);
   await fs.mkdir(path.join(target,'data'),{recursive:true});await fs.writeFile(path.join(target,'docker-compose.yml'),'services: {}');await fs.writeFile(path.join(target,'data/do-not-lose'),'current-data');await fs.writeFile(path.join(target,'data/custom.db-wal'),'stale-wal');
   const restoreScript=`source "$1/install.sh"; ensure_host_dependencies(){ :; }; require_docker(){ :; }; require_compose(){ :; }; run_backup_codec(){ node "$1" "$2" "$3"; }; ensure_data_permissions(){ :; }; compose_cmd(){ [[ "$1" != up || "$FAIL_RESTORE" != 1 ]]; }; wait_service_ready(){ :; }; print_access_info(){ :; }; STATE_FILE="$2/state"; restore_service`;
   const external=path.join(tmp,'external');await fs.mkdir(external);const externalArchive=path.join(external,'moved.tar.gz.enc');await fs.copyFile(archive,externalArchive);

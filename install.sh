@@ -31,7 +31,7 @@ die() { echo -e "\033[31m[FATAL]\033[0m $1" >&2; exit 1; }
 
 cleanup_temp_bundle() {
   if [[ -n "${TEMP_BUNDLE_ROOT}" && -d "${TEMP_BUNDLE_ROOT}" ]]; then
-    rm -rf "${TEMP_BUNDLE_ROOT}"
+    rm -rf -- "${TEMP_BUNDLE_ROOT}"
   fi
 }
 
@@ -50,8 +50,10 @@ require_cmd() {
 ensure_host_dependencies() {
   local scope="${1:-basic}" command_name
   local need_python=0 need_flock=0 need_curl=0 need_tar=0 need_gzip=0 need_crontab=0
-  if [[ "${scope}" == basic || "${scope}" == backup || "${scope}" == cron ]]; then
+  if [[ "${scope}" == basic ]]; then
     command -v curl >/dev/null 2>&1 || need_curl=1
+  fi
+  if [[ "${scope}" == basic || "${scope}" == backup || "${scope}" == cron ]]; then
     command -v tar >/dev/null 2>&1 || need_tar=1
     command -v gzip >/dev/null 2>&1 || need_gzip=1
   fi
@@ -125,7 +127,10 @@ ensure_host_dependencies() {
   esac
 
   (( need_python )) && { command -v python3 >/dev/null 2>&1 && python3 -c 'import sqlite3' >/dev/null 2>&1; } || true
-  for command_name in curl tar gzip; do
+  if [[ "${scope}" == basic ]]; then
+    require_cmd curl
+  fi
+  for command_name in tar gzip; do
     if [[ "${scope}" == basic || "${scope}" == backup || "${scope}" == cron ]] && ! command -v "${command_name}" >/dev/null 2>&1; then
       die "自动安装后仍缺少依赖：${command_name}"
     fi
@@ -202,35 +207,35 @@ read_env_value() {
 download_bundle() {
   ensure_host_dependencies basic
 
-  TEMP_BUNDLE_ROOT="$(mktemp -d)"
+  TEMP_BUNDLE_ROOT="$(mktemp -d)" || die "无法创建源码暂存目录。"
   local archive_path="${TEMP_BUNDLE_ROOT}/${APP_NAME}.tar.gz"
 
   info "正在下载 NuroSSH 源码包..."
-  curl -fsSL "${REPO_ARCHIVE_URL}" -o "${archive_path}"
-  tar -xzf "${archive_path}" -C "${TEMP_BUNDLE_ROOT}"
+  curl -fsSL "${REPO_ARCHIVE_URL}" -o "${archive_path}" || die "下载 NuroSSH 源码包失败。"
+  tar -xzf "${archive_path}" -C "${TEMP_BUNDLE_ROOT}" || die "解压 NuroSSH 源码包失败。"
 
   local extracted_dir
   extracted_dir="$(find "${TEMP_BUNDLE_ROOT}" -maxdepth 1 -type d -name 'nurows-*' | head -n 1)"
   [[ -n "${extracted_dir}" && -f "${extracted_dir}/package.json" && -f "${extracted_dir}/server/index.js" ]] || die "从 GitHub 准备应用源码失败。"
 
-  echo "${extracted_dir}"
+  bundle_dir="${extracted_dir}"
 }
 
-get_install_bundle_dir() {
+prepare_install_bundle() {
   if [[ -f "${SCRIPT_DIR}/package.json" && -f "${SCRIPT_DIR}/server/index.js" ]]; then
-    echo "${SCRIPT_DIR}"
+    bundle_dir="${SCRIPT_DIR}"
     return
   fi
 
   if [[ -f "${SCRIPT_DIR}/app/package.json" && -f "${SCRIPT_DIR}/app/server/index.js" ]]; then
-    echo "${SCRIPT_DIR}/app"
+    bundle_dir="${SCRIPT_DIR}/app"
     return
   fi
 
   download_bundle
 }
 
-get_upgrade_bundle_dir() {
+prepare_upgrade_bundle() {
   local workdir="$1"
   local current_app_dir=""
 
@@ -246,7 +251,7 @@ get_upgrade_bundle_dir() {
       return
     fi
 
-    echo "${SCRIPT_DIR}"
+    bundle_dir="${SCRIPT_DIR}"
     return
   fi
 
@@ -258,7 +263,7 @@ get_upgrade_bundle_dir() {
       return
     fi
 
-    echo "${SCRIPT_DIR}/app"
+    bundle_dir="${SCRIPT_DIR}/app"
     return
   fi
 
@@ -602,12 +607,14 @@ print_access_info() {
   echo
 }
 
-deploy_service() {
+deploy_service() (
   require_docker
   require_compose
   ensure_host_dependencies basic
 
   local bundle_dir install_path input_path input_port port
+  TEMP_BUNDLE_ROOT=''
+  trap cleanup_temp_bundle EXIT
 
   read -r -p "安装路径 [默认: ${DEFAULT_INSTALL_PATH}]: " input_path
   install_path="${input_path:-$DEFAULT_INSTALL_PATH}"
@@ -625,7 +632,7 @@ deploy_service() {
   read -r -p "对外端口 [默认: 38471]: " input_port
   port="${input_port:-38471}"
 
-  bundle_dir="$(get_install_bundle_dir)"
+  prepare_install_bundle
 
   mkdir -p "${install_path}/app"
   sync_app_bundle "${bundle_dir}" "${install_path}/app"
@@ -647,7 +654,7 @@ deploy_service() {
   )
 
   print_access_info "${install_path}/.env"
-}
+)
 
 wait_service_ready() {
   local attempt check_status
@@ -665,16 +672,18 @@ wait_service_ready() {
   return 1
 }
 
-upgrade_service() {
+upgrade_service() (
   require_docker
   require_compose
   ensure_host_dependencies backup
 
   local workdir bundle_dir
+  TEMP_BUNDLE_ROOT=''
+  trap cleanup_temp_bundle EXIT
   workdir="$(get_workdir)"
   [[ -n "${workdir}" ]] || die "未检测到已部署实例。"
 
-  bundle_dir="$(get_upgrade_bundle_dir "${workdir}")"
+  prepare_upgrade_bundle "${workdir}"
   info "升级前先创建数据快照，确保新版本异常时可以恢复。"
   backup_service "${bundle_dir}"
   sync_app_bundle "${bundle_dir}" "${workdir}/app"
@@ -692,7 +701,7 @@ upgrade_service() {
   fi
 
   print_access_info "${workdir}/.env"
-}
+)
 
 stop_service() {
   require_docker
@@ -763,20 +772,27 @@ logs_service() {
   )
 }
 
-management_helper() {
-  local name="$1" bundle="${2:-}"
-  if [[ -n "${bundle}" && -f "${bundle}/server/${name}" ]]; then
-    echo "${bundle}/server/${name}"
-  elif [[ -f "${SCRIPT_DIR}/server/${name}" ]]; then
-    echo "${SCRIPT_DIR}/server/${name}"
-  elif [[ -f "${SCRIPT_DIR}/app/server/${name}" ]]; then
-    echo "${SCRIPT_DIR}/app/server/${name}"
-  else
-    local fetched
-    fetched="$(get_install_bundle_dir)"
-    [[ -f "${fetched}/server/${name}" ]] || die "缺少管理组件 ${name}，请使用新版完整源码中的 install.sh。"
-    echo "${fetched}/server/${name}"
-  fi
+has_management_helpers() {
+  local directory="$1" name
+  shift
+  for name in "$@"; do
+    [[ -f "${directory}/${name}" && -r "${directory}/${name}" ]] || return 1
+  done
+}
+
+prepare_management_helpers() {
+  local workdir="$1" bundle="$2" candidate bundle_dir
+  shift 2
+  for candidate in "${bundle}" "${workdir:+${workdir}/app}" "${SCRIPT_DIR}" "${SCRIPT_DIR}/app"; do
+    [[ -n "${candidate}" ]] && has_management_helpers "${candidate}/server" "$@" || continue
+    MANAGEMENT_HELPERS_DIR="${candidate}/server"
+    return
+  done
+
+  info "本地缺少完整的备份管理组件，正在准备兼容文件。"
+  download_bundle
+  MANAGEMENT_HELPERS_DIR="${bundle_dir}/server"
+  has_management_helpers "${MANAGEMENT_HELPERS_DIR}" "$@" || die "下载的源码缺少所需管理组件：$*"
 }
 
 backup_key_file() {
@@ -865,22 +881,25 @@ backup_service() (
   require_docker
   require_compose
   ensure_host_dependencies backup
-  local workdir helper archive_helper crypto_helper key_file stage snapshot timestamp db_path backup_file
+  local key_file timestamp db_path backup_file MANAGEMENT_HELPERS_DIR
+  # Bash can unwind function locals before running this subshell's EXIT trap.
+  TEMP_BUNDLE_ROOT='' stage='' snapshot='' partial=''
   workdir="$(get_workdir)"
   [[ -n "${workdir}" ]] || die "未检测到已部署实例。"
-  helper="$(management_helper storage-backup.js "${1:-}")"
-  archive_helper="$(management_helper backup-archive.py "${1:-}")"
-  crypto_helper="$(management_helper backup-crypto.cjs "${1:-}")"
+  trap 'cleanup_temp_bundle
+    [[ -z "${stage}" ]] || rm -rf -- "${stage}"
+    [[ -z "${snapshot}" ]] || rm -rf -- "${workdir}/data/${snapshot}"
+    [[ -z "${partial}" ]] || rm -f -- "${partial}"' EXIT
   mkdir -p "${workdir}/backups"
   exec 9>"${workdir}/backups/.backup.lock"
   flock -n 9 || die "已有备份正在执行，请稍后重试。"
+  prepare_management_helpers "${workdir}" "${1:-}" storage-backup.js backup-archive.py backup-crypto.cjs
   # The old runner may be the very component this upgrade fixes. Repair only
   # that compatibility deadlock, under the same lock, before asking it to back up.
   (cd "${workdir}" && prepare_tg_upgrade_backup "${1:-}")
   key_file="$(backup_key_file "${workdir}")"
   stage="$(mktemp -d "${workdir}/backups/.stage-XXXXXX")"
   snapshot=".backup-${stage##*/}"
-  trap "$(printf 'rm -rf -- %q %q' "${stage}" "${workdir}/data/${snapshot}")" EXIT
   timestamp="$(date +%Y%m%d_%H%M%S)"
   backup_file="${workdir}/backups/${APP_NAME}_backup_${timestamp}_${stage##*-}.tar.gz.enc"
   db_path="$(read_env_value "${workdir}/.env" SQLITE_DB_PATH "/app/data/app.db")"
@@ -890,7 +909,7 @@ backup_service() (
   (
     cd "${workdir}"
     if [[ -n "$(compose_cmd ps -q --status running nurossh)" ]]; then
-      compose_cmd exec -T nurossh node --input-type=module - /app/data "/app/data/${snapshot}" "${db_path}" < "${helper}"
+      compose_cmd exec -T nurossh node --input-type=module - /app/data "/app/data/${snapshot}" "${db_path}" < "${MANAGEMENT_HELPERS_DIR}/storage-backup.js"
     else
       local backup_runner_started=0
       if [[ -f docker-compose.tg.yml && -z "$(compose_cmd ps -q --status running tg-runner)" ]]; then
@@ -899,20 +918,22 @@ backup_service() (
         trap 'compose_cmd stop tg-runner >/dev/null 2>&1 || true' EXIT
         wait_tg_runner_transport || die "临时托管组件未就绪，未继续备份。"
       fi
-      compose_cmd run --rm --no-deps -T -e "TG_HOSTING_BACKUP_COLD=${backup_runner_started}" nurossh node --input-type=module - /app/data "/app/data/${snapshot}" "${db_path}" < "${helper}"
+      compose_cmd run --rm --no-deps -T -e "TG_HOSTING_BACKUP_COLD=${backup_runner_started}" nurossh node --input-type=module - /app/data "/app/data/${snapshot}" "${db_path}" < "${MANAGEMENT_HELPERS_DIR}/storage-backup.js"
     fi
   )
   mv "${workdir}/data/${snapshot}" "${stage}/data"
   cp -p "${workdir}/.env" "${workdir}/docker-compose.yml" "${workdir}/manage.sh" "${stage}/"
   mkdir "${stage}/app"
   tar --exclude='./node_modules' --exclude='./.git' --exclude='./data' --exclude='./backups' --exclude='./secrets' --exclude='./tg-browser-data' --exclude='./.env' --exclude='./dist' --exclude='__pycache__' -cf - -C "${workdir}/app" . | tar -xf - -C "${stage}/app"
-  python3 "${archive_helper}" manifest "${stage}"
+  python3 "${MANAGEMENT_HELPERS_DIR}/backup-archive.py" manifest "${stage}"
   # Fast compression reduces CPU spent on large attachments. Publish only a complete archive.
-  tar -cf - -C "${stage}" . | gzip -1 | run_backup_codec "${crypto_helper}" encrypt "${key_file}" > "${backup_file}.partial"
-  mv "${backup_file}.partial" "${backup_file}"
+  partial="${backup_file}.partial"
+  tar -cf - -C "${stage}" . | gzip -1 | run_backup_codec "${MANAGEMENT_HELPERS_DIR}/backup-crypto.cjs" encrypt "${key_file}" > "${partial}"
+  mv "${partial}" "${backup_file}"
+  partial=''
   info "一致性备份已创建：${backup_file}"
   info "备份已加密。请将 ${key_file} 单独保管；恢复到其他机器时需要原密钥，密钥不包含在备份中。"
-  if ! python3 "${archive_helper}" prune "${workdir}/backups" "${backup_file##*/}"; then
+  if ! python3 "${MANAGEMENT_HELPERS_DIR}/backup-archive.py" prune "${workdir}/backups" "${backup_file##*/}"; then
     warn "新备份已保存，但旧备份清理失败，请检查 backups 目录权限。"
   fi
 )
@@ -927,13 +948,14 @@ restore_service() (
   require_docker
   require_compose
   ensure_host_dependencies backup
-  local backup_path target_dir input_path archive_root previous_dir helper confirm_restore key_file='' crypto_helper decrypted_archive=''
+  local backup_path target_dir input_path previous_dir confirm_restore key_file='' encrypted=0
+  local MANAGEMENT_HELPERS_DIR helpers=(backup-archive.py)
+  TEMP_BUNDLE_ROOT='' decrypted_archive=''
   read -r -p "备份压缩包路径: " backup_path
   [[ -f "${backup_path}" ]] || die "未找到备份文件。"
   backup_path="$(readlink -f "${backup_path}")"
-  helper="$(management_helper backup-archive.py)"
   archive_root="$(mktemp -d)"
-  trap 'rm -rf -- "${archive_root}"; [[ -z "${decrypted_archive}" ]] || rm -f -- "${decrypted_archive}"' EXIT
+  trap 'cleanup_temp_bundle; rm -rf -- "${archive_root}"; [[ -z "${decrypted_archive}" ]] || rm -f -- "${decrypted_archive}"' EXIT
   info "正在校验备份和数据库，校验结束前不会停止现有服务。"
   if python3 - "${backup_path}" <<'PY'
 import sys
@@ -942,19 +964,23 @@ with open(sys.argv[1], 'rb') as stream:
     sys.exit(0 if stream.read(len(magic)) == magic else 1)
 PY
   then
+    encrypted=1
+    helpers+=(backup-crypto.cjs)
+  fi
+  prepare_management_helpers "$(get_workdir)" '' "${helpers[@]}"
+  if (( encrypted )); then
     key_file="$(dirname "$(dirname "${backup_path}")")/secrets/master.key"
     if [[ ! -f "${key_file}" ]]; then
       read -r -p "加密备份的原主密钥文件路径（secrets/master.key）: " key_file
     fi
     [[ -f "${key_file}" ]] || die "未找到原主密钥，未执行恢复。"
     key_file="$(readlink -f "${key_file}")"
-    crypto_helper="$(management_helper backup-crypto.cjs)"
     decrypted_archive="$(mktemp)"
-    run_backup_codec "${crypto_helper}" decrypt "${key_file}" < "${backup_path}" > "${decrypted_archive}" || die "备份解密失败，原部署未修改。"
-    python3 "${helper}" extract "${decrypted_archive}" "${archive_root}"
+    run_backup_codec "${MANAGEMENT_HELPERS_DIR}/backup-crypto.cjs" decrypt "${key_file}" < "${backup_path}" > "${decrypted_archive}" || die "备份解密失败，原部署未修改。"
+    python3 "${MANAGEMENT_HELPERS_DIR}/backup-archive.py" extract "${decrypted_archive}" "${archive_root}"
     rm -f -- "${decrypted_archive}"; decrypted_archive=''
   else
-    python3 "${helper}" extract "${backup_path}" "${archive_root}"
+    python3 "${MANAGEMENT_HELPERS_DIR}/backup-archive.py" extract "${backup_path}" "${archive_root}"
   fi
   read -r -p "恢复目标路径 [默认: ${DEFAULT_INSTALL_PATH}]: " input_path
   target_dir="${input_path:-$DEFAULT_INSTALL_PATH}"

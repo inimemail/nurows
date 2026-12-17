@@ -122,7 +122,7 @@ export default function OrchestrationWorkspace({ tab, state, stateReady = true, 
   useEffect(() => {
     if (!stateReady || historyClearing || active === 'dynamic') return;
     const stop = startPolling(async (signal) => {
-      if (bulkDeletingRef.current) return;
+      if (bulkDeletingRef.current || assetDeletingRef.current || poolCleaningRef.current || poolHealthBusy.current || poolStoppingRef.current.size) return;
       const mutationVersion = bulkMutationVersion.current;
       const orderVersion = orderChange.current.version;
       const data = await api(`/api/orchestration/status/${active}`, { signal });
@@ -393,6 +393,7 @@ export default function OrchestrationWorkspace({ tab, state, stateReady = true, 
   const confirmAssetDeletion = async () => {
     if (!assetDeletion || assetDeletingRef.current) return;
     assetDeletingRef.current = true;
+    bulkMutationVersion.current++;
     setAssetDeletion((current) => ({ ...current, busy: true }));
     try {
       const data = await api(`/api/orchestration/ip-assets/${encodeURIComponent(assetDeletion.id)}`, { method: 'DELETE' });
@@ -416,6 +417,7 @@ export default function OrchestrationWorkspace({ tab, state, stateReady = true, 
   const confirmPoolCleanup = async () => {
     if (!poolCleanup || poolCleaningRef.current) return;
     poolCleaningRef.current = true;
+    bulkMutationVersion.current++;
     setPoolCleanup((current) => ({ ...current, busy: true }));
     try {
       const data = await api(`/api/ip-pools/${encodeURIComponent(poolCleanup.id)}/delete-unused`, {
@@ -440,7 +442,10 @@ export default function OrchestrationWorkspace({ tab, state, stateReady = true, 
     if (!validPoolProbes(saved, state.probes)) { toast('请先编辑备用池，绑定支持池内 IPv4 / IPv6 网络的探针'); return; }
     const previous = saved.healthCheck || {};
     const probeIds = previous.probeIds?.filter(id => saved.probeIds.includes(id)) || [];
-    setPoolHealth({ id: saved.id, name: saved.name, assetIds: [...new Set(saved.assetIds || [])],
+    const assets = new Set((state.ipAssets || []).map(asset => asset.id));
+    const assetIds = [...new Set(saved.assetIds || [])].filter(id => assets.has(id));
+    if (!assetIds.length) { toast('本池没有可检测的 IP'); return; }
+    setPoolHealth({ id: saved.id, name: saved.name, assetIds,
       probeIds: probeIds.length ? probeIds : [...saved.probeIds],
       checkType: previous.checkType || 'ping', port: previous.port || 443, timeout: previous.timeout || 5,
       checkRounds: previous.checkRounds || 3, attemptsPerRound: previous.attemptsPerRound || 3,
@@ -451,10 +456,15 @@ export default function OrchestrationWorkspace({ tab, state, stateReady = true, 
     if (!poolHealth || poolHealthBusy.current) return;
     if (!validPoolHealthSettings(poolHealth, poolHealthProbes)) return;
     poolHealthBusy.current = true;
+    bulkMutationVersion.current++;
     setPoolHealth(current => ({ ...current, busy: true, error: '' }));
     try {
+      const members = new Set(state.ipPools?.find(item => item.id === poolHealth.id)?.assetIds || []);
+      const assets = new Set((state.ipAssets || []).map(asset => asset.id));
+      const assetIds = poolHealth.assetIds.filter(id => members.has(id) && assets.has(id));
+      if (!assetIds.length) throw new Error('本池已没有本次可检测的 IP，请关闭后重新选择');
       const data = await api(`/api/ip-pools/${encodeURIComponent(poolHealth.id)}/health-check`, {
-        method: 'POST', body: JSON.stringify({ ...poolHealth, confirm: 'check-and-delete-unreachable' })
+        method: 'POST', body: JSON.stringify({ ...poolHealth, assetIds, confirm: 'check-and-delete-unreachable' })
       });
       onState(data.state);
       setPoolHealth(null);
@@ -465,6 +475,7 @@ export default function OrchestrationWorkspace({ tab, state, stateReady = true, 
   const stopPoolHealth = async (pool) => {
     if (poolStoppingRef.current.has(pool.id)) return;
     poolStoppingRef.current.add(pool.id);
+    bulkMutationVersion.current++;
     setPoolStopping([...poolStoppingRef.current]);
     try {
       const data = await api(`/api/ip-pools/${encodeURIComponent(pool.id)}/health-check/stop`, {
@@ -810,12 +821,21 @@ function PoolHealthFields({ value, patch, probes }) {
 }
 
 function PoolHealthProgress({ job }) {
+  const [expiredJob, setExpiredJob] = useState(null);
   const active = job.status === 'running';
+  const expiresAt = Date.parse(job.finishedAt) + 30000;
+  useEffect(() => {
+    const remaining = expiresAt - Date.now();
+    if (active || !Number.isFinite(remaining) || remaining <= 0) return;
+    const timer = setTimeout(() => setExpiredJob(job.id), remaining);
+    return () => clearTimeout(timer);
+  }, [active, expiresAt, job.id]);
+  if (!active && (!Number.isFinite(expiresAt) || expiredJob === job.id || expiresAt <= Date.now())) return null;
   const label = ({ running: job.checkingCount ? '检测中' : '等待检测', completed: '检测完成', stopped: '已停止', interrupted: '检测中断' })[job.status] || job.status;
   return <div className="ops-pool-check-progress">
     <div><strong>{label}</strong><span>{job.completedCount} / {job.total}</span><time>{formatTime(job.finishedAt || job.startedAt)}</time></div>
     {active ? <progress value={job.completedCount} max={Math.max(1, job.total)} aria-label="备用池检测进度" /> : null}
-    <div className="ops-pool-check-counts"><span>正常 <b>{job.healthyCount}</b></span><span>删除 <b>{job.deletedCount}</b></span><span>跳过 <b>{job.skippedCount}</b></span><span>不确定 <b>{job.uncertainCount}</b></span><span>池内剩余 <b>{job.remainingCount}</b></span>{job.total > job.completedCount ? <span>未完成 <b>{job.total - job.completedCount}</b></span> : null}</div>
+    <div className="ops-pool-check-counts"><span>正常 <b>{job.healthyCount}</b></span><span>删除 <b>{job.deletedCount}</b></span>{job.skippedCount > 0 && <span title="IP 已占用、已停用、地址发生变化或正在其他池检测">跳过 <b>{job.skippedCount}</b></span>}<span>不确定 <b>{job.uncertainCount}</b></span><span>池内剩余 <b>{job.remainingCount}</b></span>{job.total > job.completedCount ? <span>未完成 <b>{job.total - job.completedCount}</b></span> : null}</div>
     {job.status === 'interrupted' ? <span className="ops-pool-check-message">{job.message}</span> : null}
   </div>;
 }

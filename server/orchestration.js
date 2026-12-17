@@ -18,7 +18,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { sanitizeDynamicGuard, dynamicProbeTargets, acceptDynamicReports } from './dynamic-guard.js';
 import { seedDnsGuardHealth, shareGuardHealthReports, validIpHealthEvidence } from './shared-ip-health.js';
 import { poolHealthSummary, poolHealthTargets, createPoolHealthCheck, finishPoolHealthCheck,
-  acceptPoolHealthReports, advancePoolHealthChecks, poolHealthSchedule, poolHealthTickNeeded } from './pool-health-check.js';
+  acceptPoolHealthReports, advancePoolHealthChecks, poolHealthSchedule, poolHealthTickNeeded, removePoolHealthCandidates } from './pool-health-check.js';
 
 const execFile = promisify(execFileCallback);
 
@@ -822,8 +822,14 @@ export function registerOrchestrationRoutes(app, deps) {
       if (key === 'ipPools') ignoredAssetCount = discardMissingPoolAssets(draft, req.body);
       updated = normalizeResource(key, req.body, item, deps);
       ensureResourceReferences(draft, key, updated, deps);
+      const members = key === 'ipPools' && item.healthCheck?.status === 'running' ? item.assetIds : null;
       Object.assign(item, updated, { id: item.id, createdAt: item.createdAt });
       if (key === 'ipPools') {
+        if (members) {
+          const current = new Set(item.assetIds);
+          const removed = new Set(members.filter(id => !current.has(id)));
+          if (removed.size) removePoolHealthCandidates(item, removed, poolHealthHooks(draft));
+        }
         delete item.sharingMode;
         delete item.shareLimit;
         delete item.leaseMinutes;
@@ -1593,11 +1599,13 @@ export function retryWaitingIpIncidents(deps, encryptionKey = null, initialState
     });
     state = deps.readState();
   }
+  let unavailable;
   const waiting = state.incidents.filter((item) => {
     const target = state.probeTargets.find((entry) => entry.id === item.targetId);
     const freshRecheck = targetCompletedCheckSince(target, state.probes || [], item.recheckRequestedAt);
     if (item.status === 'observing') return target?.health === 'down';
-    return item.status === 'waiting_for_ip' && target?.health === 'down' && freshRecheck && hasAvailableIpForIncident(item, state);
+    return item.status === 'waiting_for_ip' && target?.health === 'down' && freshRecheck
+      && hasAvailableIpForIncident(item, state, unavailable ??= unavailableIncidentAssetIds(state, deps));
   });
   for (const incident of waiting) runIncidentWorkflow(incident.id, deps, encryptionKey);
   return waiting.length;
@@ -1607,7 +1615,10 @@ export function requestWaitingIncidentRechecks(deps) {
   let requested = 0;
   deps.updateState((draft) => {
     const requestedAt = nowIso();
-    for (const incident of draft.incidents.filter((item) => item.status === 'waiting_for_ip' && hasAvailableIpForIncident(item, draft))) {
+    let unavailable;
+    for (const incident of draft.incidents) {
+      if (incident.status !== 'waiting_for_ip'
+        || !hasAvailableIpForIncident(incident, draft, unavailable ??= unavailableIncidentAssetIds(draft, deps))) continue;
       const target = draft.probeTargets.find((item) => item.id === incident.targetId && item.enabled !== false);
       if (!target) continue;
       target.checkNowAt = requestedAt;
@@ -2870,7 +2881,7 @@ async function commitDnsGuardCycle(guardId, cycleId, cycle, resultByAddress, dep
         removedAssets.push(asset);
         return false;
       });
-      for (const pool of draft.ipPools) pool.assetIds = (pool.assetIds || []).filter((assetId) => !removedIds.has(assetId));
+      unlinkPoolAssets(draft, removedIds);
     }
     for (const asset of removedAssets) {
       const candidate = [...unusableAssets, ...usedAssets].find((entry) => entry.assetId === asset.id);
@@ -3553,14 +3564,22 @@ function removeIpAssets(state, ids, cancelGuardCandidates = false) {
     }
   }
   state.ipAssets = state.ipAssets.filter((item) => !ids.has(item.id));
+  unlinkPoolAssets(state, ids);
+  state.ipLeases = (state.ipLeases || []).filter((lease) => !ids.has(lease.assetId));
+}
+
+function unlinkPoolAssets(state, ids) {
+  if (!ids.size) return;
+  const healthHooks = poolHealthHooks(state);
+  const now = Date.now();
+  const updatedAt = new Date(now).toISOString();
   for (const pool of state.ipPools) {
     const remaining = (pool.assetIds || []).filter((id) => !ids.has(id));
     if (remaining.length !== (pool.assetIds || []).length) {
-      pool.assetIds = remaining;
-      pool.updatedAt = nowIso();
+      Object.assign(pool, { assetIds: remaining, updatedAt });
+      removePoolHealthCandidates(pool, ids, healthHooks, now);
     }
   }
-  state.ipLeases = (state.ipLeases || []).filter((lease) => !ids.has(lease.assetId));
 }
 
 export function retireCloudPoolAddress(state, vm, protection, now = Date.now()) {
@@ -3592,10 +3611,7 @@ export function retireCloudPoolAddresses(state, instances, protection, now = Dat
     }
   }
   removeIpAssets(state, remove, true);
-  if (unlink.size) for (const pool of state.ipPools) {
-    const remaining = (pool.assetIds || []).filter(id => !unlink.has(id));
-    if (remaining.length !== (pool.assetIds || []).length) Object.assign(pool, { assetIds: remaining, updatedAt });
-  }
+  unlinkPoolAssets(state, unlink);
 }
 
 function deleteUnusedIpAsset(state, id, deps) {
@@ -3915,11 +3931,10 @@ function checkMarkerAtOrAfter(actual, required) {
   return actual === required;
 }
 
-function hasAvailableIpForIncident(incident, state) {
+function hasAvailableIpForIncident(incident, state, unavailable) {
   const policy = state.failoverPolicies.find((item) => item.id === incident?.policyId && item.enabled !== false);
   if (!policy?.poolIds?.length) return false;
   const assets = new Map(state.ipAssets.map((item) => [item.id, item]));
-  const unavailable = unavailableAssetIds(state);
   return policy.poolIds.some((poolId) => {
     const pool = state.ipPools.find((item) => item.id === poolId && item.enabled !== false);
     return Boolean(pool?.assetIds?.some((assetId) => {
@@ -3941,7 +3956,7 @@ function allocateIpsForIncident(incidentId, deps) {
     if (!incident || !policy) throw new Error('故障策略不存在');
     const alreadySelected = new Set();
     const assetsById = new Map(draft.ipAssets.map((item) => [item.id, item]));
-    const unavailable = unavailableAssetIds(draft);
+    const unavailable = unavailableIncidentAssetIds(draft, deps);
     const existingLeases = draft.ipLeases.filter((lease) => lease.incidentId === incidentId && ['locked', 'active'].includes(lease.status) && Date.parse(lease.expiresAt) > Date.now());
     for (const lease of existingLeases) {
       const asset = assetsById.get(lease.assetId);
@@ -3992,6 +4007,15 @@ function unavailableAssetIds(state) {
   return unavailable;
 }
 
+function unavailableIncidentAssetIds(state, deps) {
+  const protection = protectedIpAssets(state, deps);
+  const addresses = new Set([...protection.addresses].map(canonicalAssetAddress));
+  for (const asset of state.ipAssets) {
+    if (addresses.has(canonicalAssetAddress(asset.address))) protection.ids.add(asset.id);
+  }
+  return protection.ids;
+}
+
 async function checkReplacementIp(address, deps) {
   if (deps.checkIp) {
     try {
@@ -4021,7 +4045,7 @@ function discardUnusableIncidentIps(state, incidentId, unusable, reason = '备�
   const leaseIds = new Set(unusable.map((item) => item.leaseId).filter(Boolean));
   if (!assetIds.size) return;
   state.ipAssets = state.ipAssets.filter((asset) => !assetIds.has(asset.id));
-  for (const pool of state.ipPools) pool.assetIds = (pool.assetIds || []).filter((assetId) => !assetIds.has(assetId));
+  unlinkPoolAssets(state, assetIds);
   state.ipLeases = state.ipLeases.filter((lease) => !leaseIds.has(lease.id));
   const incident = state.incidents.find((item) => item.id === incidentId);
   if (incident) {
@@ -4037,9 +4061,7 @@ export function consumeIncidentIpAssets(state, incidentId) {
   const assetIds = new Set(incidentLeases.map((lease) => lease.assetId).filter(Boolean));
   const addresses = state.ipAssets.filter((asset) => assetIds.has(asset.id)).map((asset) => asset.address);
   state.ipAssets = state.ipAssets.filter((asset) => !assetIds.has(asset.id));
-  for (const pool of state.ipPools) {
-    pool.assetIds = (pool.assetIds || []).filter((assetId) => !assetIds.has(assetId));
-  }
+  unlinkPoolAssets(state, assetIds);
   state.ipLeases = state.ipLeases.filter((lease) => lease.incidentId !== incidentId && !assetIds.has(lease.assetId));
   return { assetIds: [...assetIds], addresses };
 }

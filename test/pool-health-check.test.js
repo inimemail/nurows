@@ -205,7 +205,6 @@ test('occupation, removal, disabled status and address changes during checking a
     state => state.ipLeases.push({ assetId: 'a0', status: 'locked' }),
     state => state.dnsGuards.push({ currentValues: ['8.8.0.0'] }),
     state => state.dnsGuards.push({ cycle: { candidateAssets: [{ assetId: 'a0' }] } }),
-    state => { state.ipPools[0].assetIds = []; },
     state => { state.ipAssets[0].address = '1.1.1.1'; },
     state => { state.ipAssets[0].enabled = false; }
   ]) {
@@ -235,15 +234,43 @@ test('automatic health cleanup still protects live automation hosts before final
   assert.equal(h.job().deletedCount, 0);
 });
 
-test('snapshot excludes later additions and initially skips occupied/private/disabled assets', async () => {
+test('snapshot excludes missing IDs and skips only existing occupied, private or disabled members', async () => {
   const h = harness(5);
   h.state().ipLeases.push({ assetId: 'a0', status: 'active' });
   h.state().ipAssets[1].address = '127.0.0.1';
   h.state().ipAssets[2].enabled = false;
   await h.start({ assetIds: ['a0', 'a1', 'a2', 'a3', 'missing'] });
   assert.equal(h.job().checks.length, 1);
-  assert.equal(h.job().skippedCount, 4);
+  assert.equal(h.job().total, 4);
+  assert.equal(h.job().skippedCount, 3);
   assert.equal(h.job().checks[0].assetId, 'a3');
+});
+
+test('manual deletion or removal drops both running and queued entries without counting a skip', async () => {
+  for (const operation of ['delete', 'unlink', 'concurrent']) {
+    const h = harness(3);
+    await h.start({ maxParallel: 1 });
+    const check = h.job().checks[0];
+    const oldReport = h.evidence(check, true);
+    if (operation === 'delete') {
+      await h.request('delete', '/api/orchestration/:resource/:id', {}, { resource: 'ip-assets', id: 'a0' });
+      await h.request('post', '/api/orchestration/:resource/delete-all', { confirm: 'delete-records', ids: ['a1'] }, { resource: 'ip-assets' });
+    } else if (operation === 'unlink') {
+      await h.request('put', '/api/orchestration/:resource/:id', { name: 'edited', assetIds: ['a2'] }, { resource: 'ip-pools', id: 'pool' });
+    } else {
+      h.state().ipPools[0].assetIds = ['a2'];
+    }
+    if (operation !== 'concurrent') assert.equal((await h.config()).targets.some(target => target.id === check.id), false);
+    await h.report('p1', [oldReport]);
+    processPoolHealthChecks(h.deps);
+    assert.equal(h.job().total, 1);
+    assert.equal(h.job().skippedCount, 0);
+    assert.equal(h.job().healthyCount, 0);
+    assert.deepEqual(h.job().checks.map(item => item.assetId), ['a2']);
+    await h.report('p1', [h.evidence(h.job().checks[0], true)]);
+    assert.equal(h.job().status, 'completed');
+    assert.equal(h.job().completedCount, 1);
+  }
 });
 
 test('stop, restart, offline probes and deadlines end jobs without accepting old reports or deleting unresolved IPs', async () => {

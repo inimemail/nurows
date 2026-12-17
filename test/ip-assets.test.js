@@ -64,6 +64,26 @@ test('failover reports the exact failed stage and a transient DNS read never rer
   }
 });
 
+test('failover leaves referenced and running automation addresses in the pool and allocates an idle one', async () => {
+  const state = {
+    incidents: [{ id: 'incident', targetId: 'target-1', policyId: 'policy', status: 'queued', dnsChangeIds: [], leaseIds: [] }],
+    failoverPolicies: [{ id: 'policy', poolIds: ['pool'] }], probes: [{ id: 'probe-1' }], probeTargets: [failedTarget()],
+    ipPools: [{ id: 'pool', assetIds: ['dns', 'job', 'idle'] }],
+    ipAssets: [{ id: 'dns', address: '198.51.100.1' }, { id: 'job', address: '198.51.100.2' }, { id: 'idle', address: '198.51.100.3' }],
+    dnsBindings: [{ id: 'existing', currentValues: ['198.51.100.1'] }], ipLeases: [], ipUsageRecords: [], auditLogs: [], dnsChanges: []
+  };
+  const checks = [];
+  const deps = {
+    readState: () => state, updateState: fn => fn(state),
+    runningAutomationIpUses: () => [{ address: '198.51.100.2', name: 'running' }],
+    checkIp: async address => { checks.push(address); return { ok: true }; }
+  };
+  await runIncidentWorkflow('incident', deps);
+  assert.deepEqual(checks, ['198.51.100.3']);
+  assert.deepEqual(state.ipPools[0].assetIds, ['dns', 'job']);
+  assert.equal(state.incidents[0].status, 'succeeded');
+});
+
 test('parses IPv4 and IPv6 batches and removes duplicates', () => {
   assert.deepEqual(parseIpBatch('1.1.1.1\n2001:db8::1, 1.1.1.1'), ['1.1.1.1', '2001:db8::1']);
 });
@@ -105,7 +125,7 @@ test('consumes allocated assets only after a successful incident', () => {
   const result = consumeIncidentIpAssets(state, 'incident-1');
   assert.deepEqual(result.addresses, ['1.1.1.1']);
   assert.deepEqual(state.ipAssets.map((item) => item.id), ['a2', 'a3']);
-  assert.deepEqual(state.ipPools, [
+  assert.deepEqual(state.ipPools.map(({ id, assetIds }) => ({ id, assetIds })), [
     { id: 'p1', assetIds: ['a2'] },
     { id: 'p2', assetIds: ['a3'] }
   ]);

@@ -272,6 +272,74 @@ test('two primary accounts each keep four instances even when one account alread
   assert.equal(f.vms().filter(vm => vm.accountId === f.account.id).length, 8);
 });
 
+test('maintaining four primary accounts promotes two backups in order and keeps each promoted account’s target and pool', async t => {
+  const f = fixture(t);
+  const [profile] = f.rule.profiles;
+  const add = (name, role, region, provider = 'linode') => {
+    const account = f.cloud.saveAccount({ provider, name, credentials: { token: name }, maxInstances: 5 });
+    return { ...profile, accountId: account.id, role, regions: [region],
+      spec: provider === 'digitalocean' ? { size: 's-1vcpu-1gb', image: 'debian-12-x64' } : profile.spec };
+  };
+  f.state.ipPools.push({ id: 'regional', name: '区域池', assetIds: [], probeIds: ['p1'] });
+  const primary = [{ ...profile, role: 'primary' }, add('primary-b', 'primary', 'br-gru'),
+    add('primary-c', 'primary', 'us-ord'), add('primary-d', 'primary', 'us-east')];
+  const skipped = add('backup-offline', 'backup', 'au-syd');
+  const first = add('backup-first', 'backup', 'nl-ams', 'digitalocean');
+  first.regionPoolOverrides = { 'nl-ams': 'regional' };
+  const second = add('backup-second', 'backup', 'gb-lon');
+  const third = add('backup-third', 'backup', 'ca-central');
+  f.cloud.saveRule({ ...f.rule, target: 2, primaryAccountTarget: '4', parallel: '', profiles: [...primary, skipped, first, second, third] }, f.rule.id);
+  f.enable();
+  const setAccount = (item, patch) => {
+    const account = f.cloud.store.get('accounts', item.accountId);
+    f.cloud.store.save('accounts', { ...account, ...patch, due: f.deps.now() + 600000 });
+  };
+  await f.advance();
+  for (const item of primary.slice(0, 2)) setAccount(item, { phase: 'bad_credentials' });
+  setAccount(skipped, { phase: 'api_unavailable' });
+  const staleEditor = f.cloud.rule(f.rule.id);
+  await f.advance(11000);
+  const current = f.cloud.rule(f.rule.id);
+  const active = current.profiles.filter(item => item.role === 'primary');
+  assert.deepEqual(active.map(item => item.accountId), [...primary.slice(2), first, second].map(item => item.accountId));
+  assert.equal(f.cloud.preview(f.rule.id).target, 8);
+  assert.equal(f.cloud.list('rules', { summary: '1' }).items[0].primaryAccountShortage, 0);
+  assert.equal(f.vms().find(vm => vm.accountId === first.accountId).poolId, 'regional');
+  assert.equal(f.vms().find(vm => vm.accountId === second.accountId).region, 'gb-lon');
+  assert.ok(f.vms().some(vm => vm.accountId === primary[0].accountId && vm.remoteId));
+  assert.ok(!f.actions.some(([kind]) => kind === 'delete'));
+  assert.throws(() => f.cloud.saveRule(staleEditor, staleEditor.id), /重新打开编辑/);
+  setAccount(primary[0], { phase: 'online' });
+  const restarted = createCloudService(f.deps);
+  f.moveClock(11000);
+  await restarted.tick();
+  assert.deepEqual(restarted.rule(f.rule.id).profiles.filter(item => item.role === 'primary'), active);
+  assert.equal(f.notices.filter(item => item.message.includes('已晋升首选账号')).length, 1);
+});
+
+test('transient primary errors retain the slot, while removal exposes a fixed target when backups run out', async t => {
+  const f = fixture(t);
+  const [profile] = f.rule.profiles;
+  const backup = f.cloud.saveAccount({ provider: 'linode', name: '备用', credentials: { token: 'backup-target' } });
+  const saved = f.cloud.saveRule({ ...f.rule, primaryAccountTarget: 2, target: 3, parallel: '',
+    profiles: [{ ...profile, role: 'primary' }, { ...profile, accountId: backup.id, role: 'backup' }] }, f.rule.id);
+  assert.equal(f.cloud.preview(saved.id).target, 6);
+  assert.throws(() => f.cloud.saveRule({ ...saved, primaryAccountTarget: true }, saved.id), /整数/);
+  f.enable(); await f.advance();
+  const account = f.cloud.store.get('accounts', f.account.id);
+  f.cloud.store.save('accounts', { ...account, phase: 'limited', due: f.deps.now() + 600000 });
+  await f.advance(11000);
+  assert.equal(f.cloud.rule(saved.id).profiles.find(item => item.accountId === f.account.id).role, 'primary');
+  f.cloud.removeAccount(f.account.id);
+  await f.advance();
+  const plan = f.cloud.preview(saved.id);
+  assert.equal(plan.primaryCount, 1);
+  assert.equal(plan.primaryAccountShortage, 1);
+  assert.equal(plan.target, 6);
+  const current = f.cloud.rule(saved.id);
+  assert.equal(f.cloud.saveRule({ ...current, primaryAccountTarget: '' }, saved.id).primaryAccountTarget, null);
+});
+
 test('backup orders fill only the unavailable primary share while another primary can still create', async t => {
   const f = fixture(t);
   const ready = f.cloud.saveAccount({ provider: 'linode', name: '可用首选', credentials: { token: 'ready-primary' } });
@@ -2356,7 +2424,7 @@ test('four accounts fill a shared four-instance target', async t => {
   assert.equal(f.actions.filter(([kind]) => kind === 'create').length, 4);
 });
 
-test('the machine-count rules list reads only pools and probes, while inventory rules still check address availability', t => {
+test('the machine-count list reads pool membership and assets without DNS reads until needed', t => {
   const f = fixture(t);
   f.state.ipAssets.push({ id: 'stock', address: '178.128.12.100', health: 'healthy' });
   f.state.ipPools[0].assetIds.push('stock');
@@ -2368,11 +2436,76 @@ test('the machine-count rules list reads only pools and probes, while inventory 
   };
   const summary = () => f.cloud.list('rules', { summary: '1' }).items[0].plan;
   assert.equal(summary().available, 0);
-  assert.deepEqual(reads, [['ipPools', 'probes']]);
+  assert.deepEqual(reads, [['ipPools', 'probes', 'ipAssets']]);
   f.cloud.saveRule({ ...f.rule, targetMode: 'inventory' }, f.rule.id);
   reads.length = 0;
   assert.equal(summary().available, 1);
   assert.ok(reads[0].includes('ipAssets') && reads[0].includes('dnsBindings'));
+});
+
+test('manually deleted pool assets immediately stop counting in the machine preview and stay removed', async t => {
+  const f = fixture(t);
+  f.enable(); await f.beginVerification(); f.reports(true); await f.advance();
+  const [vm] = f.vms();
+  assert.equal(f.cloud.preview(f.rule.id).available, 1);
+  f.state.ipPools[0].assetIds = [];
+  f.state.ipAssets = [];
+  assert.equal(f.cloud.preview(f.rule.id).available, 0);
+  assert.equal(f.cloud.list('rules', { summary: '1' }).items[0].plan.available, 0);
+  await f.advance(61000);
+  assert.equal(f.cloud.inspect(vm.id).phase, 'held');
+  assert.deepEqual(f.state.ipAssets, []);
+});
+
+test('an IPv6 DNS reference does not prevent publication of the verified IPv4', async t => {
+  const f = fixture(t);
+  f.enable(); await f.beginVerification();
+  const [vm] = f.vms();
+  f.state.dnsBindings.push({ id: 'v6', currentValues: [vm.addresses.find(address => address.includes(':'))] });
+  f.reports(true); await f.advance();
+  assert.equal(f.cloud.inspect(vm.id).phase, 'ready');
+  assert.deepEqual(f.state.ipAssets.map(asset => asset.address), [vm.addresses[0]]);
+});
+
+test('a removed destination pool cannot borrow the default pool probes or publish an IP', async t => {
+  const f = fixture(t);
+  f.state.ipPools.push({ id: 'regional', name: '区域池', assetIds: [], probeIds: ['p1'] });
+  const [profile] = f.rule.profiles;
+  f.cloud.saveRule({ ...f.rule, profiles: [{ ...profile, regionPoolOverrides: { [profile.regions[0]]: 'regional' } }] }, f.rule.id);
+  f.enable(); await f.beginVerification();
+  const [vm] = f.vms();
+  f.state.ipPools.pop();
+  f.reports(true); await f.advance();
+  assert.equal(f.cloud.inspect(vm.id).phase, 'verifying');
+  assert.match(f.cloud.inspect(vm.id).message, /目标备用池已删除/);
+  assert.deepEqual(f.cloud.targets('p1'), []);
+  assert.deepEqual(f.state.ipAssets, []);
+});
+
+test('initialization timeouts keep the VM out of inventory until an explicit retry passes', async t => {
+  const f = fixture(t);
+  const initialize = f.deps.initialize;
+  f.deps.initialize = async () => { throw new Error('自动化任务等待超时（1800 秒）'); };
+  f.state.automationTasks.push({ id: 'init' });
+  f.cloud.saveRule({ ...f.rule, taskId: 'init' }, f.rule.id);
+  f.enable(); await f.beginVerification(); f.reports(true); await f.advance();
+  const [vm] = f.vms();
+  const held = f.cloud.inspect(vm.id);
+  assert.equal(held.phase, 'held');
+  assert.match(held.message, /未入池.*等待超时/);
+  assert.equal(held.canRetryInitialization, true);
+  assert.equal(f.cloud.preview(f.rule.id).pending, 0);
+  assert.match(f.cloud.preview(f.rule.id).reason, /初始化待处理/);
+  assert.throws(() => f.cloud.manage(vm.id, 'release'), /重试初始化/);
+  await f.advance(30000);
+  assert.deepEqual(f.actions.map(([kind]) => kind), ['create']);
+  f.deps.initialize = initialize;
+  f.cloud.manage(vm.id, 'retry-initialization');
+  await f.advance(); f.reports(true); await f.advance();
+  assert.deepEqual(f.state.ipAssets, []);
+  await f.advance(); f.reports(true); await f.advance();
+  assert.equal(f.cloud.inspect(vm.id).phase, 'ready');
+  assert.equal(f.cloud.preview(f.rule.id).available, 1);
 });
 
 test('the monthly estimate blocks creation until the running rule budget is updated', async t => {

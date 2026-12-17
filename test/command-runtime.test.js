@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import test from 'node:test';
 import { hasExactPerServerInputs } from '../shared/command-input.js';
 import { commandJobDelta, mergeCommandDelta, workspaceResultPreviews, COMMAND_HISTORY_LIMIT } from '../shared/command-output.js';
@@ -22,6 +23,24 @@ function harness(names, globals = {}, setup = '') {
   vm.runInContext(`${setup}\n${names.map(functionSource).join('\n')}`, context);
   return context;
 }
+
+test('an SSH command cancelled during proxy connection never connects when the socket arrives', async () => {
+  let connects = 0, closed = 0, resolveProxy;
+  const proxySocket = new Promise(resolve => { resolveProxy = resolve; });
+  const ctx = harness(['startInteractiveCommandSession'], {
+    SSHClient: class extends EventEmitter { connect() { connects++; } },
+    getStoredSecretValue: () => '', buildConnectOptions: () => ({ readyTimeout: 60000 }),
+    createProxySocket: () => proxySocket
+  });
+  const job = { type: 'automation', sessions: new Map(), pendingClients: new Map() };
+  const result = { serverId: 'server' };
+  ctx.startInteractiveCommandSession(job, result, { proxyId: 'proxy' }, [{ id: 'proxy' }]);
+  job.cancelled = true;
+  resolveProxy({ destroy() { closed++; } });
+  await proxySocket;
+  assert.equal(connects, 0);
+  assert.equal(closed, 1);
+});
 
 test('repeated authenticated input requests do not reload storage or migrate every password', () => {
   const key = Buffer.alloc(32, 7);

@@ -66,10 +66,23 @@ export function createPoolHealthCheck(pool, input, state, actor, now = Date.now(
     checkType: input.checkType === 'tcp' ? 'tcp' : 'ping', port: integer('port', 443, 1, 65535),
     timeout: integer('timeout', 5, 1, 30), checkRounds: integer('checkRounds', 3, 1, 10),
     attemptsPerRound: integer('attemptsPerRound', 3, 1, 10), maxParallel: integer('maxParallel', 50, 1, 100), probeIds,
-    total: requested.length, healthyCount: 0, deletedCount: 0, skippedCount: requested.length - queue.length,
-    uncertainCount: 0, completedCount: requested.length - queue.length, remainingCount: members.size,
+    total: queue.length, healthyCount: 0, deletedCount: 0, skippedCount: 0,
+    uncertainCount: 0, completedCount: 0, remainingCount: members.size,
     queue, cursor: 0, checks: []
   };
+}
+
+export function removePoolHealthCandidates(pool, removed, hooks, now = Date.now()) {
+  const job = pool.healthCheck;
+  if (!running(pool)) return;
+  const queue = job.queue.slice(job.cursor).filter(candidate => !removed.has(candidate.assetId));
+  const checks = job.checks.filter(candidate => !removed.has(candidate.assetId));
+  const removedCount = job.queue.length - job.cursor - queue.length + job.checks.length - checks.length;
+  job.total -= removedCount;
+  job.remainingCount = pool.assetIds?.length || 0;
+  if (!removedCount) return;
+  Object.assign(job, { queue, cursor: 0, checks });
+  if (job.completedCount === job.total) finishPoolHealthCheck(pool, 'completed', '检测完成', hooks, now);
 }
 
 export function finishPoolHealthCheck(pool, status, message, hooks, now = Date.now()) {
@@ -128,10 +141,11 @@ export function advancePoolHealthChecks(state, hooks, now = Date.now()) {
     ...[...protectedAssets.ids].map(id => assets.get(id)?.address)].filter(Boolean).map(canonicalAddress));
   const probes = new Map(state.probes.map(probe => [probe.id, probe]));
   const deleted = new Set();
-  const eligible = (candidate, members) => {
+  const present = (candidate, members) => members.has(candidate.assetId) && assets.has(candidate.assetId) && !deleted.has(candidate.assetId);
+  const eligible = (candidate) => {
     const asset = assets.get(candidate.assetId);
-    return asset && asset.address === candidate.address && asset.enabled !== false && members.has(asset.id)
-      && !deleted.has(asset.id) && !protectedAssets.ids.has(asset.id) && !protectedAddresses.has(canonicalAddress(asset.address))
+    return asset.address === candidate.address && asset.enabled !== false
+      && !protectedAssets.ids.has(asset.id) && !protectedAddresses.has(canonicalAddress(asset.address))
       && net.isIP(asset.address) && hooks.allowed(asset.address);
   };
   for (const pool of pools) {
@@ -140,8 +154,12 @@ export function advancePoolHealthChecks(state, hooks, now = Date.now()) {
     const members = new Set(pool.assetIds || []);
     const pending = [];
     for (const check of job.checks) {
+      if (!present(check, members)) {
+        job.total--;
+        continue;
+      }
       const observations = job.probeIds.map(id => check.observations[id]);
-      let result = !eligible(check, members) ? 'skipped' : observations.includes('healthy') ? 'healthy'
+      const result = !eligible(check) ? 'skipped' : observations.includes('healthy') ? 'healthy'
         : observations.every(Boolean) && allOnline ? observations.every(value => value === 'failed') ? 'deleted' : 'uncertain' : '';
       if (!result) { pending.push(check); continue; }
       if (result === 'deleted') deleted.add(check.assetId);
@@ -181,7 +199,11 @@ export function advancePoolHealthChecks(state, hooks, now = Date.now()) {
     const members = membersByPool.get(pool.id);
     while (job.cursor < job.queue.length) {
       const candidate = job.queue[job.cursor++];
-      if (!eligible(candidate, members) || checkingIds.has(candidate.assetId)) { job.skippedCount++; job.completedCount++; continue; }
+      if (!present(candidate, members)) {
+        job.total--;
+        continue;
+      }
+      if (!eligible(candidate) || checkingIds.has(candidate.assetId)) { job.skippedCount++; job.completedCount++; continue; }
       job.checks.push({ ...candidate, id: randomUUID(), observations: {},
         deadline: now + Math.max(60000, (job.checkRounds * job.timeout + job.checkRounds - 1 + 30) * 1000) });
       available--;

@@ -44,7 +44,7 @@ const EMPTY = { accounts: [], pools: [], probes: [], bots: [], tasks: [], rules:
 const newAccount = provider => ({ name: '', provider: provider || 'linode', region: '', proxyId: '', maxInstances: 6, enabled: true, credentials: {}, botIds: [] });
 const newSpec = () => ({ size: '', image: '', network: '', firewall: '', keyName: '', sshKey: '', username: '', ipv6: false, password: '' });
 const newProfile = (accountId, role = 'primary') => ({ accountId, role, regions: [], regionPoolMode: 'custom', regionPoolOverrides: {}, spec: newSpec() });
-const newRule = () => ({ name: '', poolId: '', family: 4, port: 22, interval: DEFAULT_CLOUD_CHECK_INTERVAL, parallel: '', dailyLimit: '', rotationLimit: 1,
+const newRule = () => ({ name: '', poolId: '', family: 4, port: 22, interval: DEFAULT_CLOUD_CHECK_INTERVAL, parallel: '', primaryAccountTarget: '', dailyLimit: '', rotationLimit: 1,
   targetMode: 'instances', checkType: 'ping', timeout: 5, checkRounds: 3, attemptsPerRound: 3, failuresRequired: 2,
   repair: 'rotate', taskId: '', profiles: [], probeIds: [], botIds: [] });
 const editRule = item => ({ ...item, targetMode: item.targetMode ?? 'inventory', checkType: item.checkType ?? 'tcp',
@@ -382,11 +382,13 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
   }
   function manage(row, action, ruleId) {
     const label = { hold: '禁止自动回收', release: '解除保留', detach: '移出托管', adopt: '纳入补机规则', cancel: '取消排队创建',
+      'retry-initialization': '重试初始化',
       'allow-reclaim': '允许自动退还和销毁', 'disallow-reclaim': '取消自动退还授权' }[action];
     ask(label, <><p>{row.name} · {row.addresses.join(' / ')}</p>
+      {action === 'retry-initialization' && <p>确认后会重新验收 IP，并再次执行规则的初始化任务。上次执行可能已完成部分命令。</p>}
       {action === 'allow-reclaim' && <p>实例今后确认故障时，补机规则可以退还并彻底销毁这台预付费实例，再按缺口补机。</p>}</>, async () => {
       await request('/instances/' + row.id + '/manage', 'POST', { action, ruleId, confirm: true });
-      setDetails(null); toast('已更新托管设置');
+      setDetails(null); toast(action === 'retry-initialization' ? '已安排重新验收' : '已更新托管设置');
     }, action === 'allow-reclaim');
   }
   const closeEditor = () => { if (!busy) { dialogRequest.current?.abort(); setEditor(null); } };
@@ -470,7 +472,8 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
               <div className="cloud-rule-meta">
                 <span className="cloud-rule-pool"><Database size={13} aria-hidden="true" />{item.plan.poolName || '备用池不可用'}</span>
                 <span className="cloud-rule-family">IPv{item.family}</span>
-                <span>{item.primaryCount === undefined ? item.accountCount + ' 个账号' : '首选 ' + item.primaryCount + ' · 备用 ' + item.backupCount}</span>
+                <span>{item.primaryCount === undefined ? item.accountCount + ' 个账号' : '首选 ' + item.primaryCount
+                  + (item.primaryAccountTarget ? '/' + item.primaryAccountTarget : '') + ' · 备用 ' + item.backupCount}</span>
                 {item.regionSummary?.length > 0 && <details className="cloud-rule-region-details">
                   <summary title={item.regionSummary.map(region => `${region.accountName} · ${region.primary} · ${region.backup}`).join('\n')}>区域配置 · {item.accountCount} 账号</summary>
                   <div className="cloud-rule-region-popover">{item.regionSummary.map((region, index) => <span key={`${region.accountName}-${index}`}>
@@ -480,6 +483,8 @@ export default function CloudWorkspace({ api, toast, Dialog, cache, username, se
               </div>
               {item.plan.reason ? <small className="cloud-rule-reason"><CircleAlert size={13} aria-hidden="true" />{item.plan.reason}</small>
                 : item.message && <small>{item.message}</small>}
+              {item.primaryAccountShortage > 0 && !item.plan.reason?.includes('补齐首选组')
+                && <small className="cloud-rule-reason">首选账号缺 {item.primaryAccountShortage} 个</small>}
             </div> : <div><strong>{rowName}</strong><span>{secondary}</span>
               {section === 'instances' && <small>{item.addresses.join(' / ') || (item.checkingCreation ? '核对创建结果' : item.status === 'running' || item.operationPending ? '无公网地址' : '等待公网地址')} {item.held ? '· 已保留' : item.ruleId ? '· 自动托管' : item.managed ? '· 手动创建' : '· 云端同步'}
                 {item.addressInUse && ' · 公网 IP 已占用'}</small>}
@@ -619,7 +624,7 @@ function InstanceCheckStatus({ instance }) {
     return <RowResult label={`探针 ${healthReports}/${healthProbes}`} detail={message} icon={Activity} />;
   }
   if (['ready', 'in_service'].includes(phase) && message?.includes('验收通过')) {
-    return <RowResult label="验收通过" detail={message} icon={Check} tone="good" />;
+    return <RowResult label={phase === 'ready' ? '已入池' : '在用 · 验收通过'} detail={message} icon={Check} tone="good" />;
   }
   return <RowResult label={message} detail={message} compact />;
 }
@@ -661,13 +666,15 @@ function InstanceDetails({ instance, api, busy, onCopy, onAction, onManage, onCr
     <section className="cloud-section">
       <h3>补机托管</h3>
       <p>{ruleStatus}</p>
+      {instance.targetPoolName && <p>目标备用池 · {instance.targetPoolName}</p>}
       {instance.message && <p>{instance.message}</p>}
       {adoptRules.length > 1 && <Select label="选择补机规则" hideLabel placeholder="选择补机规则" items={adoptRules.map(rule => ({ ...rule, detail: 'IPv' + rule.family }))}
         value="" onChange={ruleId => onManage('adopt', ruleId)} />}
       <div className="cloud-actions">
         {adoptRules.length === 1 && <button type="button" className="ghost" disabled={busy} onClick={() => onManage('adopt', adoptRules[0].id)}>纳入 {adoptRules[0].name}</button>}
         {instance.canCancel && <button type="button" className="ghost" disabled={busy} onClick={() => onManage('cancel')}>取消排队创建</button>}
-        {instance.remoteId && <button type="button" className="ghost" disabled={busy || canRelease && protectedAddress} onClick={() => onManage(canRelease ? 'release' : 'hold')}>{canRelease ? '解除保留' : '禁止自动回收'}</button>}
+        {instance.canRetryInitialization ? <button type="button" className="ghost" disabled={busy} onClick={() => onManage('retry-initialization')}>重试初始化</button>
+          : instance.remoteId && <button type="button" className="ghost" disabled={busy || canRelease && protectedAddress} onClick={() => onManage(canRelease ? 'release' : 'hold')}>{canRelease ? '解除保留' : '禁止自动回收'}</button>}
         {(instance.managed || instance.ruleId) && instance.remoteId && !instance.cloudCreatePending && <button type="button" className="ghost" disabled={busy} onClick={() => onManage('detach')}>移出托管</button>}
         {instance.provider === 'tencent' && instance.ruleId && instance.remoteId && !instance.createdByRule && <button type="button" className="ghost"
           disabled={busy || instance.operationPending} onClick={() => onManage(instance.autoReclaimAllowed ? 'disallow-reclaim' : 'allow-reclaim')}>
@@ -731,7 +738,8 @@ function Plan({ plan, name, api }) {
       </dl>
       <progress aria-label="备用库存进度" max={Math.max(1, plan.target)} value={Math.min(plan.available, plan.target)} />
       <div className="cloud-plan-meta"><span>{plan.probes.length} 个验收探针</span><span>今日已排队 {plan.attempts} 台</span>
-        {plan.perAccountTarget && <span>每个首选账号 {plan.perAccountTarget} 台 × {plan.primaryCount} 个</span>}
+        {plan.perAccountTarget && <span>每个首选账号 {plan.perAccountTarget} 台 × {plan.primaryAccountTarget || plan.primaryCount} 个</span>}
+        {plan.primaryAccountTarget && <span>首选账号 {plan.primaryCount}/{plan.primaryAccountTarget}</span>}
         {plan.parallel && <span>并行上限 {plan.parallel} 台</span>}
         {plan.monthlyBudget > 0 && <span>估算月费 ${plan.reservedMonthly.toFixed(2)} / ${plan.monthlyBudget.toFixed(2)} USD</span>}</div>
     </section>
@@ -1091,7 +1099,9 @@ function RuleForm({ value, patch, choices, api, validationTarget }) {
   const pool = choices.pools.find(item => item.id === value.poolId);
   const defaultTarget = value.targetMode === 'instances' && primaryProvider === 'linode' ? DEFAULT_LINODE_RULE_TARGET : '';
   const primaryCount = configuredAccounts.filter(profile => profile.role === 'primary').length;
-  const perAccount = value.targetMode !== 'inventory' && primaryCount > 0;
+  const primaryAccountTarget = Number(value.primaryAccountTarget) || 0;
+  const targetAccountCount = primaryAccountTarget || primaryCount;
+  const perAccount = value.targetMode !== 'inventory' && targetAccountCount > 0;
   const perAccountTarget = Number(value.target ?? defaultTarget);
   const ping = value.checkType === 'ping';
   const canRotate = Number(value.family) === 4 && value.profiles.some(profile => CLOUD_NETWORK[choices.accounts.find(account => account.id === profile.accountId)?.provider]?.rotation);
@@ -1162,7 +1172,7 @@ function RuleForm({ value, patch, choices, api, validationTarget }) {
           <Input label={value.targetMode === 'inventory' ? '目标可分配 IP 总数' : perAccount ? '每个首选账号的目标台数' : '规则目标可用实例数'}
             required type="number" min={1} max={MAX_CLOUD_RULE_TARGET} value={value.target ?? defaultTarget} onChange={target => patch({ target })} />
           {perAccount && Number.isInteger(perAccountTarget) && perAccountTarget > 0 && <small className="cloud-rule-total" aria-live="polite">
-            {primaryCount} 个首选账号 × {perAccountTarget} 台 = 共 {primaryCount * perAccountTarget} 台
+            {targetAccountCount} 个首选账号 × {perAccountTarget} 台 = 共 {targetAccountCount * perAccountTarget} 台
           </small>}
         </div>
         <Select label="通过检测后加入" required placeholder="请选择备用 IP 池" value={value.poolId} items={poolOptions} onChange={poolId => patch({ poolId, probeIds: [] })} />
@@ -1172,10 +1182,16 @@ function RuleForm({ value, patch, choices, api, validationTarget }) {
     </section>
     <section className="cloud-section" ref={accountSection}>
       <h3>参与补机的云账号</h3>
-      <p>{perAccount ? '首选账号各自补足目标台数。某个首选账号无法继续创建时，备用组可以补它的缺口。'
-        : '账号按规则的总目标补机，备用组按实际缺口接手。'}</p>
-      <Input label="同时补机上限" min={1} max={MAX_CLOUD_RULE_PARALLEL} type="number" value={value.parallel}
-        placeholder={'自动 · 最多 ' + MAX_CLOUD_RULE_PARALLEL + ' 台'} onChange={parallel => patch({ parallel })} />
+      <div className="cloud-form-grid">
+        <Input label="保持首选账号数" min={1} max={MAX_CLOUD_RULE_ACCOUNTS} type="number" value={value.primaryAccountTarget}
+          placeholder="留空沿用手动分组" onChange={primaryAccountTarget => patch({ primaryAccountTarget })} />
+        <Input label="同时补机上限" min={1} max={MAX_CLOUD_RULE_PARALLEL} type="number" value={value.parallel}
+          placeholder={'自动 · 最多 ' + MAX_CLOUD_RULE_PARALLEL + ' 台'} onChange={parallel => patch({ parallel })} />
+      </div>
+      <p>{primaryAccountTarget ? '首选账号失效或停用后，按备用组顺序补齐。原账号恢复后留在备用组。'
+        : perAccount ? '首选账号各自补足目标台数。首选账号暂时无法创建时，备用组可以补它的缺口。'
+          : '账号按规则的总目标补机，备用组按实际缺口接手。'}</p>
+      {primaryAccountTarget > configuredAccounts.length && <p>当前共配置 {configuredAccounts.length} 个账号，少于要保持的首选账号数。</p>}
       {!choices.accounts.length && <p>请先在「云账号」中添加账号。</p>}
       {remainingAccounts === 0 && <p>已达到每条规则 {MAX_CLOUD_RULE_ACCOUNTS} 个账号的上限。</p>}
       <div className="cloud-account-groups">

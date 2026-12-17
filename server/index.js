@@ -4090,6 +4090,10 @@ function startInteractiveCommandSession(job, resultItem, serverItem, proxies, en
   let proxyReady = !proxy;
   let sshReady = false;
   const connectWithSocket = (socket) => {
+    if (job.cancelled || runtime.cancelRequested || runtime.closed) {
+      socket?.destroy();
+      return;
+    }
     ssh.connect(socket ? { ...connectOptions, sock: socket } : connectOptions);
   };
 
@@ -4108,6 +4112,7 @@ function startInteractiveCommandSession(job, resultItem, serverItem, proxies, en
   resultItem.retryAttempt = Number(resultItem.retryAttempt) || 0;
 
   ssh.on('ready', () => {
+    if (job.cancelled || runtime.cancelRequested || runtime.closed) return finalizeRuntime();
     sshReady = true;
     ssh.shell(
       {
@@ -4116,6 +4121,11 @@ function startInteractiveCommandSession(job, resultItem, serverItem, proxies, en
         term: 'xterm-256color'
       },
       (error, stream) => {
+        if (job.cancelled || runtime.cancelRequested || runtime.closed) {
+          stream?.end();
+          finalizeRuntime();
+          return;
+        }
         if (error) {
           markRuntimeError(error.message || '终端打开失败');
           finalizeRuntime();
@@ -4142,7 +4152,7 @@ function startInteractiveCommandSession(job, resultItem, serverItem, proxies, en
         });
 
         setTimeout(() => {
-          if (!runtime.shellStream || runtime.closed || runtime.commandDispatched) {
+          if (!runtime.shellStream || runtime.closed || runtime.commandDispatched || job.cancelled || runtime.cancelRequested) {
             return;
           }
           runtime.commandDispatched = true;

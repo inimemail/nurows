@@ -10,7 +10,7 @@ import * as listOrder from '../shared/orchestration-order.js';
 import { copyName } from '../src/copy-name.js';
 
 const compiled = transformSync(fs.readFileSync(new URL('../src/OrchestrationWorkspace.jsx', import.meta.url), 'utf8'), { loader: 'jsx', format: 'cjs', jsx: 'automatic' }).code;
-function harness(api, assets, search = '', extra = {}, tab = 'pools') {
+function harness(api, assets, search = '', extra = {}, tab = 'pools', globals = {}) {
   const values = [], messages = [], updates = [];
   let cursor = 0, tree;
   const state = { ipAssets: assets || [{ id: 'a', name: '测试 IP', address: '192.0.2.1', labels: [], health: 'unknown' }], ipPools: [], ipUsageRecords: [], ...extra };
@@ -21,7 +21,7 @@ function harness(api, assets, search = '', extra = {}, tab = 'pools') {
     if (!(index in values)) values[index] = typeof initial === 'function' ? initial() : initial;
     return [values[index], (update) => { values[index] = typeof update === 'function' ? update(values[index]) : update; }];
   };
-  vm.runInNewContext(compiled, { module, exports: module.exports, structuredClone, require(path) {
+  vm.runInNewContext(compiled, { module, exports: module.exports, structuredClone, ...globals, require(path) {
     if (path === 'react') return { useState, useRef: (initial) => useState({ current: initial })[0], useEffect() {}, useMemo: (fn) => fn() };
     if (path === 'react/jsx-runtime') return { jsx, jsxs: jsx };
     if (path === 'lucide-react') return {};
@@ -105,6 +105,27 @@ test('every pool has an external call button including disabled and empty pools,
     dialog.props.onClose(); view.render();
     assert.equal(view.nodes().some(node=>node.type==='pool-external-dialog'),false);
   }
+});
+
+test('pool check results disappear after 30 seconds and running checks stay visible', () => {
+  const finished = Date.now();
+  let now = finished + 29999;
+  const state = healthFixture();
+  state.ipPools[0].healthCheck = { id: 'job', status: 'completed', finishedAt: new Date(finished).toISOString(), skippedCount: 0 };
+  const view = harness(async () => {}, undefined, '', state, 'pools', { Date: class extends Date {
+    static now() { return now; }
+  } });
+  view.buttons('备用池1')[0].props.onClick(); view.render();
+  const progress = () => {
+    const { details } = view.nodes().find(node => node.type?.name === 'Row').props;
+    return details.type(details.props);
+  };
+  assert.ok(progress());
+  now++;
+  assert.equal(progress(), null);
+  state.ipPools[0].healthCheck = { id: 'next', status: 'running', finishedAt: '' };
+  view.render();
+  assert.ok(progress());
 });
 
 test('probe list deletes a probe directly and prevents repeated deletion requests', async () => {

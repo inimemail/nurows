@@ -1443,7 +1443,14 @@ export async function runIncidentWorkflow(incidentId, deps, encryptionKey = null
   deps.updateState((draft) => {
     const item = draft.incidents.find((entry) => entry.id === incidentId);
     if (!item || !['queued', 'observing', 'waiting_for_ip'].includes(item.status) || item.executionId) return draft;
-    Object.assign(item, { executionId, claimedAt: nowIso(), status: 'allocating', message: '正在分配备用 IP', updatedAt: nowIso() });
+    // Active incidents protect allocatedIps. Clear the previous attempt's snapshot
+    // before claiming, so a retry cannot block its own released addresses.
+    // Live leases are read from ipLeases by allocateIpsForIncident.
+    const claimedAt = nowIso();
+    Object.assign(item, {
+      executionId, claimedAt, status: 'allocating', message: '正在分配备用 IP', updatedAt: claimedAt,
+      allocatedIps: [], leaseIds: [], automationJobId: '', error: '', finishedAt: ''
+    });
     claimed = true;
     return draft;
   });
@@ -4115,7 +4122,7 @@ export function startIpUsageRecords(state, incidentId, allocated = []) {
 export function finalizeIpUsageRecords(state, incidentId, status, error = '', leaseIds = null) {
   state.ipUsageRecords ||= [];
   const finishedAt = nowIso();
-  const allowedLeaseIds = Array.isArray(leaseIds) && leaseIds.length ? new Set(leaseIds) : null;
+  const allowedLeaseIds = Array.isArray(leaseIds) ? new Set(leaseIds) : null;
   let updated = 0;
   for (const record of state.ipUsageRecords) {
     if (record.incidentId !== incidentId || !['processing', 'rolled_back'].includes(record.status)) continue;

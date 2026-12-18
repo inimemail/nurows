@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import test from 'node:test';
 import { dnsProviderRequest } from '../server/dns-provider-request.js';
-import { consumeIncidentIpAssets, crossedInventoryThresholds, dnsVerificationMatches, evaluateIncidentStabilization, evaluateTargetHealth, finalizeIpUsageRecords, importIpAssets, migratePoolAlertBotSelections, normalizeOrchestrationState, parseIpBatch, registerProbePublicRoutes, releaseIncidentIpLocks, requestWaitingIncidentRechecks, restoreDnsBindingLocalState, retryWaitingIpIncidents, rollbackIncident, runIncidentWorkflow, settleStabilizingIncidentForTarget, startIpUsageRecords, syncDnsBindingLocalState } from '../server/orchestration.js';
+import { consumeIncidentIpAssets, crossedInventoryThresholds, dnsVerificationMatches, evaluateIncidentStabilization, evaluateTargetHealth, finalizeIpUsageRecords, importIpAssets, migratePoolAlertBotSelections, normalizeOrchestrationState, parseIpBatch, registerOrchestrationRoutes, registerProbePublicRoutes, releaseIncidentIpLocks, requestWaitingIncidentRechecks, restoreDnsBindingLocalState, retryWaitingIpIncidents, rollbackIncident, runIncidentWorkflow, settleStabilizingIncidentForTarget, startIpUsageRecords, syncDnsBindingLocalState } from '../server/orchestration.js';
 
 function failedObservation(checkedAt = new Date().toISOString()) {
   return { ok: false, rounds: 3, attemptsPerRound: 3, roundsCompleted: 3, attempts: 9, checkedAt };
@@ -62,6 +62,71 @@ test('failover reports the exact failed stage and a transient DNS read never rer
       else assert.match(state.incidents[0].error,/自动化任务：.*198.51.100.1：命令退出码 22/);
     }
   }
+});
+
+test('retry after automation timeout can preflight the only retained IP again without deleting it', async () => {
+  const address = '198.51.100.8';
+  let state = {
+    incidents: [{ id: 'incident', targetId: 'target-1', policyId: 'policy', status: 'queued', dnsChangeIds: [] }],
+    failoverPolicies: [{ id: 'policy', poolIds: ['pool'], automationTaskId: 'task' }],
+    probes: [{ id: 'probe-1' }], probeTargets: [failedTarget()],
+    ipPools: [{ id: 'pool', assetIds: ['only'] }], ipAssets: [{ id: 'only', address }],
+    ipLeases: [], ipUsageRecords: [], dnsBindings: [], dnsChanges: [], auditLogs: []
+  };
+  const checks = [], runs = [];
+  let execution, execute;
+  const deps = {
+    readState: () => state, updateState: fn => (state = fn(structuredClone(state))), sanitizeState: s => s,
+    runIncident: id => { execution = runIncidentWorkflow(id, deps); },
+    checkIp: async (ip, attempts) => { checks.push([ip, attempts]); return { ok: true }; },
+    executeAutomation: async (_task, hosts) => { runs.push(hosts); return { jobId: 'job-' + runs.length }; },
+    waitAutomation: async job => { if (job === 'job-1') throw Error('自动化任务等待超时（1800 秒）'); }
+  };
+  registerOrchestrationRoutes({
+    get() {}, put() {}, delete() {},
+    post(path, handler) { if (path === '/api/incidents/:id/execute') execute = handler; }
+  }, deps);
+  await runIncidentWorkflow('incident', deps);
+  assert.equal(state.incidents[0].status, 'failed');
+  assert.deepEqual(state.ipLeases, []);
+  assert.deepEqual(state.ipPools[0].assetIds, ['only']);
+  const failed = structuredClone(state.ipUsageRecords[0]);
+  assert.equal(failed.status, 'failed');
+  assert.match(failed.error, /1800/);
+
+  execute({ params: { id: 'incident' }, auth: { username: 'tester' } }, { json() {} });
+  await execution;
+  assert.equal(state.incidents[0].status, 'succeeded');
+  assert.deepEqual(checks, [[address, 3], [address, 3]]);
+  assert.deepEqual(runs, [[address], [address]]);
+  assert.deepEqual(state.ipPools[0].assetIds, []);
+  assert.deepEqual(state.ipUsageRecords[1], failed);
+  assert.equal(state.ipUsageRecords[0].status, 'consumed');
+  assert.notEqual(state.ipUsageRecords[0].leaseId, failed.leaseId);
+});
+
+test('an already waiting retry respects real occupancy then reuses its previous address', async () => {
+  const address = '198.51.100.9';
+  const state = {
+    incidents: [{ id: 'incident', targetId: 'target-1', policyId: 'policy', status: 'waiting_for_ip',
+      allocatedIps: [address], leaseIds: ['old'], automationJobId: 'old-job', finishedAt: '2026-01-01' }],
+    failoverPolicies: [{ id: 'policy', poolIds: ['pool'] }], probes: [{ id: 'probe-1' }], probeTargets: [failedTarget()],
+    ipPools: [{ id: 'pool', assetIds: ['only'] }], ipAssets: [{ id: 'only', address }],
+    ipLeases: [], ipUsageRecords: [], dnsBindings: [], dnsChanges: [], auditLogs: []
+  };
+  const jobs = [{ address, name: 'other task' }];
+  const deps = {
+    readState: () => state, updateState: fn => fn(state), runningAutomationIpUses: () => jobs,
+    checkIp: async () => ({ ok: true })
+  };
+  assert.equal(retryWaitingIpIncidents(deps), 0);
+  jobs.pop();
+  assert.equal(retryWaitingIpIncidents(deps), 1);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(state.incidents[0].status, 'succeeded');
+  assert.equal(state.incidents[0].automationJobId, '');
+  assert.deepEqual(state.incidents[0].allocatedIps, [address]);
+  assert.equal(state.ipUsageRecords.length, 1);
 });
 
 test('failover leaves referenced and running automation addresses in the pool and allocates an idle one', async () => {
@@ -331,6 +396,7 @@ test('updates only the current attempt when an incident is retried', () => {
     ]
   };
 
+  assert.equal(finalizeIpUsageRecords(state, 'incident-1', 'failed', '本次未分配 IP', []), 0);
   assert.equal(finalizeIpUsageRecords(state, 'incident-1', 'failed', '本次失败', ['current-lease']), 1);
   assert.equal(state.ipUsageRecords[0].status, 'rolled_back');
   assert.equal(state.ipUsageRecords[1].status, 'failed');

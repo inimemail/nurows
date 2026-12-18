@@ -5,7 +5,7 @@ import { EC2Client } from '@aws-sdk/client-ec2';
 import Database from 'better-sqlite3';
 import { createCloudService } from '../server/cloud/service.js';
 import { CloudError, createCloudProvider } from '../server/cloud/providers.js';
-import { retireCloudPoolAddress, retireCloudPoolAddresses } from '../server/orchestration.js';
+import { retireCloudPoolAddress, retireCloudPoolAddresses, runIncidentWorkflow } from '../server/orchestration.js';
 import { cloudInstanceActionReason, cloudProfileWithRegions, cloudRepairAction } from '../shared/cloud-providers.js';
 
 function fixture(t) {
@@ -76,11 +76,14 @@ function fixture(t) {
       }
     }),
     publicIp: () => true, currentProtection: () => ({ ids: new Set(), addresses: new Set() }),
-    suspendPoolAddresses: ips => {
-      for (const asset of state.ipAssets) if (ips.includes(asset.address)) asset.enabled = false;
+    suspendPoolAddresses: (ips, instanceId) => {
+      for (const asset of state.ipAssets) if (asset.enabled !== false && ips.includes(asset.address)
+        && (!asset.cloudInstanceId || asset.cloudInstanceId === instanceId)) {
+        Object.assign(asset, { enabled: false, health: 'unhealthy', cloudSuspendedBy: instanceId });
+      }
     },
     retirePoolAddress: vm => retireCloudPoolAddress(state, vm, deps.currentProtection(state), time),
-    retirePoolAddresses: vms => retireCloudPoolAddresses(state, vms, deps.currentProtection(state), time, { detach: true }),
+    retirePoolAddresses: (vms, options = { detach: true }) => retireCloudPoolAddresses(state, vms, deps.currentProtection(state), time, options),
     publish: (id, address, vm) => {
       const pool = state.ipPools.find(p => p.id === id);
       let asset = state.ipAssets.find(a => a.address === address);
@@ -2006,6 +2009,114 @@ async function confirmedTargetFailure(f) {
   return { vm, address, target, observe };
 }
 
+for (const targetMode of ['instances', 'inventory']) {
+  test('automation timeout before DNS leaves the candidate intact while the old IP is down (' + targetMode + ')', async t => {
+    const f = fixture(t);
+    f.cloud.saveRule({ ...f.rule, targetMode }, f.rule.id);
+    const { vm, target, address, observe } = await confirmedTargetFailure(f);
+    const old = '192.0.2.11';
+    for (const sample of Object.values(target.observations)) {
+      sample.resolvedAddresses = [old];
+      sample.checkedAt = new Date().toISOString();
+    }
+    const { state } = f;
+    state.incidents.push({ id: 'incident', targetId: target.id, policyId: 'policy', status: 'queued', dnsChangeIds: [] });
+    state.dnsBindings.push({ id: 'binding', currentValues: [old], domain: target.address, recordType: 'A' });
+    state.failoverPolicies = [{ id: 'policy', poolIds: ['pool'], automationTaskId: 'task', dnsBindingIds: ['binding'] }];
+    state.dnsChanges = [];
+    state.auditLogs = [];
+    const automation = Promise.withResolvers();
+    const workflow = runIncidentWorkflow('incident', {
+      readState: () => state, updateState: fn => fn(state), checkIp: async () => ({ ok: true }),
+      executeAutomation: async () => ({ jobId: 'job' }), waitAutomation: () => automation.promise
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    try {
+      assert.equal(state.incidents[0].status, 'automating');
+      assert.deepEqual(state.incidents[0].allocatedIps, [address]);
+      observe();
+      const plan = f.cloud.preview(f.rule.id);
+      assert.equal(plan.shortage, 0);
+      assert.equal(plan.starts, 0);
+      if (targetMode === 'inventory') assert.equal(plan.available, 0);
+      await f.advance(61000);
+      assert.deepEqual(f.cloud.targets('p1'), []);
+      assert.match(f.cloud.inspect(vm.id).message, /故障切换/);
+    } finally {
+      automation.reject(Error('自动化任务等待超时（1800 秒）'));
+      await workflow;
+    }
+    assert.equal(state.incidents[0].status, 'failed');
+    assert.deepEqual(state.ipLeases, []);
+    assert.deepEqual(state.dnsBindings[0].currentValues, [old]);
+    assert.deepEqual(state.dnsChanges, []);
+    observe();
+    await f.advance(10000);
+    assert.equal(f.cloud.targets('p1')[0].address, address);
+    f.reports(true); await f.advance();
+    assert.equal(f.cloud.inspect(vm.id).phase, 'ready');
+    assert.equal(f.cloud.inspect(vm.id).usage.used, false);
+    assert.equal(f.cloud.preview(f.rule.id).available, 1);
+    assert.deepEqual(state.ipPools[0].assetIds, [vm.assetId]);
+    assert.deepEqual(f.actions.map(([kind]) => kind), ['create']);
+  });
+}
+
+test('an old failure cannot authorize deletion once the domain resolves to another address', async t => {
+  const f = fixture(t);
+  const { vm, target, observe } = await confirmedTargetFailure(f);
+  observe(); await f.advance();
+  assert.equal(f.cloud.inspect(vm.id).phase, 'deleting');
+  for (const sample of Object.values(target.observations)) sample.resolvedAddresses = ['192.0.2.90'];
+  await f.advance();
+  assert.equal(f.cloud.inspect(vm.id).phase, 'verifying');
+  assert.deepEqual(f.actions.map(([kind]) => kind), ['create']);
+});
+
+test('an active failover invalidates earlier repair evidence and requires fresh checks after release', async t => {
+  const f = fixture(t);
+  const { vm, address, observe } = await confirmedTargetFailure(f);
+  observe();
+  f.state.incidents.push({ id: 'active', status: 'automating', allocatedIps: [address] });
+  await f.advance(1000);
+  assert.deepEqual(f.state.ipPools[0].assetIds, [vm.assetId]);
+  f.state.incidents[0].status = 'failed';
+  observe();
+  await f.advance(10000);
+  assert.equal(f.cloud.targets('p1')[0].address, address);
+  f.reports(true); await f.advance();
+  assert.equal(f.cloud.inspect(vm.id).phase, 'ready');
+  assert.deepEqual(f.actions.map(([kind]) => kind), ['create']);
+});
+
+test('a failed failover between ticks invalidates an overlapping local probe and a delayed target failure', async t => {
+  const f = fixture(t);
+  f.enable(); await f.beginVerification(); f.reports(true); await f.advance();
+  const [vm] = f.vms();
+  const address = vm.lastPooledAddress;
+  await f.advance(61000);
+  const [check] = f.cloud.targets('p1');
+  f.moveClock(15000);
+  const finished = f.deps.now();
+  f.state.incidents.push({ id: 'short', status: 'failed', allocatedIps: [address], finishedAt: new Date(finished).toISOString() });
+  f.reports(false);
+  await f.advance(1000);
+  const [next] = f.cloud.targets('p1');
+  assert.equal(next?.address, address);
+  assert.notEqual(next.id, check.id);
+  const sample = { ok: false, networkFailure: true, error: 'ping failed', rounds: 3, attemptsPerRound: 3,
+    roundsCompleted: 3, attempts: 9, resolvedAddresses: [address], sampleStartedAt: finished - 14000,
+    sampleFinishedAt: finished, checkMarker: '' };
+  const target = { id: 'delayed', address, health: 'down', checkType: 'ping', timeout: 5,
+    checkRounds: 3, attemptsPerRound: 3, probeIds: ['p1', 'p2'], observations: { p1: sample, p2: sample } };
+  f.state.probeTargets.push(target);
+  f.cloud.observeTargetFailures([target], f.state.probes);
+  assert.equal(f.cloud.targets('p1')[0]?.id, next.id);
+  f.reports(true); await f.advance();
+  assert.equal(f.cloud.inspect(vm.id).phase, 'ready');
+  assert.deepEqual(f.actions.map(([kind]) => kind), ['create']);
+});
+
 test('a synced instance uses fresh check target success and returns to its own probes when it expires', async t => {
   const f = fixture(t);
   const address = '178.128.12.70';
@@ -2455,6 +2566,141 @@ test('manually deleted pool assets immediately stop counting in the machine prev
   await f.advance(61000);
   assert.equal(f.cloud.inspect(vm.id).phase, 'held');
   assert.deepEqual(f.state.ipAssets, []);
+});
+
+function restoreManualAsset(f, vm, patch = {}) {
+  const asset = { id: 'manual', address: vm.lastPooledAddress, enabled: true, health: 'unknown', ...patch };
+  f.state.ipAssets = [asset];
+  f.state.ipPools[0].assetIds = [asset.id];
+  return asset;
+}
+
+test('manual re-import of a verified address with a new asset ID does not create a duplicate machine', async t => {
+  const f = fixture(t);
+  f.enable(); await f.beginVerification(); f.reports(true); await f.advance();
+  const [vm] = f.vms();
+  const asset = restoreManualAsset(f, vm);
+  f.state.ipPools.push({ id: 'shared', assetIds: [asset.id] });
+  assert.equal(f.cloud.preview(f.rule.id).available, 1);
+  await f.advance(61000);
+  f.reports(true); await f.advance();
+  assert.equal(f.cloud.inspect(vm.id).phase, 'ready');
+  assert.equal(f.cloud.inspect(vm.id).assetId, asset.id);
+  assert.equal(asset.cloudInstanceId, vm.id);
+  assert.equal(asset.health, 'healthy');
+  assert.deepEqual(f.state.ipPools.map(pool => pool.assetIds), [['manual'], ['manual']]);
+  assert.deepEqual(f.actions.map(([kind]) => kind), ['create']);
+});
+
+test('a held machine resumes checks after manual re-import, respecting explicit holds and repeated removal', async t => {
+  const f = fixture(t);
+  f.enable(); await f.beginVerification(); f.reports(true); await f.advance();
+  const [vm] = f.vms();
+  f.state.ipAssets = []; f.state.ipPools[0].assetIds = [];
+  f.cloud.store.save('rules', { ...f.cloud.store.get('rules', f.rule.id), due: f.deps.now() + 62000 });
+  await f.advance(61000);
+  assert.equal(f.cloud.inspect(vm.id).phase, 'held');
+  const held = f.cloud.store.get('instances', vm.id);
+  restoreManualAsset(f, vm);
+  await f.advance(11000);
+  assert.equal(f.cloud.inspect(vm.id).phase, 'verifying');
+  f.reports(true);
+  f.state.ipPools[0].assetIds = [];
+  await f.advance();
+  assert.deepEqual(f.state.ipPools[0].assetIds, []);
+  assert.equal(f.cloud.inspect(vm.id).phase, 'held');
+  f.cloud.store.save('instances', { ...held, poolRemoved: undefined, message: '地址已从池移除，待人工核对' });
+  restoreManualAsset(f, vm);
+  await f.advance(31000);
+  assert.equal(f.cloud.inspect(vm.id).phase, 'verifying');
+  f.reports(true); await f.advance();
+  assert.equal(f.cloud.inspect(vm.id).phase, 'ready');
+  assert.equal(f.cloud.inspect(vm.id).assetId, 'manual');
+  assert.deepEqual(f.actions.map(([kind]) => kind), ['create']);
+  f.cloud.store.save('instances', { ...held, held: true });
+  await f.advance(31000);
+  assert.equal(f.cloud.inspect(vm.id).phase, 'held');
+});
+
+test('confirmed deletion retires manually restored pool assets, including the secondary address', async t => {
+  const f = fixture(t);
+  f.enable(); await f.beginVerification(); f.reports(true); await f.advance();
+  const [vm] = f.vms();
+  f.cloud.enable(f.rule.id, false);
+  const asset = restoreManualAsset(f, vm);
+  f.state.ipAssets.push({ id: 'v6', address: vm.addresses[1] });
+  f.state.ipPools.push({ id: 'second', assetIds: [asset.id, 'v6'] });
+  assert.equal(f.cloud.act([vm.id], 'delete')[0].ok, true);
+  await f.advance(); await f.advance(8000);
+  assert.equal(asset.health, 'unhealthy');
+  assert.deepEqual(f.state.ipPools[0].assetIds, ['manual']);
+  await f.advance(15000);
+  assert.equal(f.cloud.inspect(vm.id).phase, 'deleted');
+  assert.deepEqual(f.state.ipAssets, []);
+  assert.deepEqual(f.state.ipPools.map(pool => pool.assetIds), [[], []]);
+});
+
+test('startup sweeps previously suspended re-imports only for confirmed gone instances and matching addresses', async t => {
+  const f = fixture(t);
+  f.enable(); await f.beginVerification(); f.reports(true); await f.advance();
+  const [vm] = f.vms();
+  f.cloud.enable(f.rule.id, false);
+  f.cloud.store.save('instances', { ...f.cloud.store.get('instances', vm.id), phase: 'deleted' });
+  const asset = restoreManualAsset(f, vm, { enabled: false, health: 'unhealthy', cloudSuspendedBy: vm.id });
+  f.state.ipAssets.push({ ...asset, id: 'unrelated', address: '192.0.2.88' },
+    { ...asset, id: 'other', address: vm.addresses[1], cloudInstanceId: 'other-vm' });
+  f.state.ipPools[0].assetIds.push('unrelated', 'other');
+  const cloud = createCloudService(f.deps);
+  await cloud.tick();
+  assert.deepEqual(f.state.ipPools[0].assetIds, ['unrelated', 'other']);
+  assert.deepEqual(f.state.ipAssets.map(item => item.id), ['unrelated', 'other']);
+});
+
+test('pool re-import checks destination, ownership, disabled state and cloud confirmation before cleanup', async t => {
+  const f = fixture(t);
+  f.enable(); await f.beginVerification(); f.reports(true); await f.advance();
+  const [vm] = f.vms();
+  f.cloud.enable(f.rule.id, false);
+  const asset = restoreManualAsset(f, vm);
+  f.state.ipPools.push({ id: 'other', assetIds: [asset.id] });
+  f.state.ipPools[0].assetIds = [];
+  assert.equal(f.cloud.preview(f.rule.id).available, 0);
+  f.state.ipPools[0].assetIds = [asset.id];
+  asset.cloudInstanceId = 'new-owner';
+  assert.equal(f.cloud.preview(f.rule.id).available, 0);
+  delete asset.cloudInstanceId;
+  asset.enabled = false;
+  assert.equal(f.cloud.preview(f.rule.id).available, 0);
+  asset.enabled = true;
+  f.instances.delete(vm.remoteId);
+  f.outcomes.set('get:' + vm.remoteId, 'timeout');
+  await assert.rejects(f.cloud.syncAccount(f.account.id), { statusCode: 502 });
+  assert.deepEqual(f.state.ipAssets, [asset]);
+  f.outcomes.delete('get:' + vm.remoteId);
+  await f.cloud.syncAccount(f.account.id);
+  assert.deepEqual(f.state.ipAssets, []);
+  assert.deepEqual(f.state.ipPools.map(pool => pool.assetIds), [[], []]);
+});
+
+test('deletion keeps a live reservation until released and does not touch a late re-import', async t => {
+  const f = fixture(t);
+  f.enable(); await f.beginVerification(); f.reports(true); await f.advance();
+  const [vm] = f.vms();
+  f.cloud.enable(f.rule.id, false);
+  const asset = restoreManualAsset(f, vm);
+  assert.equal(f.cloud.act([vm.id], 'delete')[0].ok, true);
+  await f.advance();
+  f.state.dnsBindings.push({ id: 'binding', currentValues: [asset.address] });
+  f.state.ipAssets.push({ id: 'late', address: vm.addresses[1], enabled: true });
+  f.state.ipPools[0].assetIds.push('late');
+  await f.advance(8000); await f.advance(15000);
+  assert.equal(f.cloud.inspect(vm.id).phase, 'deleted');
+  assert.equal(asset.enabled, false);
+  assert.deepEqual(f.state.ipPools[0].assetIds, ['manual', 'late']);
+  f.state.dnsBindings = [];
+  await f.cloud.syncAccount(f.account.id);
+  assert.deepEqual(f.state.ipPools[0].assetIds, ['late']);
+  assert.deepEqual(f.state.ipAssets.map(item => item.id), ['late']);
 });
 
 test('an IPv6 DNS reference does not prevent publication of the verified IPv4', async t => {

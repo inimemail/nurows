@@ -19,7 +19,7 @@ const PROVIDERS = {
   dnsla: 'DNSLA', era: '时代互联 / Eranet', tndns: 'Tnethk', gcore: 'Gcore', edgeone: '腾讯 EdgeOne',
   ns1: 'IBM NS1 Connect', rainyun: '雨云', dynv6: 'Dynv6', vercel: 'Vercel DNS', spaceship: 'Spaceship'
 };
-const STATUS = { online: '在线', offline: '离线', pending: '待接入', revoked: '已吊销', healthy: '正常', down: '故障', observing: '观察中', unknown: '未检测', queued: '等待执行', checking: '检查中', waiting_probe: '等待探针', waiting_ip: '等待可用 IP', replaced: '已完成补位', degraded: '容量不足', error: '执行异常', waiting_for_ip: '等待备用 IP', recovered: '目标已恢复', pending_approval: '待确认', allocating: '分配 IP', automating: '执行任务', dns_updating: '更新 DNS', verifying: '验证中', stabilizing: '等待 DNS 生效', processing: '处理中', discarded: '检测不可用，已丢弃', consumed: '成功消耗', returned: '已退回原池', succeeded: '已完成', failed: '失败保留', rolled_back: '已回滚' };
+const STATUS = { online: '在线', offline: '离线', pending: '待接入', revoked: '已吊销', healthy: '正常', unhealthy: '异常', down: '故障', observing: '观察中', unknown: '未检测', queued: '等待执行', checking: '检查中', waiting_probe: '等待探针', waiting_ip: '等待可用 IP', replaced: '已完成补位', degraded: '容量不足', error: '执行异常', waiting_for_ip: '等待备用 IP', recovered: '目标已恢复', pending_approval: '待确认', allocating: '分配 IP', automating: '执行任务', dns_updating: '更新 DNS', verifying: '验证中', stabilizing: '等待 DNS 生效', processing: '处理中', discarded: '检测不可用，已丢弃', consumed: '成功消耗', returned: '已退回原池', succeeded: '已完成', failed: '失败保留', rolled_back: '已回滚' };
 
 const BULK_SECTIONS = { nodes: ['probes', '探针节点'], targets: ['probe-targets', '检查目标'],
   guards: ['dns-guards', 'DNS 守护'], policies: ['failover-policies', '切换策略'], bots: ['telegram-bots', 'Telegram 机器人'],

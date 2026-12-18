@@ -30,6 +30,37 @@ const UNCONFIRMED_CREATION_PHASES = ['creating', 'uncertain', 'unknown'];
 const POOLED_SYNC_PHASES = new Set(['ready', 'verifying', 'allocated', 'in_service', 'stopped']);
 const WAITING_FOR_RULE = '实例已运行，等待补机规则恢复后验收';
 const TERMINAL = ['deleted', 'failed', 'missing'];
+// A candidate is reserved while failover is still reversible. DNS stabilization
+// starts after the write and continues to use actual probe evidence.
+const RESERVING_INCIDENT = new Set(['allocating', 'automating', 'dns_updating', 'verifying', 'rolling_back']);
+function failoverCandidates(state) {
+  const addresses = new Set(), active = new Set();
+  for (const incident of state.incidents || []) {
+    if (!RESERVING_INCIDENT.has(incident.status)) continue;
+    active.add(incident.id);
+    for (const address of incident.allocatedIps || []) addresses.add(canonicalCloudIp(address));
+  }
+  if (active.size && state.ipLeases?.length) {
+    const ids = new Set(state.ipLeases.filter(lease => active.has(lease.incidentId)
+      && ['locked', 'active'].includes(lease.status)).map(lease => lease.assetId));
+    if (ids.size) for (const asset of state.ipAssets) if (ids.has(asset.id)) addresses.add(canonicalCloudIp(asset.address));
+  }
+  addresses.delete('');
+  return addresses;
+}
+
+// A short automation can start and finish between cloud ticks. Its last
+// failed attempt still invalidates checks that started before it released the IP.
+function releasedAfterCheck(state, vm, time) {
+  let after = Math.max(vm.verifiedAt || 0, vm.probeAfter || 0);
+  const previous = after;
+  for (const incident of state.incidents || []) {
+    if (!['failed', 'rolled_back', 'recovered'].includes(incident.status) || !incident.allocatedIps?.length) continue;
+    const finished = Date.parse(incident.finishedAt);
+    if (finished > after && finished <= time && incident.allocatedIps.some(ip => vm.addresses.includes(canonicalCloudIp(ip)))) after = finished;
+  }
+  return after > previous ? after : 0;
+}
 const accountBlocked = phase => ['bad_credentials', 'permission', 'billing', 'clock_error', 'restricted'].includes(phase);
 const primaryAccountUnavailable = account => !account?.enabled || accountBlocked(account.phase) && account.phase !== 'clock_error';
 const stableBackupAccount = account => account?.enabled && ['online', 'untested'].includes(account.phase);
@@ -516,9 +547,25 @@ export function createCloudService(deps) {
   function probeSet(rule, state, pool, allowPartial = false) {
     return pool?.enabled !== false && pool ? selectedCloudProbes(pool, state.probes, rule, now(), allowPartial) : [];
   }
-  function usablePooledAsset(vm, pool, asset) {
-    return Boolean(pool && pool.enabled !== false && asset && asset.enabled !== false && asset.health !== 'unhealthy'
-      && canonicalCloudIp(asset.address) === vm.lastPooledAddress);
+  function pooledAsset(vm, pool, inventory) {
+    if (!pool || pool.enabled === false || !vm.lastPooledAddress) return;
+    const address = canonicalCloudIp(vm.lastPooledAddress);
+    if (!address) return;
+    const { assets, memberSets, state } = inventory;
+    if (memberSets && !memberSets.has(pool.id)) memberSets.set(pool.id, new Set(pool.assetIds || []));
+    const member = id => memberSets ? memberSets.get(pool.id).has(id) : pool.assetIds?.includes(id);
+    let asset = member(vm.assetId) && (assets ? assets.get(vm.assetId) : state.ipAssets.find(item => item.id === vm.assetId));
+    if (!asset || canonicalCloudIp(asset.address) !== address) {
+      // Deleting and importing the same IP gives it a new asset ID. Only
+      // consider a replacement in the original destination pool.
+      if (assets) inventory.byAddress ??= new Map(state.ipAssets.map(item => [canonicalCloudIp(item.address), item]));
+      asset = inventory.byAddress?.get(address) || (!assets && state.ipAssets.find(item => canonicalCloudIp(item.address) === address));
+      if (!asset || !member(asset.id) || store.ownedAddress(address, vm.id)) return;
+    }
+    if (asset.enabled === false || asset.health === 'unhealthy'
+      || asset.cloudInstanceId && asset.cloudInstanceId !== vm.id
+      || asset.cloudSuspendedBy && asset.cloudSuspendedBy !== vm.id) return;
+    return asset;
   }
   const destinationPoolId = (rule, accountId, region) => {
     const profile = rule.profiles.find(item => item.accountId === accountId);
@@ -557,7 +604,8 @@ export function createCloudService(deps) {
     }
     const addresses = new Set([...canonical.values()].filter(Boolean));
     const available = addresses.size ? availableIpAddresses(state, addresses, deps.currentProtection(state), now()) : addresses;
-    return { state, pools, candidates, available, assets, poolsById: new Map(state.ipPools.map(pool => [pool.id, pool])), memberSets: new Map() };
+    return { state, pools, candidates, available, assets, failover: addressPools.size ? failoverCandidates(state) : null,
+      poolsById: new Map(state.ipPools.map(pool => [pool.id, pool])), memberSets: new Map() };
   }
 
   function creationRegions(rule, profile, time) {
@@ -612,6 +660,7 @@ export function createCloudService(deps) {
       if (vm.phase === 'creating') creatingAccounts.add(vm.accountId);
     }
     let pending = 0;
+    const pendingPoolAddresses = new Set();
     for (const vm of jobs) {
       const count = stock.get(vm.accountId);
       if (primaryIds && !primaryIds.has(vm.accountId) || perAccount && !count) continue;
@@ -620,6 +669,7 @@ export function createCloudService(deps) {
         || vm.phase === 'deleting' && (vm.automaticOperation || rule.bundleId && vm.operationKind === 'delete'));
       if (!isPending) continue;
       pending++;
+      if (!isMachineTarget && vm.lastPooledAddress) pendingPoolAddresses.add(vm.lastPooledAddress);
       if (count) count.pending++;
     }
     const waitingForSynced = jobs.filter(vm => (!primaryIds || primaryIds.has(vm.accountId)) && (!perAccount || stock.has(vm.accountId))
@@ -639,9 +689,7 @@ export function createCloudService(deps) {
       }
       const dest = vm.poolId || rule.poolId;
       const targetPool = inventory.poolsById.get(dest);
-      const asset = inventory.assets.get(vm.assetId);
-      if (targetPool && !inventory.memberSets.has(dest)) inventory.memberSets.set(dest, new Set(targetPool.assetIds || []));
-      const pooled = inventory.memberSets.get(dest)?.has(vm.assetId) && usablePooledAsset(vm, targetPool, asset);
+      const pooled = Boolean(pooledAsset(vm, targetPool, inventory));
       if (!pooled) removed.add(address);
       readyJobs.push({ vm, address, pooled });
     }
@@ -710,10 +758,13 @@ export function createCloudService(deps) {
     const target = perAccount ? rule.target * (primaryAccountTarget || primaryCount) : rule.target;
     const primaryAccountShortage = primaryAccountTarget ? Math.max(0, primaryAccountTarget - primaryCount) : 0;
     let available = readyAddresses.size;
+    let reserved = 0;
     if (!isMachineTarget) for (const address of poolAddresses) {
+      if (pendingPoolAddresses.has(address)) continue;
       if (free.has(address)) available++;
+      else if (inventory.failover.has(address)) reserved++;
     }
-    let shortage = Math.max(0, target - available - pending - existingToVerify);
+    let shortage = Math.max(0, target - available - pending - reserved - existingToVerify);
     let backupRoom = 0;
     if (perAccount) {
       let primaryAvailable = 0, primaryShortage = primaryAccountShortage * rule.target;
@@ -790,7 +841,7 @@ export function createCloudService(deps) {
     const firstRoute = !grouped && startLimit ? routes.findIndex(route => route.selectedRegion) : -1;
     const selectedRoutes = grouped && includeRoutes ? groupedCreationRoutes(routes, startLimit, rule.monthlyBudget, reservedMonthly,
       perAccount ? backupRoom : null) : firstRoute >= 0 ? [firstRoute] : [];
-    return { revision: rule.revision, poolName: pool?.name || '', target, available, pending, shortage, probes, hasRouteProbes, attempts, routes, reason, existingToVerify, waitingForSynced, syncing,
+    return { revision: rule.revision, poolName: pool?.name || '', target, available, pending: pending + reserved, shortage, probes, hasRouteProbes, attempts, routes, reason, existingToVerify, waitingForSynced, syncing,
       ...(!includeRoutes ? { initializationIssues } : {}),
       ...(perAccount ? { perAccountTarget: rule.target, ...(includeRoutes ? {} : { stock, backupRoom }) } : {}),
       ...(grouped ? { primaryCount, backupCount: rule.profiles.length - primaryCount, parallel } : {}),
@@ -895,11 +946,53 @@ export function createCloudService(deps) {
     return { used: data.results.some(item => item.status !== 'unused'), pools: unique(data.results.flatMap(item => item.pools.map(pool => pool.id))), details: data.results };
   }
 
-  function retirePoolAddress(vm) {
-    const address = canonicalCloudIp(vm.lastPooledAddress);
-    if (vm.assetId && address && !store.ownedAddress(address, vm.id)) {
-      deps.retirePoolAddress({ ...vm, lastPooledAddress: address });
+  function retirePoolAddress(vm, gone = false) {
+    const previous = canonicalCloudIp(vm.lastPooledAddress);
+    if (!previous && !gone) return;
+    const current = new Set((vm.addresses || []).map(canonicalCloudIp).filter(Boolean));
+    if (!previous && !current.size) return;
+    const state = deps.readState(['ipAssets', 'ipPools']);
+    const pool = state.ipPools.find(item => item.id === vm.poolId);
+    const retired = [];
+    for (const asset of state.ipAssets) {
+      if (asset.cloudInstanceId && asset.cloudInstanceId !== vm.id
+        || asset.cloudSuspendedBy && asset.cloudSuspendedBy !== vm.id) continue;
+      const address = canonicalCloudIp(asset.address);
+      const pooled = address && address === previous && (asset.id === vm.assetId || asset.cloudInstanceId === vm.id
+        || !vm.operation?.sent && current.has(address) && pool?.assetIds?.includes(asset.id));
+      // A delete suspends all the VM's addresses, including manually added
+      // IPv4/IPv6 assets which never had an automatic publication ID.
+      const suspended = gone && asset.cloudSuspendedBy === vm.id && current.has(address);
+      if ((!pooled && !suspended) || store.ownedAddress(address, vm.id)) continue;
+      retired.push({ id: vm.id, assetId: asset.id, lastPooledAddress: address });
     }
+    if (retired.length) retireAssets(retired);
+  }
+
+  function retireAssets(assets) {
+    if (assets.length > 1 && deps.retirePoolAddresses) deps.retirePoolAddresses(assets, { detach: false });
+    else for (const asset of assets) deps.retirePoolAddress(asset);
+  }
+
+  function sweepSuspendedAssets(accountId) {
+    const retired = [];
+    for (const asset of deps.readState(['ipAssets']).ipAssets) {
+      if (asset.enabled !== false || !asset.cloudSuspendedBy
+        || asset.cloudInstanceId && asset.cloudInstanceId !== asset.cloudSuspendedBy) continue;
+      const vm = store.get('instances', asset.cloudSuspendedBy);
+      if (!vm || accountId && vm.accountId !== accountId) continue;
+      const address = canonicalCloudIp(asset.address);
+      const previous = canonicalCloudIp(vm.lastPooledAddress);
+      const original = vm.assetId === asset.id && address === previous;
+      const gone = ['deleted', 'missing'].includes(vm.phase);
+      const matches = gone ? original || vm.addresses?.includes(address) : vm.phase === 'unhealthy' && original;
+      if (!address || !matches || store.ownedAddress(address, vm.id)) continue;
+      retired.push({ id: vm.id, assetId: asset.id, lastPooledAddress: address });
+    }
+    if (!retired.length) return;
+    const state = inventoryState();
+    const free = availableIpAddresses(state, retired.map(item => item.lastPooledAddress), deps.currentProtection(state), now());
+    retireAssets(retired.filter(item => free.has(item.lastPooledAddress)));
   }
 
   function adoptionRules(accountId) {
@@ -930,7 +1023,13 @@ export function createCloudService(deps) {
   }
 
   function setPhase(vm, phase, message, due = 0, patch = {}) {
-    return store.save('instances', { ...vm, stepErrors: 0, ...patch, phase, message, due, updated: now() });
+    const next = { ...vm, stepErrors: 0, ...patch, phase, message, due, updated: now() };
+    if (phase !== 'verifying') {
+      delete next.recheckingPool;
+      delete next.waitingFailover;
+    }
+    if (phase !== 'held') delete next.poolRemoved;
+    return store.save('instances', next);
   }
 
   function resetRuleChecks(ruleId) {
@@ -1235,6 +1334,30 @@ export function createCloudService(deps) {
       }).finally(() => runningInitializations.delete(vm.id));
   }
 
+  function prepareFailoverCheck(vm, state) {
+    const reserved = failoverCandidates(state);
+    if (vm.addresses.some(ip => reserved.has(ip))) {
+      // A leased candidate can be rebooting during automation. Drop any
+      // overlapping checks, then collect new evidence once the lease ends.
+      setPhase(vm, 'verifying', '故障切换临时占用，结束后重新检查', now() + 10 * SECOND, {
+        waitingFailover: true, check: null, targetFailure: null, sharedCheckDeadline: null, failures: 0,
+        monitoring: Boolean(vm.monitoring || vm.phase === 'ready' || vm.phase === 'in_service')
+      });
+      return null;
+    }
+    const released = releasedAfterCheck(state, vm, now());
+    if (vm.waitingFailover || released) {
+      const after = vm.waitingFailover ? now() : released;
+      vm = setPhase(vm, 'verifying', '故障切换已结束，正在重新检查', now(), {
+        waitingFailover: false, probeAfter: after, failures: 0, sharedCheckDeadline: null,
+        check: vm.check?.startedAt >= after ? vm.check : null,
+        targetFailure: vm.targetFailure?.startedAt >= after ? vm.targetFailure : null,
+        monitoring: Boolean(vm.monitoring || vm.phase === 'ready' || vm.phase === 'in_service')
+      });
+    }
+    return vm;
+  }
+
   function verify(vm, rule, account, state) {
     const ping = rule.checkType === 'ping';
     const previous = vm.observationOnly ? vm.verifiedAddress : vm.lastPooledAddress;
@@ -1300,11 +1423,13 @@ export function createCloudService(deps) {
           setPhase(vm, 'allocated', '地址已被占用，本次验收未发布到备用池', 0, { check: null, monitoring: false });
           return;
         }
-        if (use.pools.some(id => id !== destinationPoolId)) {
+        if (use.pools.some(id => id !== destinationPoolId) && !(vm.recheckingPool && use.pools.includes(destinationPoolId))) {
           setPhase(vm, 'held', '地址已关联其他备用池，已保留实例', 0, { check: null, monitoring: false });
           return;
         }
-        if (store.ownedAddress(address, vm.id)) {
+        const existing = state.ipAssets.find(item => canonicalCloudIp(item.address) === address);
+        if (store.ownedAddress(address, vm.id) || existing?.cloudInstanceId && existing.cloudInstanceId !== vm.id
+          || existing?.cloudSuspendedBy && existing.cloudSuspendedBy !== vm.id) {
           setPhase(vm, 'held', '公网地址已登记给另一台实例，请核对后再加入备用池', 0, { check: null, monitoring: false });
           event('uncertain', '检测到实例公网地址重复，已保留待核对', { account, rule, vm, notify: true, dedupe: vm.id });
           return;
@@ -1313,7 +1438,6 @@ export function createCloudService(deps) {
           launchInitialization(vm, rule, address);
           return;
         }
-        const existing = state.ipAssets.find(item => canonicalCloudIp(item.address) === address);
         const reason = existing?.enabled === false && existing.cloudSuspendedBy !== vm.id ? '对应 IP 资产已停用'
           : pool.assetIds?.length >= 5000 && !pool.assetIds.includes(existing?.id) ? '目标备用池已满' : '';
         if (reason) {
@@ -1372,7 +1496,9 @@ export function createCloudService(deps) {
     if (evidence && (evidence.expiresAt <= now() || evidence.startedAt < (vm.probeAfter || 0) || !vm.addresses.includes(evidence.address)
       || !matchesCloudTargetFailure(evidence, deps.readTarget?.(evidence.targetId), config, probes))) return false;
     const address = evidence?.address || vm.operation?.failedAddress || vm.operation?.oldAddresses.find(ip => net.isIP(ip) === rule.family);
-    if (!address) return false;
+    const reserved = failoverCandidates(state);
+    if (!address || vm.addresses.some(ip => reserved.has(ip))
+      || releasedAfterCheck(state, vm, now()) > (evidence?.startedAt ?? vm.operation?.started)) return false;
     const since = evidence?.observedAt ?? vm.operation?.started;
     const shared = sharedCloudTargetCheck(checkTargetsFor(address), address, state.probes, probes, config, now(), 0);
     return !shared?.healthy || shared.healthy.observedAt < since;
@@ -1400,7 +1526,7 @@ export function createCloudService(deps) {
   }
 
   function finishDeletion(vm, account, rule, message) {
-    retirePoolAddress(vm);
+    retirePoolAddress(vm, true);
     setPhase(vm, 'deleted', message, 0, { operation: null, targetFailure: null, creationMissingAt: null,
       ...(!vm.remoteId ? { passwordEnc: null, privateKeyEnc: null } : {}) });
     if (vm.operation.cancelingCreation || isDeletingUnconfirmedCreation(vm)) {
@@ -1584,7 +1710,7 @@ export function createCloudService(deps) {
           finishDeletion(vm, account, rule, message);
           return;
         }
-        retirePoolAddress(vm);
+        retirePoolAddress(vm, true);
         setPhase(vm, 'missing', message, 0, { operation: null, targetFailure: null,
           ...(!vm.remoteId ? { passwordEnc: null, privateKeyEnc: null } : {}) });
         event('missing', message, { account, rule, vm, notify: true });
@@ -1934,7 +2060,9 @@ export function createCloudService(deps) {
           event('success', '云实例创建成功', { account, vm: updated, notify: true });
         } else {
           const probeAfter = updated.probeAfter || (updated.submitted && !updated.verifiedAt ? now() : 0);
-          verify({ ...updated, probeAfter }, currentRule, account, inventoryState());
+          const state = inventoryState();
+          const candidate = prepareFailoverCheck({ ...updated, probeAfter }, state);
+          if (candidate) verify(candidate, currentRule, account, state);
         }
         return;
       }
@@ -1944,6 +2072,8 @@ export function createCloudService(deps) {
         return;
       }
       const state = inventoryState();
+      vm = prepareFailoverCheck(vm, state);
+      if (!vm) return;
       if (vm.phase === 'waiting_release' || vm.targetFailure && vm.phase === 'verifying') {
         processTargetFailure(vm, rule, account, state);
         return;
@@ -1955,25 +2085,28 @@ export function createCloudService(deps) {
           return;
         }
         if (vm.phase === 'in_service') vm = setPhase(vm, 'verifying', '正在复查在用实例', now(), { monitoring: true });
-      } else if (vm.phase === 'ready' || vm.monitoring) {
+      } else if (vm.phase === 'ready' || vm.monitoring || vm.recheckingPool) {
         const pool = state.ipPools.find(item => item.id === (vm.poolId || rule?.poolId));
         const use = stateUse(vm, state, vm.lastPooledAddress);
+        const asset = !use.used && pooledAsset(vm, pool, { state });
         if (use.used && rule?.targetMode === 'instances') {
           vm = setPhase(vm, 'verifying', '正在复查在用实例', now(),
-            { observationOnly: true, verifiedAddress: vm.lastPooledAddress, monitoring: true });
-        } else if (use.used || !pool?.assetIds?.includes(vm.assetId)
-          || !usablePooledAsset(vm, pool, state.ipAssets.find(asset => asset.id === vm.assetId))) {
+            { observationOnly: true, verifiedAddress: vm.lastPooledAddress, monitoring: true, recheckingPool: false });
+        } else if (use.used || !asset) {
           if (!use.used && pool?.enabled === false) {
             setPhase(vm, vm.phase, '目标备用池已停用，等待重新启用', now() + 30 * SECOND, { check: null });
             return;
           }
           const attached = pool?.assetIds?.includes(vm.assetId);
           setPhase(vm, use.used ? 'allocated' : 'held', use.used ? 'IP 已领用，保留实例'
-            : attached ? '备用池中的 IP 资产不可分配，待人工核对' : '地址已从池移除，待人工核对', 0, { check: null, monitoring: false });
+            : attached ? '备用池中的 IP 资产不可分配，待人工核对' : '地址已从池移除，重新加入原池后自动复查', 0,
+          { check: null, monitoring: false, poolRemoved: !use.used });
           event(use.used ? 'allocated' : 'held', use.used ? 'IP 已领用，继续补充备用库存' : '备用 IP 不可分配，机器已保留', { account, rule, vm });
           return;
         }
-        if (vm.phase === 'ready') vm = setPhase(vm, 'verifying', '正在复查备用地址', now(), { monitoring: true });
+        if (asset.id !== vm.assetId) {
+          vm = recheckPoolMember(vm, asset);
+        } else if (vm.phase === 'ready') vm = setPhase(vm, 'verifying', '正在复查备用地址', now(), { monitoring: true });
       }
       if (rule) verify(vm, rule, account, state);
     } catch (error) {
@@ -2108,6 +2241,27 @@ export function createCloudService(deps) {
     });
   }
 
+  function recheckPoolMember(vm, asset) {
+    return setPhase(vm, 'verifying', '地址已重新入池，等待探针复查', now(), {
+      assetId: asset.id, recheckingPool: true, monitoring: false, check: null, failures: 0,
+      targetFailure: null, sharedCheckDeadline: null, probeAfter: now()
+    });
+  }
+
+  function resumeReturnedAssets(rule, inventory) {
+    for (const vm of store.list('instances', { ruleId: rule.id, phases: ['held', 'allocated'] })) {
+      if (!vm.managed || vm.held || vm.operation || vm.status !== 'running' || locks.has(vm.accountId)
+        || !vm.lastPooledAddress || !vm.addresses.includes(vm.lastPooledAddress) || net.isIP(vm.lastPooledAddress) !== rule.family
+        || initializationNeedsAttention(vm) || !rule.profiles.some(profile => profile.accountId === vm.accountId)) continue;
+      // Older held records only identified the reason in the message.
+      if (!vm.poolRemoved && !['地址已从池移除，待人工核对', '备用池中的 IP 资产不可分配，待人工核对',
+        'IP 已领用，保留实例'].includes(vm.message)) continue;
+      const pool = inventory.poolsById.get(vm.poolId || rule.poolId);
+      const asset = pooledAsset(vm, pool, inventory);
+      if (asset && !stateUse(vm, inventory.state, vm.lastPooledAddress).used) recheckPoolMember(vm, asset);
+    }
+  }
+
   function scheduleRules() {
     const rules = store.list('rules', { due: now(), phases: ['online'], limit: 50 });
     if (!rules.length) return;
@@ -2116,6 +2270,7 @@ export function createCloudService(deps) {
     for (const scheduled of rules) {
       if (!scheduled.enabled) continue;
       const rule = maintainPrimaryAccounts(scheduled, inventory.poolsById, inventory.state.probes);
+      resumeReturnedAssets(rule, inventory);
       const grouped = Boolean(rule.profiles[0]?.role);
       if (grouped) for (const vm of store.unsubmittedCreations(rule.id)) {
         if (locks.has(vm.accountId)) continue;
@@ -2243,6 +2398,7 @@ export function createCloudService(deps) {
     if (now() - lastPrune >= 60 * MINUTE) {
       const time = now();
       store.prune(time - HISTORY_RETENTION_DAYS * DAY, time - DAY, time - EVENT_DEDUPE_WINDOW);
+      sweepSuspendedAssets();
       lastPrune = time;
     }
     const notices = deliverNotifications();
@@ -2332,17 +2488,12 @@ export function createCloudService(deps) {
       } finally { syncingAccounts.delete(id); }
       if (rows.length > 10000) fail('该账号实例过多，请按区域同步');
       for (const vm of confirmedMissing) {
-        retirePoolAddress(vm);
+        retirePoolAddress(vm, true);
         setPhase(get('instances', vm.id), 'missing', '同步已确认云端实例不存在', 0, {
           status: 'unknown', assetId: '', lastPooledAddress: '', verifiedAddress: '', check: null, monitoring: false, targetFailure: null
         });
       }
-      // Older versions left assets suspended after a confirmed failure or deletion.
-      for (const asset of deps.readState(['ipAssets']).ipAssets) {
-        if (asset.enabled !== false || !asset.cloudSuspendedBy) continue;
-        const vm = store.get('instances', asset.cloudSuspendedBy);
-        if (vm?.accountId === id && vm.assetId === asset.id && ['unhealthy', 'deleted'].includes(vm.phase)) retirePoolAddress(vm);
-      }
+      sweepSuspendedAssets(id);
       const missingIds = new Set(confirmedMissing.map(vm => vm.id));
       for (const [vmId, info] of refreshed) {
         const vm = get('instances', vmId);
@@ -2613,7 +2764,7 @@ export function createCloudService(deps) {
       const evidence = cloudTargetFailure(target, probes, time);
       if (!evidence) continue;
       for (const vm of store.checkedInstances(evidence.address)) {
-        if (activeJobs.has(vm.id) || !vm.ruleId || vm.status !== 'running' || vm.held || vm.operation || vm.phase === 'verifying' && !vm.monitoring
+        if (activeJobs.has(vm.id) || !vm.ruleId || vm.status !== 'running' || vm.held || vm.operation || vm.waitingFailover || vm.phase === 'verifying' && !vm.monitoring
           || evidence.startedAt <= (vm.verifiedAt || 0) || evidence.startedAt < (vm.probeAfter || 0) || evidence.observedAt <= (vm.targetFailure?.observedAt || 0)
           || !vm.addresses.includes(evidence.address)) continue;
         const rule = store.get('rules', vm.ruleId);

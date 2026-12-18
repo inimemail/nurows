@@ -378,9 +378,9 @@ const cloudService = createCloudService({
       return draft;
     });
   },
-  retirePoolAddresses: instances => {
+  retirePoolAddresses: (instances, options = { detach: true }) => {
     updateState(draft => {
-      retireCloudPoolAddresses(draft, instances, cloudIpProtection(draft), Date.now(), { detach: true });
+      retireCloudPoolAddresses(draft, instances, cloudIpProtection(draft), Date.now(), options);
       return draft;
     });
   },
@@ -398,6 +398,9 @@ const cloudService = createCloudService({
       const pool = draft.ipPools.find(item => item.id === poolId && item.enabled !== false);
       if (!pool?.probeIds?.length) throw new Error('备用池或探针已变更');
       let asset = draft.ipAssets.find(item => canonicalCloudIp(item.address) === address);
+      if (asset?.cloudInstanceId && asset.cloudInstanceId !== vm.id || asset?.cloudSuspendedBy && asset.cloudSuspendedBy !== vm.id) {
+        throw new Error('对应 IP 资产已关联其他实例');
+      }
       if (asset?.enabled === false && asset.cloudSuspendedBy !== vm.id) throw new Error('对应 IP 资产已经停用');
       if (!pool.assetIds.includes(asset?.id) && pool.assetIds.length >= 5000) throw new Error('备用池已满');
       if (!asset) {
@@ -3881,7 +3884,7 @@ function normalizeTelegramDomain(value) {
   return domain;
 }
 
-const STATUS_LABELS = { online: '在线', offline: '离线', pending: '待接入', revoked: '已吊销', healthy: '正常', down: '故障', observing: '观察中', checking: '检查中', waiting_probe: '等待探针', waiting_ip: '等待可用 IP', replaced: '已完成补位', degraded: '容量不足', error: '执行异常', waiting_for_ip: '等待备用 IP', recovered: '目标已恢复', pending_approval: '待确认', queued: '等待执行', allocating: '分配 IP', automating: '执行任务', dns_updating: '更新 DNS', verifying: '验证中', stabilizing: '等待 DNS 生效', discarded: '检测不可用，已丢弃', succeeded: '已完成', failed: '失败', rolled_back: '已回滚' };
+const STATUS_LABELS = { online: '在线', offline: '离线', pending: '待接入', revoked: '已吊销', healthy: '正常', unhealthy: '异常', down: '故障', observing: '观察中', checking: '检查中', waiting_probe: '等待探针', waiting_ip: '等待可用 IP', replaced: '已完成补位', degraded: '容量不足', error: '执行异常', waiting_for_ip: '等待备用 IP', recovered: '目标已恢复', pending_approval: '待确认', queued: '等待执行', allocating: '分配 IP', automating: '执行任务', dns_updating: '更新 DNS', verifying: '验证中', stabilizing: '等待 DNS 生效', discarded: '检测不可用，已丢弃', succeeded: '已完成', failed: '失败', rolled_back: '已回滚' };
 
 function resolveTelegramRole(state, settings, from, chat) {
   const userId = String(from?.id || '');

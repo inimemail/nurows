@@ -83,7 +83,7 @@ export function sharedCloudTargetCheck(targets, address, probes, probeIds, confi
     const evidence = cloudTargetFailure(target, probes, now);
     if (evidence?.address === address && evidence.startedAt >= after
       && (!failure || evidence.observedAt > failure.observedAt)) failure = evidence;
-    if (activity > 0 && activity + freshness > now) pendingUntil = Math.max(pendingUntil, activity + freshness);
+    if (activity > 0 && activity >= after && activity + freshness > now) pendingUntil = Math.max(pendingUntil, activity + freshness);
   }
   if (healthy && (!failure || healthy.observedAt >= failure.observedAt)) return { healthy };
   if (failure) return { failure };
@@ -118,12 +118,19 @@ export function cloudTargetFailure(target, probes, now) {
 }
 
 export function matchesCloudTargetFailure(evidence, target, config, probeIds) {
-  if (!compatibleTarget(target, config) || !probeIds.length
+  if (!compatibleTarget(target, config) || target.health !== 'down' || !probeIds.length
     || evidence.identity !== targetIdentity(target) || !probeIds.every(id => evidence.probeIds.includes(id))
     || (evidence.checkMarker ?? '') !== (target.checkNowAt || '')) return false;
-  return !Object.values(target.observations || {}).some(observation => observation.ok === true
-    && observation.checkMarker === (target.checkNowAt || '') && canonicalCloudIp(observation.successfulAddress) === evidence.address
-    && (observation.sampleFinishedAt ?? Date.parse(observation.checkedAt)) >= evidence.observedAt);
+  // A domain can change its answer without changing the target configuration.
+  // Before destructive work, require the current reports to still implicate this IP.
+  return evidence.probeIds.every(id => {
+    const sample = target.observations?.[id];
+    return sample?.ok === false && sample.networkFailure === true && networkFailure.test(sample.error)
+      && sample.checkMarker === (target.checkNowAt || '') && sample.sampleFinishedAt >= evidence.observedAt
+      && sample.sampleStartedAt >= evidence.startedAt && sample.sampleStartedAt <= sample.sampleFinishedAt
+      && sample.resolvedAddresses?.length === 1 && canonicalCloudIp(sample.resolvedAddresses[0]) === evidence.address
+      && validIpHealthEvidence(evidence.address, target, sample);
+  });
 }
 
 export function selectedCloudProbes(pool, probes, rule, now, allowPartial = false) {
@@ -156,7 +163,7 @@ export function applyCloudReport(check, probeId, raw, now) {
   if (!target || raw.checkMarker !== check.id) return false;
   if (!validIpHealthEvidence(check.address, target, raw)) return false;
   if (raw.ok && canonicalCloudIp(raw.successfulAddress) !== check.address) return false;
-  if (!raw.ok && (raw.networkFailure === false || !networkFailure.test(String(raw.error)))) return false;
+  if (!raw.ok && (raw.resolvedAddresses?.length !== 1 || raw.networkFailure === false || !networkFailure.test(String(raw.error)))) return false;
   check.reports[probeId] = raw.ok === true;
   return true;
 }
